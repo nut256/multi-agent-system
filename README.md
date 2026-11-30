@@ -80,10 +80,31 @@ agent-hub events -f
 agent-hub goal accept 1
 ```
 
+## 网页看板
+
+上面的审批、看进度、留言，也可以在网页上完成：
+
+```bash
+agent-hub web
+```
+
+然后在浏览器打开 http://127.0.0.1:8780/ 。
+
+- **顶栏**：需要你处理的事项（待审批拆分、待确认交付、已升级的任务、新留言），点一下就跳过去。
+- **左栏**：所有目标和完成进度；可以新建目标。
+- **中间**：目标详情和任务看板（草稿 / 排队 / 执行中 / 验收 / 需处理 / 完成），可以批准或打回拆分、确认交付、重新打开、取消。
+- **任务详情**：点任务卡片打开，能看到要求、逐条验收标准的结果、每次提交的说明和产出、验收证据和留言，也可以在这里留言或取消任务。
+- **右栏**：agent 状态（空闲 / 忙碌 / 离线，可以修改执行 agent 的任务类型）、给你的留言、实时事件流。
+
+页面每 2 秒自动同步一次，不用手动刷新。
+
+**安全说明**：看板没有登录功能，所以默认只允许本机访问（监听 127.0.0.1，并校验 Host 头和写请求的专用请求头）。确实要让其他机器访问，需要加 `--allow-remote`，这样任何能访问这个地址的人都能审批和取消任务。
+
 ## 人用的命令
 
 | 命令 | 作用 |
 |---|---|
+| `agent-hub web [--port 8780]` | 启动网页看板 |
 | `agent-hub status [--all]` | 需要你处理的事项、新留言（看过即标为已读，`--all` 连已读一起显示）、agent 状态、进度 |
 | `agent-hub set-types worker backend,frontend,docs` | 修改执行 agent 的任务类型，立即生效，不用重启 |
 | `agent-hub goal new/list/show/approve/reject/accept/reopen/cancel` | 目标管理与审批 |
@@ -126,6 +147,8 @@ src/agent_hub/
   board.py       黑板：SQLite 存储 + 全部流转规则
   server.py      MCP 服务，按角色暴露工具
   cli.py         人用的命令行工具
+  web.py         网页看板的服务端（标准库 http.server，JSON 接口）
+  webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）
   prompts/       各角色的工作说明（作为 MCP instructions 下发）
 tests/           规则测试 + 通过 MCP 客户端的端到端测试
 ```

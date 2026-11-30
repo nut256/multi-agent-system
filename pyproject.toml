@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_hub = ["prompts/*.md"]
+agent_hub = ["prompts/*.md", "webui/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

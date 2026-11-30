@@ -1,0 +1,281 @@
+"""网页看板：用标准库 http.server 提供 JSON 接口和静态页面。
+
+只依赖黑板层（Board），所有操作和命令行工具走同一套规则，操作人记为 human。
+
+安全措施（看板没有登录功能，所以默认只允许本机访问）：
+- 默认只监听 127.0.0.1；监听其他地址需要显式 --allow-remote。
+- 校验 Host 头，防止 DNS 重绑定攻击。
+- 写操作要求 JSON 请求体和自定义头 X-Agent-Hub，跨站页面无法伪造（会触发 CORS 预检，而服务不响应预检）。
+- 页面只用 textContent 渲染内容，并设置 CSP。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
+
+from .board import HUMAN, Board, BoardError
+from .models import GoalStatus, TaskStatus
+
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+MAX_BODY = 1_000_000
+CSRF_HEADER = "X-Agent-Hub"
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "Cache-Control": "no-store",
+}
+
+
+class ApiError(Exception):
+    def __init__(self, status: HTTPStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class Dashboard:
+    """看板的业务逻辑：把黑板数据整理成页面需要的形状。所有黑板访问都串行化。"""
+
+    def __init__(self, board: Board) -> None:
+        self.board = board
+        self.lock = threading.Lock()
+
+    def _task_warnings(self, t: dict[str, Any]) -> list[str]:
+        if t["assignee"] or t["status"] not in (TaskStatus.DRAFT, TaskStatus.BLOCKED, TaskStatus.ASSIGNED):
+            return []
+        return self.board.type_warnings(t["type"])
+
+    def overview(self) -> dict[str, Any]:
+        b = self.board
+        goals = b.list_goals()
+        plan_review = []
+        for g in goals:
+            if g["status"] == GoalStatus.PLAN_REVIEW:
+                warnings = [
+                    f"T{t['id']}：{w}" for t in b.list_tasks(goal_id=g["id"], status=TaskStatus.DRAFT) for w in self._task_warnings(t)
+                ]
+                plan_review.append({"id": g["id"], "title": g["title"], "warnings": warnings})
+        return {
+            "goals": goals,
+            "agents": b.list_agents(),
+            "attention": {
+                "plan_review": plan_review,
+                "awaiting_acceptance": [{"id": g["id"], "title": g["title"]} for g in goals if g["status"] == GoalStatus.AWAITING_ACCEPTANCE],
+                "escalated": [
+                    {"id": t["id"], "goal_id": t["goal_id"], "title": t["title"], "reason": t["escalation_reason"]}
+                    for t in b.list_tasks(status=TaskStatus.ESCALATED)
+                ],
+                "unread_messages": b.unread_human_count(),
+            },
+            "last_event_id": b.last_event_id(),
+            "db_path": b.path,
+        }
+
+    def goal(self, goal_id: int) -> dict[str, Any]:
+        g = self.board.get_goal(goal_id)
+        for t in g["tasks"]:
+            t["warnings"] = self._task_warnings(t)
+        return g
+
+    def task(self, task_id: int) -> dict[str, Any]:
+        t = self.board.get_task(task_id)
+        t["warnings"] = self._task_warnings(t)
+        return t
+
+
+Route = tuple[str, re.Pattern[str], Callable[..., Any]]
+
+
+def build_routes(d: Dashboard) -> list[Route]:
+    b = d.board
+
+    def text(body: dict[str, Any], key: str, required: bool = True) -> str:
+        v = body.get(key, "")
+        if not isinstance(v, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是字符串")
+        if required and not v.strip():
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 不能为空")
+        return v
+
+    def opt_int(body: dict[str, Any], key: str) -> int | None:
+        v = body.get(key)
+        if v is None:
+            return None
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是整数")
+        return v
+
+    def get_events(q: dict[str, list[str]]) -> dict[str, Any]:
+        try:
+            after = int(q.get("after", ["0"])[0])
+            limit = max(1, min(int(q.get("limit", ["100"])[0]), 500))
+        except ValueError as e:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "after / limit 必须是整数") from e
+        events = b.events_after(after, limit) if after > 0 else b.list_events(limit=limit)
+        return {"events": events, "last_event_id": b.last_event_id()}
+
+    def post_message(body: dict[str, Any]) -> dict[str, Any]:
+        recipient = body.get("recipient") or None
+        if recipient is not None and not isinstance(recipient, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "recipient 必须是字符串")
+        return b.post_message(HUMAN, text(body, "content"), task_id=opt_int(body, "task_id"),
+                              goal_id=opt_int(body, "goal_id"), recipient=recipient)
+
+    def set_types(name: str, body: dict[str, Any]) -> dict[str, Any]:
+        types = body.get("types")
+        if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "types 必须是字符串列表")
+        return b.set_agent_types(name, types)
+
+    def r(method: str, pattern: str, fn: Callable[..., Any]) -> Route:
+        return method, re.compile(f"^{pattern}$"), fn
+
+    return [
+        r("GET", "/api/overview", lambda q: d.overview()),
+        r("GET", r"/api/goals/(\d+)", lambda q, gid: d.goal(int(gid))),
+        r("GET", r"/api/tasks/(\d+)", lambda q, tid: d.task(int(tid))),
+        r("GET", "/api/events", get_events),
+        r("GET", "/api/inbox", lambda q: {"messages": b.human_messages(include_read=True, mark_read=False, limit=50)}),
+        r("POST", "/api/inbox/read", lambda body: {"messages": b.human_messages(mark_read=True)}),
+        r("POST", "/api/goals", lambda body: b.create_goal(text(body, "title"), text(body, "description", False))),
+        r("POST", r"/api/goals/(\d+)/approve", lambda body, gid: b.approve_plan(int(gid))),
+        r("POST", r"/api/goals/(\d+)/reject", lambda body, gid: b.reject_plan(int(gid), text(body, "message"))),
+        r("POST", r"/api/goals/(\d+)/accept", lambda body, gid: b.accept_goal(int(gid))),
+        r("POST", r"/api/goals/(\d+)/reopen", lambda body, gid: b.reopen_goal(int(gid), text(body, "message"))),
+        r("POST", r"/api/goals/(\d+)/cancel", lambda body, gid: b.cancel_goal(int(gid))),
+        r("POST", r"/api/tasks/(\d+)/cancel", lambda body, tid: b.cancel_task(HUMAN, int(tid), text(body, "message", False))),
+        r("POST", "/api/messages", post_message),
+        r("POST", r"/api/agents/([\w.\-]+)/types", lambda body, name: set_types(name, body)),
+    ]
+
+
+def make_handler(dashboard: Dashboard, allowed_hosts: set[str] | None) -> type[BaseHTTPRequestHandler]:
+    routes = build_routes(dashboard)
+    static_root = files(__package__).joinpath("webui")
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "agent-hub"
+        sys_version = ""
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - 覆盖父类签名
+            pass  # 看板每 2 秒轮询一次，不打印访问日志
+
+        def _send(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in SECURITY_HEADERS.items():
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, status: HTTPStatus, data: Any) -> None:
+            self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+        def _check_host(self) -> None:
+            if allowed_hosts is not None and (self.headers.get("Host") or "").lower() not in allowed_hosts:
+                raise ApiError(HTTPStatus.FORBIDDEN, "Host 不被允许")
+
+        def _dispatch(self, method: str) -> None:
+            try:
+                self._check_host()
+                url = urlsplit(self.path)
+                if method in ("GET", "HEAD") and url.path in STATIC_FILES:
+                    name, ctype = STATIC_FILES[url.path]
+                    self._send(HTTPStatus.OK, static_root.joinpath(name).read_bytes(), ctype)
+                    return
+                for m, pattern, fn in routes:
+                    match = pattern.match(url.path)
+                    if not match:
+                        continue
+                    if m != ("GET" if method == "HEAD" else method):
+                        continue
+                    if method == "POST":
+                        arg: Any = self._read_json()
+                    else:
+                        arg = parse_qs(url.query)
+                    with dashboard.lock:
+                        result = fn(arg, *match.groups())
+                    self._json(HTTPStatus.OK, result)
+                    return
+                if any(p.match(url.path) for _, p, _ in routes):
+                    raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "不支持该方法")
+                raise ApiError(HTTPStatus.NOT_FOUND, "资源不存在")
+            except ApiError as e:
+                self._json(e.status, {"error": str(e)})
+            except BoardError as e:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+            except Exception as e:  # noqa: BLE001 - 看板不能因为单个请求崩掉
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"服务器内部错误：{type(e).__name__}"})
+
+        def _read_json(self) -> dict[str, Any]:
+            if self.headers.get(CSRF_HEADER) != "1":
+                raise ApiError(HTTPStatus.FORBIDDEN, f"缺少 {CSRF_HEADER} 请求头")
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                raise ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请求体必须是 JSON")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError as e:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Content-Length 无效") from e
+            if length > MAX_BODY:
+                raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "请求体过大")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "请求体不是合法的 JSON") from e
+            if not isinstance(body, dict):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "请求体必须是 JSON 对象")
+            return body
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._dispatch("HEAD")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch("PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._dispatch("DELETE")
+
+    return Handler
+
+
+def make_server(board: Board, host: str = "127.0.0.1", port: int = 8780, allow_remote: bool = False) -> ThreadingHTTPServer:
+    if not is_loopback(host) and not allow_remote:
+        raise ValueError(f"看板没有登录功能，默认只允许监听本机地址。确实要监听 {host}，请加 --allow-remote")
+    server = ThreadingHTTPServer((host, port), BaseHTTPRequestHandler)
+    actual_port = server.server_address[1]
+    allowed = None if allow_remote else {f"{h}:{actual_port}" for h in ("127.0.0.1", "localhost", "[::1]")}
+    server.RequestHandlerClass = make_handler(Dashboard(board), allowed)
+    server.daemon_threads = True
+    return server

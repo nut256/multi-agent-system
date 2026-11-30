@@ -154,6 +154,14 @@ draft ──(人审批拆分)──> assigned ──> in_progress ──> submit
 - **人的留言已读标记**：`status` 只显示新留言，看过即标为已读。
 - **分支命名**改为 `task-<id>`（sshfs 上带斜杠的分支名无法创建）。
 
+## 8.3 第二阶段：网页看板
+
+- `agent-hub web` 启动，服务端只用标准库（`http.server`），页面是原生 HTML/CSS/JS，不增加依赖、没有构建步骤。
+- 服务端只调用黑板层，页面上的操作和命令行走同一套规则，操作人记为 `human`。
+- 实时性：页面每 2 秒按事件 ID 增量拉取事件（`/api/events?after=`），有新事件才刷新数据。
+- 安全：默认只监听本机；校验 Host 头防 DNS 重绑定；写请求必须是 JSON 并带 `X-Agent-Hub` 头，防跨站伪造；内容只用 `textContent` 渲染，并设置严格的 CSP（不允许行内脚本和样式）。
+- 接口：`GET /api/overview`、`/api/goals/<id>`、`/api/tasks/<id>`、`/api/events`、`/api/inbox`；`POST /api/goals`、`/api/goals/<id>/{approve,reject,accept,reopen,cancel}`、`/api/tasks/<id>/cancel`、`/api/messages`、`/api/inbox/read`、`/api/agents/<name>/types`。
+
 ## 9. 技术栈
 
 - 语言：**Python 3.11+**
@@ -162,7 +170,7 @@ draft ──(人审批拆分)──> assigned ──> in_progress ──> submit
 - 数据模型与校验：Pydantic
 - 环境与依赖管理：venv + pip（本机未装 uv；pyproject.toml 也兼容 uv）
 - 测试：pytest
-- 看板（第二阶段）：待定
+- 看板（第二阶段）：标准库 http.server + 原生 HTML/CSS/JS（见 8.3）
 
 ## 10. 待定问题
 

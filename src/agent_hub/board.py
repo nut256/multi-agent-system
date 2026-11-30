@@ -970,5 +970,18 @@ class Board:
     # ------------------------------------------------------------------ 事件
 
     def list_events(self, limit: int = 50, after_id: int = 0) -> list[dict[str, Any]]:
+        """after_id 之后最新的 limit 条（按时间正序）。"""
         rows = self._q("SELECT * FROM events WHERE id>? ORDER BY id DESC LIMIT ?", after_id, limit)
         return [dict(r) for r in reversed(rows)]
+
+    def events_after(self, after_id: int, limit: int = 200) -> list[dict[str, Any]]:
+        """after_id 之后最早的 limit 条（按时间正序），用于增量拉取，不会漏掉事件。"""
+        return [dict(r) for r in self._q("SELECT * FROM events WHERE id>? ORDER BY id LIMIT ?", after_id, limit)]
+
+    def last_event_id(self) -> int:
+        return self._q1("SELECT COALESCE(MAX(id), 0) FROM events")[0]
+
+    def unread_human_count(self) -> int:
+        row = self._q1("SELECT value FROM meta WHERE key='human_last_msg_seen'")
+        last = int(row["value"]) if row else 0
+        return self._q1("SELECT COUNT(*) FROM messages WHERE recipient=? AND id>?", HUMAN, last)[0]

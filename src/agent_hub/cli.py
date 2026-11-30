@@ -231,6 +231,27 @@ def cmd_set_types(board: Board, args: argparse.Namespace) -> None:
         print(f"已同步更新配置：{cfg}（下次启动沿用新类型）")
 
 
+def cmd_web(board: Board, args: argparse.Namespace) -> None:
+    from .web import make_server
+
+    try:
+        server = make_server(board, args.host, args.port, args.allow_remote)
+    except (ValueError, OSError) as e:
+        raise SystemExit(f"错误：{e}") from None
+    host, port = server.server_address[:2]
+    shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    print(f"看板已启动：http://{shown}:{port}/   （黑板：{board.path}）")
+    if args.allow_remote:
+        print("警告：看板没有登录功能，能访问这个地址的人都可以审批和取消任务。")
+    print("按 Ctrl-C 停止。")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
 def board_dir(board: Board) -> Path:
     return Path(board.path).resolve().parent
 
@@ -277,6 +298,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("status", help="查看需要你处理的事项和整体进度")
     s.add_argument("--all", action="store_true", help="同时显示已读的留言")
+
+    s = sub.add_parser("web", help="启动网页看板")
+    s.add_argument("--host", default="127.0.0.1", help="监听地址（默认只允许本机访问）")
+    s.add_argument("--port", type=int, default=8780)
+    s.add_argument("--allow-remote", action="store_true", help="允许监听非本机地址（看板没有登录功能，慎用）")
 
     s = sub.add_parser("set-types", help="修改执行 agent 的任务类型（立即生效）")
     s.add_argument("name")
@@ -333,7 +359,7 @@ def main(argv: list[str] | None = None) -> None:
         board = Board(find_db(args.db), BoardConfig.from_env())
         {
             "status": cmd_status, "goal": cmd_goal, "task": cmd_task,
-            "agents": cmd_agents, "msg": cmd_msg, "events": cmd_events, "set-types": cmd_set_types,
+            "agents": cmd_agents, "msg": cmd_msg, "events": cmd_events, "set-types": cmd_set_types, "web": cmd_web,
         }[args.cmd](board, args)
     except BoardError as e:
         raise SystemExit(f"错误：{e}") from None

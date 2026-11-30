@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agent-hub 看板</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <span class="brand-name">agent-hub</span>
+      <span class="brand-sub">看板</span>
+    </div>
+    <nav id="attention" class="attention" aria-label="需要你处理的事项"></nav>
+    <div id="live" class="live" title="每 2 秒同步一次黑板">
+      <span class="live-dot" aria-hidden="true"></span>
+      <span id="live-text">连接中…</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="目标列表">
+      <div class="section-head">
+        <h2>目标</h2>
+        <button id="new-goal-btn" class="btn btn-primary btn-sm" type="button">＋ 新建目标</button>
+      </div>
+      <ul id="goal-list" class="goal-list"></ul>
+    </aside>
+
+    <main id="main" class="main" aria-live="polite"></main>
+
+    <aside class="rightbar">
+      <section class="panel">
+        <div class="section-head"><h2>Agent</h2></div>
+        <ul id="agent-list" class="agent-list"></ul>
+      </section>
+      <section class="panel">
+        <div class="section-head">
+          <h2>给你的留言 <span id="inbox-count" class="count" hidden></span></h2>
+          <button id="mark-read-btn" class="btn btn-ghost btn-sm" type="button" hidden>全部标为已读</button>
+        </div>
+        <ul id="inbox" class="inbox"></ul>
+      </section>
+      <section class="panel panel-grow">
+        <div class="section-head"><h2>事件流</h2></div>
+        <ul id="events" class="events"></ul>
+      </section>
+    </aside>
+  </div>
+
+  <div id="drawer-backdrop" class="backdrop" hidden></div>
+  <aside id="drawer" class="drawer" hidden aria-label="任务详情"></aside>
+
+  <div id="modal-backdrop" class="backdrop backdrop-modal" hidden>
+    <form id="modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"></form>
+  </div>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

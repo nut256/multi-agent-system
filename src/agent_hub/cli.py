@@ -1,0 +1,345 @@
+"""人用的命令行工具：初始化工作区、提交目标、审批、查看进度、留言。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .board import HUMAN, Board, BoardConfig, BoardError
+from .models import GoalStatus, Role
+
+HUB_DIR = ".agent-hub"
+DB_NAME = "board.db"
+
+DEFAULT_AGENTS = [
+    ("orchestrator", Role.ORCHESTRATOR, []),
+    ("reviewer", Role.REVIEWER, []),
+    ("worker", Role.WORKER, ["backend", "frontend"]),
+]
+
+STATUS_ZH = {
+    "open": "待拆分", "plan_review": "待审批拆分", "active": "进行中", "awaiting_acceptance": "待确认交付",
+    "accepted": "已交付", "cancelled": "已取消",
+    "draft": "草稿", "blocked": "等待依赖", "assigned": "已指派", "in_progress": "执行中", "submitted": "待验收",
+    "reviewing": "验收中", "rejected": "被打回", "escalated": "已升级", "done": "完成",
+}
+
+
+# ---------------------------------------------------------------------- 工具函数
+
+def find_db(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    if os.environ.get("AGENT_HUB_DB"):
+        return Path(os.environ["AGENT_HUB_DB"]).resolve()
+    here = Path.cwd().resolve()
+    for d in (here, *here.parents):
+        if (d / HUB_DIR / DB_NAME).exists():
+            return d / HUB_DIR / DB_NAME
+    raise SystemExit(f"找不到 {HUB_DIR}/{DB_NAME}。请先在项目目录运行 `agent-hub init`，或用 --db 指定。")
+
+
+def zh(status: str) -> str:
+    return f"{STATUS_ZH.get(status, status)}({status})"
+
+
+def write_mcp_config(hub_dir: Path, name: str, role: Role, types: list[str], description: str = "") -> Path:
+    args = ["-m", "agent_hub.server", "--db", str((hub_dir / DB_NAME).resolve()), "--name", name, "--role", role.value]
+    if types:
+        args += ["--types", ",".join(types)]
+    if description:
+        args += ["--description", description]
+    cfg = {"mcpServers": {"agent-hub": {"command": sys.executable, "args": args}}}
+    path = hub_dir / "mcp" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def print_task_line(t: dict[str, Any]) -> None:
+    who = t["assignee"] or f"[类型池 {t['type']}]"
+    extra = f"  打回 {t['reject_count']}/{t['max_rejects']}" if t["reject_count"] else ""
+    deps = f"  依赖 {','.join(f'T{d}' for d in t['depends_on'])}" if t["depends_on"] else ""
+    print(f"  T{t['id']:<4} {zh(t['status']):<22} {t['type']:<10} {who:<16} {t['title']}{deps}{extra}")
+
+
+def print_task_detail(t: dict[str, Any]) -> None:
+    print(f"T{t['id']}  {t['title']}")
+    print(f"  目标：G{t['goal_id']}   类型：{t['type']}   状态：{zh(t['status'])}")
+    print(f"  指派：{t['assignee'] or '类型池'}   验收人：{t['reviewer'] or '-'}   打回：{t['reject_count']}/{t['max_rejects']}")
+    if t["escalation_reason"]:
+        print(f"  升级原因：{t['escalation_reason']}")
+    if t["dependencies"]:
+        print("  依赖：" + "，".join(f"T{d['id']}({STATUS_ZH.get(d['status'], d['status'])})" for d in t["dependencies"]))
+    print("\n要求：")
+    print("  " + (t["description"] or "（无）").replace("\n", "\n  "))
+    print("\n验收标准：")
+    for i, c in enumerate(t["acceptance_criteria"], 1):
+        print(f"  {i}. {c}")
+    for s in t["submissions"]:
+        print(f"\n第 {s['attempt']} 次提交（{s['created_by']}，{s['created_at']}）：")
+        print("  " + s["summary"].replace("\n", "\n  "))
+        for a in (a for a in t["artifacts"] if a["attempt"] == s["attempt"]):
+            print(f"  - [{a['kind']}] {a['value']}  {a['description']}")
+        for r in (r for r in t["reviews"] if r["attempt"] == s["attempt"]):
+            print(f"  验收（{r['reviewer']}）：{r['verdict']}")
+            for pc in r["per_criterion"]:
+                print(f"    {'✓' if pc['passed'] else '✗'} {pc['criterion']}：{pc['evidence']}")
+            if r["comments"]:
+                print("    意见：" + r["comments"].replace("\n", "\n    "))
+    if t["messages"]:
+        print("\n留言：")
+        for m in t["messages"]:
+            to = f" → {m['recipient']}" if m["recipient"] else ""
+            print(f"  [{m['created_at']}] {m['author']}{to}：{m['content']}")
+
+
+# ---------------------------------------------------------------------- 命令
+
+def cmd_init(args: argparse.Namespace) -> None:
+    root = Path(args.dir).resolve()
+    hub = root / HUB_DIR
+    hub.mkdir(parents=True, exist_ok=True)
+    (hub / ".gitignore").write_text("*\n", encoding="utf-8")
+    Board(hub / DB_NAME).close()
+    print(f"已初始化黑板：{hub / DB_NAME}")
+    if not args.no_agents:
+        print("\n已生成 agent 的 MCP 配置：")
+        for name, role, types in DEFAULT_AGENTS:
+            path = write_mcp_config(hub, name, role, types)
+            print(f"  {name:<14} {role.value:<13} {','.join(types) or '-':<18} {path}")
+        print("\n在项目目录分别打开终端，启动各个 agent，例如：")
+        for name, _, _ in DEFAULT_AGENTS:
+            print(f"  claude --mcp-config {HUB_DIR}/mcp/{name}.json")
+        print("\n每个 agent 启动后对它说：“开始工作”。")
+    if not (root / ".git").exists():
+        print("\n提示：该目录还不是 git 仓库。agent 用 git 分支和 worktree 协作，请先运行 `git init` 并做一次初始提交。")
+
+
+def cmd_add_agent(args: argparse.Namespace) -> None:
+    db = find_db(args.db)
+    role = Role(args.role)
+    types = [t for t in (args.types or "").split(",") if t.strip()]
+    if role == Role.WORKER and not types:
+        raise SystemExit("执行 agent 需要用 --types 指定任务类型")
+    path = write_mcp_config(db.parent, args.name, role, types, args.description or "")
+    print(f"已生成：{path}\n启动：claude --mcp-config {path}")
+
+
+def cmd_status(board: Board, args: argparse.Namespace) -> None:
+    """汇总需要人处理的事项。"""
+    need = False
+    for g in board.list_goals(GoalStatus.PLAN_REVIEW):
+        need = True
+        print(f"[待审批拆分] G{g['id']} {g['title']}   → agent-hub goal show {g['id']} / goal approve {g['id']}")
+        for t in board.list_tasks(goal_id=g["id"], status="draft"):
+            if not t["assignee"]:
+                for w in board.type_warnings(t["type"]):
+                    print(f"    ⚠ T{t['id']}：{w}")
+    for g in board.list_goals(GoalStatus.AWAITING_ACCEPTANCE):
+        need = True
+        print(f"[待确认交付] G{g['id']} {g['title']}   → agent-hub goal accept {g['id']}")
+    for t in board.list_tasks(status="escalated"):
+        need = True
+        print(f"[已升级] T{t['id']} {t['title']}：{t['escalation_reason']}")
+    for m in board.human_messages(include_read=args.all):
+        need = need or m["unread"]
+        where = f"T{m['task_id']}" if m["task_id"] else (f"G{m['goal_id']}" if m["goal_id"] else "")
+        tag = "新留言" if m["unread"] else "留言"
+        print(f"[{tag}] {m['created_at']} {m['author']} {where}：{m['content']}")
+    if not need:
+        print("目前没有需要你处理的事项。")
+    print("\nagent：")
+    for a in board.list_agents():
+        busy = f" 正在处理 {','.join(f'T{i}' for i in a['busy_with'])}" if a["busy_with"] else ""
+        print(f"  {a['name']:<14} {a['role']:<13} {a['status']:<8}{busy}")
+    active = board.list_goals(GoalStatus.ACTIVE)
+    if active:
+        print("\n进行中的目标：")
+        for g in active:
+            counts = "，".join(f"{STATUS_ZH.get(k, k)} {v}" for k, v in g["task_counts"].items())
+            print(f"  G{g['id']} {g['title']}（{counts}）")
+
+
+def cmd_goal(board: Board, args: argparse.Namespace) -> None:
+    a = args.goal_cmd
+    if a == "new":
+        g = board.create_goal(args.title, args.description or "")
+        print(f"已创建目标 G{g['id']}：{g['title']}。主 agent 会来拆分任务。")
+    elif a == "list":
+        for g in board.list_goals(args.status):
+            counts = "，".join(f"{STATUS_ZH.get(k, k)} {v}" for k, v in g["task_counts"].items())
+            print(f"  G{g['id']:<4} {zh(g['status']):<34} {g['title']}  {counts}")
+    elif a == "show":
+        g = board.get_goal(args.id)
+        print(f"G{g['id']}  {g['title']}   状态：{zh(g['status'])}")
+        if g["description"]:
+            print("  " + g["description"].replace("\n", "\n  "))
+        print("\n任务：")
+        for t in g["tasks"]:
+            print_task_line(t)
+            if t["status"] in ("draft", "assigned", "blocked") and not t["assignee"]:
+                for w in board.type_warnings(t["type"]):
+                    print(f"         ⚠ {w}")
+            if args.verbose:
+                for i, c in enumerate(t["acceptance_criteria"], 1):
+                    print(f"         {i}. {c}")
+        if g["messages"]:
+            print("\n留言：")
+            for m in g["messages"]:
+                print(f"  [{m['created_at']}] {m['author']}：{m['content']}")
+    elif a == "approve":
+        g = board.approve_plan(args.id)
+        print(f"已批准 G{g['id']} 的拆分，任务进入执行队列。")
+    elif a == "reject":
+        board.reject_plan(args.id, args.message)
+        print(f"已打回 G{args.id} 的拆分，主 agent 会根据意见修改。")
+    elif a == "accept":
+        board.accept_goal(args.id)
+        print(f"已确认交付 G{args.id}。")
+    elif a == "reopen":
+        board.reopen_goal(args.id, args.message)
+        print(f"已重新打开 G{args.id}，主 agent 会补充任务。")
+    elif a == "cancel":
+        board.cancel_goal(args.id)
+        print(f"已取消 G{args.id}。")
+
+
+def cmd_task(board: Board, args: argparse.Namespace) -> None:
+    a = args.task_cmd
+    if a == "list":
+        for t in board.list_tasks(goal_id=args.goal, status=args.status):
+            print_task_line(t)
+    elif a == "show":
+        print_task_detail(board.get_task(args.id))
+    elif a == "cancel":
+        board.cancel_task(HUMAN, args.id, args.message or "")
+        print(f"已取消 T{args.id}。")
+
+
+def cmd_set_types(board: Board, args: argparse.Namespace) -> None:
+    a = board.set_agent_types(args.name, args.types.split(","))
+    print(f"{a['name']} 的任务类型已改为：{', '.join(a['types'])}（立即生效，无需重启）")
+    cfg = board_dir(board) / "mcp" / f"{a['name']}.json"
+    if cfg.exists():
+        write_mcp_config(board_dir(board), a["name"], Role(a["role"]), a["types"], a["description"])
+        print(f"已同步更新配置：{cfg}（下次启动沿用新类型）")
+
+
+def board_dir(board: Board) -> Path:
+    return Path(board.path).resolve().parent
+
+
+def cmd_agents(board: Board, args: argparse.Namespace) -> None:
+    for a in board.list_agents():
+        print(f"  {a['name']:<14} {a['role']:<13} {','.join(a['types']) or '-':<18} {a['status']:<8} 最后活动 {a['last_seen']}")
+
+
+def cmd_msg(board: Board, args: argparse.Namespace) -> None:
+    m = board.post_message(HUMAN, args.text, task_id=args.task, goal_id=args.goal, recipient=args.to)
+    print(f"已留言（#{m['id']}）。")
+
+
+def cmd_events(board: Board, args: argparse.Namespace) -> None:
+    last = 0
+    while True:
+        evs = board.list_events(limit=args.n, after_id=last)
+        for e in evs:
+            where = " ".join(x for x in (f"G{e['goal_id']}" if e["goal_id"] else "", f"T{e['task_id']}" if e["task_id"] else "") if x)
+            print(f"{e['created_at']}  {e['actor']:<14} {e['kind']:<20} {where:<10} {e['detail']}")
+            last = e["id"]
+        if not args.follow:
+            break
+        time.sleep(2)
+
+
+# ---------------------------------------------------------------------- 入口
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agent-hub", description="多 agent 协作工作环境：人用的命令行工具")
+    p.add_argument("--db", help="黑板数据库路径（默认向上查找 .agent-hub/board.db）")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="在项目目录初始化黑板和默认的 3 个 agent 配置")
+    s.add_argument("dir", nargs="?", default=".")
+    s.add_argument("--no-agents", action="store_true", help="不生成默认 agent 配置")
+
+    s = sub.add_parser("add-agent", help="生成一个新 agent 的 MCP 配置")
+    s.add_argument("name")
+    s.add_argument("--role", required=True, choices=[r.value for r in Role])
+    s.add_argument("--types", help="任务类型，逗号分隔（执行 agent 必填）")
+    s.add_argument("--description")
+
+    s = sub.add_parser("status", help="查看需要你处理的事项和整体进度")
+    s.add_argument("--all", action="store_true", help="同时显示已读的留言")
+
+    s = sub.add_parser("set-types", help="修改执行 agent 的任务类型（立即生效）")
+    s.add_argument("name")
+    s.add_argument("types", help="逗号分隔，如 backend,frontend,docs")
+
+    g = sub.add_parser("goal", help="目标：新建、查看、审批、交付")
+    gs = g.add_subparsers(dest="goal_cmd", required=True)
+    x = gs.add_parser("new", help="提交一个新目标")
+    x.add_argument("title")
+    x.add_argument("-d", "--description")
+    x = gs.add_parser("list")
+    x.add_argument("--status")
+    x = gs.add_parser("show")
+    x.add_argument("id", type=int)
+    x.add_argument("-v", "--verbose", action="store_true", help="同时显示每个任务的验收标准")
+    for name, helptext in (("approve", "批准任务拆分"), ("accept", "确认交付"), ("cancel", "取消目标")):
+        gs.add_parser(name, help=helptext).add_argument("id", type=int)
+    for name, helptext in (("reject", "打回任务拆分"), ("reopen", "交付不满意，重新打开")):
+        x = gs.add_parser(name, help=helptext)
+        x.add_argument("id", type=int)
+        x.add_argument("-m", "--message", required=True)
+
+    t = sub.add_parser("task", help="任务：查看、取消")
+    ts = t.add_subparsers(dest="task_cmd", required=True)
+    x = ts.add_parser("list")
+    x.add_argument("--goal", type=int)
+    x.add_argument("--status")
+    ts.add_parser("show").add_argument("id", type=int)
+    x = ts.add_parser("cancel")
+    x.add_argument("id", type=int)
+    x.add_argument("-m", "--message")
+
+    sub.add_parser("agents", help="查看已接入的 agent")
+
+    m = sub.add_parser("msg", help="给 agent 留言")
+    m.add_argument("text")
+    m.add_argument("--task", type=int)
+    m.add_argument("--goal", type=int)
+    m.add_argument("--to", help="收件 agent 名字")
+
+    e = sub.add_parser("events", help="查看事件流水")
+    e.add_argument("-n", type=int, default=30)
+    e.add_argument("-f", "--follow", action="store_true", help="持续输出新事件")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.cmd == "init":
+            return cmd_init(args)
+        if args.cmd == "add-agent":
+            return cmd_add_agent(args)
+        board = Board(find_db(args.db), BoardConfig.from_env())
+        {
+            "status": cmd_status, "goal": cmd_goal, "task": cmd_task,
+            "agents": cmd_agents, "msg": cmd_msg, "events": cmd_events, "set-types": cmd_set_types,
+        }[args.cmd](board, args)
+    except BoardError as e:
+        raise SystemExit(f"错误：{e}") from None
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

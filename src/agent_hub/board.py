@@ -681,6 +681,25 @@ class Board:
             self._check_goal_complete(t["goal_id"], actor)
         return self.get_task(task_id)
 
+    def require_executing(self, actor: str, task_id: int) -> dict[str, Any]:
+        """确认任务正由 actor 执行中，返回任务。用于在改动工作区之前做权限检查。"""
+        t = self._task_row(task_id)
+        if t["status"] != TaskStatus.IN_PROGRESS or t["assignee"] != actor:
+            raise BoardError(f"T{task_id} 不是你正在执行的任务（状态：{t['status']}，执行：{t['assignee'] or '无'}），请先 start_task")
+        return self._task_dict(t)
+
+    def return_for_rework(self, actor: str, task_id: int, reason: str) -> dict[str, Any]:
+        """验收通过但合并时发生冲突：退回执行 agent 解决冲突，不计入打回次数。"""
+        with self._tx():
+            t = self._task_row(task_id)
+            self._require_status(t, {TaskStatus.DONE}, "退回处理冲突")
+            if t["merged"]:
+                raise BoardError(f"T{task_id} 已经合并，不能退回")
+            self._set_task(task_id, status=TaskStatus.REJECTED, reviewer=None)
+            self._log(actor, "task_returned", reason, goal_id=t["goal_id"], task_id=task_id)
+            self._post_message(actor, f"[合并冲突，需要处理] {reason}", t["goal_id"], task_id, t["assignee"])
+        return self.get_task(task_id)
+
     def mark_merged(self, actor: str, task_id: int) -> dict[str, Any]:
         with self._tx():
             t = self._task_row(task_id)

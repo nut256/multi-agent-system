@@ -1,0 +1,201 @@
+"""任务工作区：由 agent-hub 代替 agent 执行 git 写操作。
+
+agent 运行在 Claude Code 的沙箱里，沙箱会把 .git 设为只读（worktree 的元数据目录
+.git/worktrees 无法放开），所以 agent 不能自己 commit 或 merge。MCP 服务运行在沙箱外，
+由它负责：为任务建 worktree、提交改动、把主分支同步进任务分支、把任务分支合并回主分支。
+
+这样做的另一个好处是合并由系统完成，“已合并”标记一定是真实的。
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from .board import BoardError
+
+WORKTREES_DIR = ".worktrees"
+EXCLUDES = ("/.worktrees/", "/.agent-hub/")
+CONFLICT_MARKER = re.compile(r"^(<{7}|>{7})( |$)", re.MULTILINE)
+
+
+class WorkspaceError(BoardError):
+    """git 操作失败。信息会原样返回给 agent。"""
+
+
+class Workspace:
+    def __init__(self, root: str | Path, main_branch: str | None = None) -> None:
+        self.root = Path(root).resolve()
+        self._main_branch = main_branch
+
+    # ------------------------------------------------------------------ 基础
+
+    def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd or self.root, capture_output=True, text=True, timeout=180,
+        )
+        if check and proc.returncode != 0:
+            raise WorkspaceError(f"git {' '.join(args[:2])} 失败：{(proc.stderr or proc.stdout).strip()}")
+        return proc
+
+    def is_repo(self) -> bool:
+        try:
+            return self._git("rev-parse", "--is-inside-work-tree", check=False).stdout.strip() == "true"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def main_branch(self) -> str:
+        if self._main_branch:
+            return self._main_branch
+        branch = self._git("symbolic-ref", "--short", "HEAD").stdout.strip()
+        if branch.startswith(("task-", "task/")):
+            raise WorkspaceError(f"项目根目录当前在任务分支 {branch} 上，请切回主分支")
+        return branch
+
+    def path(self, task_id: int) -> Path:
+        return self.root / WORKTREES_DIR / f"task-{task_id}"
+
+    @staticmethod
+    def branch(task_id: int) -> str:
+        return f"task-{task_id}"
+
+    def _ensure_excluded(self) -> None:
+        """让 git 忽略 .worktrees/ 和 .agent-hub/，不改动项目自己的 .gitignore。"""
+        git_dir = Path(self._git("rev-parse", "--git-common-dir").stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = self.root / git_dir
+        exclude = git_dir / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+        missing = [e for e in EXCLUDES if e not in lines]
+        if missing:
+            with exclude.open("a", encoding="utf-8") as f:
+                f.write(("\n" if lines and lines[-1] else "") + "\n".join(missing) + "\n")
+
+    def _branch_exists(self, branch: str) -> bool:
+        return self._git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+
+    def _is_worktree(self, path: Path) -> bool:
+        out = self._git("worktree", "list", "--porcelain").stdout
+        return any(line == f"worktree {path}" for line in out.splitlines())
+
+    def _changed_files(self, path: Path) -> list[str]:
+        out = self._git("status", "--porcelain", "--untracked-files=all", cwd=path).stdout
+        return [line[3:] for line in out.splitlines() if line.strip()]
+
+    def _head(self, path: Path) -> str:
+        return self._git("rev-parse", "--short", "HEAD", cwd=path).stdout.strip()
+
+    def _conflicts(self, path: Path) -> list[str]:
+        """仍有冲突标记的文件。git 在 add 之前一直把冲突文件算作未合并，所以要看文件内容。"""
+        unmerged = [f for f in self._git("diff", "--name-only", "--diff-filter=U", cwd=path).stdout.splitlines() if f]
+        out = []
+        for f in unmerged:
+            try:
+                text = (path / f).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                out.append(f)  # 被删除等情况，交给人或 agent 处理
+                continue
+            if CONFLICT_MARKER.search(text):
+                out.append(f)
+        return out
+
+    def info(self, task_id: int) -> dict[str, Any]:
+        path = self.path(task_id)
+        exists = path.exists() and self._is_worktree(path)
+        out: dict[str, Any] = {"task_id": task_id, "path": str(path), "branch": self.branch(task_id), "exists": exists}
+        if exists:
+            out["head"] = self._head(path)
+            out["uncommitted"] = self._changed_files(path)
+            out["conflicts"] = self._conflicts(path)
+        return out
+
+    # ------------------------------------------------------------------ 执行 agent 用
+
+    def prepare(self, task_id: int) -> dict[str, Any]:
+        """建好任务的 worktree（已存在则直接返回）。新分支从主分支最新提交拉出。"""
+        if not self.is_repo():
+            raise WorkspaceError(f"{self.root} 不是 git 仓库，无法建立工作区")
+        self._ensure_excluded()
+        path, branch = self.path(task_id), self.branch(task_id)
+        if path.exists() and self._is_worktree(path):
+            return {**self.info(task_id), "created": False}
+        if path.exists():
+            raise WorkspaceError(f"{path} 已存在但不是 git worktree，请人工检查后删除")
+        self._git("worktree", "prune")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if self._branch_exists(branch):
+            self._git("worktree", "add", str(path), branch)
+        else:
+            self._git("worktree", "add", "-b", branch, str(path), self.main_branch())
+        return {**self.info(task_id), "created": True}
+
+    def commit(self, task_id: int, author: str, message: str) -> dict[str, Any]:
+        path = self.path(task_id)
+        if not (path.exists() and self._is_worktree(path)):
+            raise WorkspaceError(f"任务 T{task_id} 还没有工作区，请先调用 prepare_workspace")
+        if not message.strip():
+            raise WorkspaceError("提交说明不能为空")
+        if self._conflicts(path):
+            raise WorkspaceError(f"还有未解决的冲突：{', '.join(self._conflicts(path))}。请先编辑这些文件去掉冲突标记")
+        files = self._changed_files(path)
+        merging = self._git("rev-parse", "--verify", "--quiet", "MERGE_HEAD", cwd=path, check=False).returncode == 0
+        if not files and not merging:
+            return {**self.info(task_id), "committed": False, "files": []}
+        self._git("add", "-A", cwd=path)
+        email = f"{author}@agent-hub.local"
+        self._git("-c", f"user.name={author}", "-c", f"user.email={email}", "commit", "-q", "-m", message, cwd=path)
+        return {**self.info(task_id), "committed": True, "files": files}
+
+    def sync(self, task_id: int, author: str) -> dict[str, Any]:
+        """把主分支最新代码合并进任务分支。有冲突时保留冲突标记，由 agent 解决后再提交。"""
+        path = self.path(task_id)
+        if not (path.exists() and self._is_worktree(path)):
+            raise WorkspaceError(f"任务 T{task_id} 还没有工作区，请先调用 prepare_workspace")
+        if self._changed_files(path):
+            raise WorkspaceError("工作区有未提交的改动，请先 commit_work 再同步")
+        main = self.main_branch()
+        email = f"{author}@agent-hub.local"
+        proc = self._git("-c", f"user.name={author}", "-c", f"user.email={email}",
+                         "merge", "--no-edit", main, cwd=path, check=False)
+        conflicts = self._conflicts(path)
+        if proc.returncode != 0 and not conflicts:
+            raise WorkspaceError(f"同步 {main} 失败：{(proc.stderr or proc.stdout).strip()}")
+        return {**self.info(task_id), "synced_from": main, "conflicts": conflicts}
+
+    # ------------------------------------------------------------------ 主 agent 用
+
+    def merge(self, task_id: int, title: str, actor: str) -> dict[str, Any]:
+        """把任务分支合并进主分支并清理工作区。冲突时撤销合并并返回冲突文件。"""
+        branch = self.branch(task_id)
+        if not self._branch_exists(branch):
+            raise WorkspaceError(f"分支 {branch} 不存在")
+        main = self.main_branch()
+        path = self.path(task_id)
+        if path.exists() and self._is_worktree(path) and self._changed_files(path):
+            raise WorkspaceError(f"T{task_id} 的工作区有验收后未提交的改动：{', '.join(self._changed_files(path))}")
+        dirty = [f for f in self._changed_files(self.root) if not f.startswith((".worktrees/", ".agent-hub/"))]
+        if dirty:
+            raise WorkspaceError(f"项目根目录有未提交的改动，无法合并：{', '.join(dirty[:10])}")
+        email = f"{actor}@agent-hub.local"
+        proc = self._git("-c", f"user.name={actor}", "-c", f"user.email={email}",
+                         "merge", "--no-ff", "-m", f"合并任务 #{task_id}：{title}", branch, check=False)
+        if proc.returncode != 0:
+            conflicts = self._conflicts(self.root)
+            self._git("merge", "--abort", check=False)
+            if not conflicts:
+                raise WorkspaceError(f"合并失败：{(proc.stderr or proc.stdout).strip()}")
+            return {"merged": False, "conflicts": conflicts, "branch": branch, "main": main}
+        commit = self._head(self.root)
+        self.remove(task_id)
+        return {"merged": True, "commit": commit, "branch": branch, "main": main}
+
+    def remove(self, task_id: int) -> None:
+        path, branch = self.path(task_id), self.branch(task_id)
+        if path.exists() and self._is_worktree(path):
+            self._git("worktree", "remove", "--force", str(path))
+        self._git("worktree", "prune", check=False)
+        if self._branch_exists(branch):
+            self._git("branch", "-D", branch, check=False)

@@ -32,8 +32,8 @@ def test_tools_are_scoped_by_role(tmp_path):
         worker = await tool_names(build_server(board, "w", "worker", ["backend"]))
         rev = await tool_names(build_server(board, "r", "reviewer"))
         assert common <= orch and common <= worker and common <= rev
-        assert {"create_task", "submit_plan", "assign_task", "reactivate_task", "mark_merged"} <= orch
-        assert worker - common == {"start_task", "submit_task"}
+        assert {"create_task", "submit_plan", "assign_task", "reactivate_task", "merge_task", "mark_merged"} <= orch
+        assert worker - common == {"start_task", "prepare_workspace", "commit_work", "sync_workspace", "submit_task"}
         assert rev - common == {"start_review", "submit_review"}
 
     anyio.run(run)

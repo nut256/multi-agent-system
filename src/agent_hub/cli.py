@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -12,6 +14,8 @@ from typing import Any
 
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import GoalStatus, Role
+from .permissions import POLICY_FILE, load_policy, settings_path, start_command, write_agent_settings
+from .workspace import WORKTREES_DIR
 
 HUB_DIR = ".agent-hub"
 DB_NAME = "board.db"
@@ -101,22 +105,41 @@ def print_task_detail(t: dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------------- 命令
 
+START_PROMPT = "Start working according to your agent-hub role. Communicate in Chinese."
+
+
+def write_agent_files(hub: Path, name: str, role: Role, types: list[str], description: str = "") -> tuple[Path, Path]:
+    """生成一个 agent 的 MCP 配置和安全配置。"""
+    return write_mcp_config(hub, name, role, types, description), write_agent_settings(hub, name, role)
+
+
+def configured_agents(hub: Path) -> list[tuple[str, Role]]:
+    """读取 .agent-hub/mcp/ 下已配置的 agent（名字和角色）。"""
+    out = []
+    for cfg in sorted((hub / "mcp").glob("*.json")):
+        args = json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["agent-hub"]["args"]
+        out.append((cfg.stem, Role(args[args.index("--role") + 1])))
+    return out
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     root = Path(args.dir).resolve()
     hub = root / HUB_DIR
     hub.mkdir(parents=True, exist_ok=True)
     (hub / ".gitignore").write_text("*\n", encoding="utf-8")
     Board(hub / DB_NAME).close()
+    load_policy(hub)
     print(f"已初始化黑板：{hub / DB_NAME}")
+    print(f"安全策略：{hub / POLICY_FILE}（修改后运行 `agent-hub policy apply`）")
     if not args.no_agents:
-        print("\n已生成 agent 的 MCP 配置：")
+        print("\n已生成 agent 配置：")
         for name, role, types in DEFAULT_AGENTS:
-            path = write_mcp_config(hub, name, role, types)
-            print(f"  {name:<14} {role.value:<13} {','.join(types) or '-':<18} {path}")
-        print("\n在项目目录分别打开终端，启动各个 agent，例如：")
+            write_agent_files(hub, name, role, types)
+            print(f"  {name:<14} {role.value:<13} {','.join(types) or '-'}")
+        print("\n在项目目录分别打开终端，启动各个 agent：")
         for name, _, _ in DEFAULT_AGENTS:
-            print(f"  claude --mcp-config {HUB_DIR}/mcp/{name}.json")
-        print("\n每个 agent 启动后对它说：“开始工作”。")
+            print(f"  agent-hub start {name}")
+        print("\nagent 运行在沙箱里：只能写项目目录、不能联网，不在白名单里的操作会被直接拒绝。")
     if not (root / ".git").exists():
         print("\n提示：该目录还不是 git 仓库。agent 用 git 分支和 worktree 协作，请先运行 `git init` 并做一次初始提交。")
 
@@ -127,8 +150,40 @@ def cmd_add_agent(args: argparse.Namespace) -> None:
     types = [t for t in (args.types or "").split(",") if t.strip()]
     if role == Role.WORKER and not types:
         raise SystemExit("执行 agent 需要用 --types 指定任务类型")
-    path = write_mcp_config(db.parent, args.name, role, types, args.description or "")
-    print(f"已生成：{path}\n启动：claude --mcp-config {path}")
+    write_agent_files(db.parent, args.name, role, types, args.description or "")
+    print(f"已生成 {args.name} 的配置。启动：agent-hub start {args.name}")
+
+
+def cmd_policy(args: argparse.Namespace) -> None:
+    hub = find_db(args.db).parent
+    if args.policy_cmd == "show":
+        print(json.dumps(load_policy(hub), ensure_ascii=False, indent=2))
+        return
+    agents = configured_agents(hub)
+    for name, role in agents:
+        write_agent_settings(hub, name, role)
+    print(f"已按 {hub / POLICY_FILE} 重新生成 {len(agents)} 个 agent 的安全配置：{', '.join(n for n, _ in agents)}")
+    print("正在运行的 agent 需要重启才会生效。")
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    hub = find_db(args.db).parent
+    if not (hub / "mcp" / f"{args.name}.json").exists():
+        raise SystemExit(f"没有名为 {args.name} 的 agent。可用：{', '.join(n for n, _ in configured_agents(hub)) or '无'}")
+    role = dict(configured_agents(hub))[args.name]
+    if not settings_path(hub, args.name).exists():
+        write_agent_settings(hub, args.name, role)
+    cmd = start_command(hub, args.name, args.prompt)
+    if args.print:
+        print(" ".join(shlex.quote(c) for c in cmd))
+        return
+    if shutil.which("claude") is None:
+        raise SystemExit("找不到 claude 命令，请先安装 Claude Code")
+    # 沙箱在启动时逐项挂载项目根目录下已有的条目，之后在根目录新建的目录在沙箱里看不到。
+    # 所以要在启动前建好 .worktrees/，之后在它里面新建的任务工作区就都能看到。
+    (hub.parent / WORKTREES_DIR).mkdir(exist_ok=True)
+    os.chdir(hub.parent)  # agent 的工作目录是项目根目录
+    os.execvp(cmd[0], cmd)
 
 
 def cmd_status(board: Board, args: argparse.Namespace) -> None:
@@ -290,11 +345,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("dir", nargs="?", default=".")
     s.add_argument("--no-agents", action="store_true", help="不生成默认 agent 配置")
 
-    s = sub.add_parser("add-agent", help="生成一个新 agent 的 MCP 配置")
+    s = sub.add_parser("add-agent", help="增加一个 agent，生成它的 MCP 配置和安全配置")
     s.add_argument("name")
     s.add_argument("--role", required=True, choices=[r.value for r in Role])
     s.add_argument("--types", help="任务类型，逗号分隔（执行 agent 必填）")
     s.add_argument("--description")
+
+    s = sub.add_parser("start", help="在沙箱和权限白名单下启动一个 agent（Claude Code）")
+    s.add_argument("name")
+    s.add_argument("--prompt", default=START_PROMPT, help="启动后的第一句话")
+    s.add_argument("--print", action="store_true", help="只打印启动命令，不执行")
+
+    s = sub.add_parser("policy", help="查看或重新应用 agent 安全策略")
+    ps = s.add_subparsers(dest="policy_cmd", required=True)
+    ps.add_parser("show", help="显示当前策略")
+    ps.add_parser("apply", help="按 policy.json 重新生成所有 agent 的安全配置")
 
     s = sub.add_parser("status", help="查看需要你处理的事项和整体进度")
     s.add_argument("--all", action="store_true", help="同时显示已读的留言")
@@ -356,6 +421,10 @@ def main(argv: list[str] | None = None) -> None:
             return cmd_init(args)
         if args.cmd == "add-agent":
             return cmd_add_agent(args)
+        if args.cmd == "start":
+            return cmd_start(args)
+        if args.cmd == "policy":
+            return cmd_policy(args)
         board = Board(find_db(args.db), BoardConfig.from_env())
         {
             "status": cmd_status, "goal": cmd_goal, "task": cmd_task,

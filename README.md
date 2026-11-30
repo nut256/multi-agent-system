@@ -24,7 +24,7 @@ cd ~/code/todo-app
 agent-hub init
 ```
 
-会生成 `.agent-hub/board.db`（黑板）和默认 3 个 agent 的 MCP 配置：
+会生成 `.agent-hub/board.db`（黑板）、安全策略 `.agent-hub/policy.json`，以及默认 3 个 agent 的 MCP 配置和安全配置：
 
 | 名字 | 角色 | 任务类型 |
 |---|---|---|
@@ -32,21 +32,21 @@ agent-hub init
 | reviewer | 验收 agent | - |
 | worker | 执行 agent | backend, frontend |
 
-**2. 分别在 3 个终端启动 agent**，每个启动后对它说“开始工作”
+**2. 分别在 3 个终端启动 agent**
 
 ```bash
-claude --mcp-config .agent-hub/mcp/orchestrator.json
+agent-hub start orchestrator
 ```
 
 ```bash
-claude --mcp-config .agent-hub/mcp/worker.json
+agent-hub start worker
 ```
 
 ```bash
-claude --mcp-config .agent-hub/mcp/reviewer.json
+agent-hub start reviewer
 ```
 
-每个 agent 会从 MCP 服务收到自己角色的工作说明，并通过 `wait_for_work` 循环等待任务。
+每个 agent 会在沙箱和权限白名单下启动（见下文“agent 安全配置”），从 MCP 服务收到自己角色的工作说明，并通过 `wait_for_work` 循环等待任务。
 
 **3. 提交目标**
 
@@ -80,6 +80,50 @@ agent-hub events -f
 agent-hub goal accept 1
 ```
 
+## agent 安全配置
+
+`agent-hub start` 用 Claude Code 的两层机制限制 agent：
+
+**1. 沙箱（系统级，Linux 上用 bubblewrap）**：所有 Bash 命令
+- 只能写项目目录，不能写黑板目录 `.agent-hub/`
+- `.git` 是只读的（git 写操作由 agent-hub 代办，见下文）
+- 不能联网（可以在 `policy.json` 的 `network_allowed_domains` 里放行域名）
+- 沙箱启动失败时直接拒绝运行，而不是无保护地运行
+
+**2. 权限白名单（工具级）**：以 `dontAsk` 模式运行，不在白名单里的操作直接拒绝，不会弹窗卡住；也不允许切换到跳过权限确认的模式。
+
+| | 主 agent | 执行 agent | 验收 agent |
+|---|---|---|---|
+| 黑板工具 | ✓ | ✓ | ✓ |
+| 读文件、搜索 | ✓ | ✓ | ✓ |
+| 编辑文件 | ✗ | 只限 `.worktrees/` | ✗ |
+| Bash（在沙箱里） | ✓ | ✓ | ✓ |
+| WebFetch / WebSearch | ✗ | ✗ | ✗ |
+| 读 `~/.ssh`、`~/.aws`、`.env` 等 | ✗ | ✗ | ✗ |
+
+**git 由 agent-hub 代办**：沙箱里 `.git` 是只读的，agent 不能自己 commit。MCP 服务运行在沙箱外，负责：
+- 执行 agent：`prepare_workspace`（建工作区 `.worktrees/task-<id>`）、`commit_work`、`sync_workspace`（同步主分支）；`submit_task` 会自动提交并记录分支和提交号
+- 主 agent：`merge_task` 合并到主分支并清理工作区。有冲突时自动撤销合并，把任务退回执行 agent（不计入打回次数）
+
+**调整策略**：编辑 `.agent-hub/policy.json`，例如允许访问 PyPI、给执行 agent 加一条规则：
+
+```json
+{
+  "sandbox": true,
+  "network_allowed_domains": ["pypi.org", "files.pythonhosted.org"],
+  "roles": {
+    "worker": {"allow": ["Bash(npm test *)"], "deny": []}
+  }
+}
+```
+
+然后运行 `agent-hub policy apply`，并重启 agent。
+
+**注意事项**（实测得出）：
+- Linux 需要安装 `bubblewrap` 和 `socat`
+- 沙箱里每条命令有独立的网络空间：测试服务时要在同一条命令里启动服务、请求、再关掉；不要用括号把命令包成子 shell
+- 不要在策略里写相对项目目录、带通配符的 `Read` 禁令（如 `Read(**/.env)`），沙箱会因此把整个项目目录盖住
+
 ## 网页看板
 
 上面的审批、看进度、留言，也可以在网页上完成：
@@ -104,6 +148,8 @@ agent-hub web
 
 | 命令 | 作用 |
 |---|---|
+| `agent-hub start <名字> [--print]` | 在沙箱和权限白名单下启动 agent（`--print` 只打印命令） |
+| `agent-hub policy show` / `apply` | 查看安全策略 / 按策略重新生成各 agent 的安全配置 |
 | `agent-hub web [--port 8780]` | 启动网页看板 |
 | `agent-hub status [--all]` | 需要你处理的事项、新留言（看过即标为已读，`--all` 连已读一起显示）、agent 状态、进度 |
 | `agent-hub set-types worker backend,frontend,docs` | 修改执行 agent 的任务类型，立即生效，不用重启 |
@@ -147,6 +193,8 @@ src/agent_hub/
   board.py       黑板：SQLite 存储 + 全部流转规则
   server.py      MCP 服务，按角色暴露工具
   cli.py         人用的命令行工具
+  workspace.py   任务工作区：代替 agent 执行 git 写操作（建 worktree、提交、同步、合并）
+  permissions.py 为每个 agent 生成 Claude Code 安全配置（沙箱 + 权限白名单）
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）
   prompts/       各角色的工作说明（作为 MCP instructions 下发）

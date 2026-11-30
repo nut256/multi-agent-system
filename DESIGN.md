@@ -162,6 +162,15 @@ draft ──(人审批拆分)──> assigned ──> in_progress ──> submit
 - 安全：默认只监听本机；校验 Host 头防 DNS 重绑定；写请求必须是 JSON 并带 `X-Agent-Hub` 头，防跨站伪造；内容只用 `textContent` 渲染，并设置严格的 CSP（不允许行内脚本和样式）。
 - 接口：`GET /api/overview`、`/api/goals/<id>`、`/api/tasks/<id>`、`/api/events`、`/api/inbox`；`POST /api/goals`、`/api/goals/<id>/{approve,reject,accept,reopen,cancel}`、`/api/tasks/<id>/cancel`、`/api/messages`、`/api/inbox/read`、`/api/agents/<name>/types`。
 
+## 8.4 第二阶段：agent 安全配置
+
+- 每个 agent 用 `agent-hub start` 启动，带上生成的 `--settings`（`.agent-hub/claude/<名字>.json`）、`--permission-mode dontAsk` 和 `--strict-mcp-config`。
+- 两层防护：Claude Code 沙箱（Bash 只能写项目目录、不能联网、不能写 `.agent-hub/`、`.git` 只读）+ 按角色的权限白名单（不在白名单里的直接拒绝，禁止切换到跳过权限确认）。
+- **git 写操作由 agent-hub 代办**（`workspace.py`）：沙箱会强制把 `.git/worktrees` 设为只读，agent 无法在 worktree 里提交。MCP 服务在沙箱外运行，新增工具 `prepare_workspace`、`commit_work`、`sync_workspace`（执行 agent）和 `merge_task`（主 agent）。合并由系统完成，“已合并”标记因此一定真实。
+- 合并冲突：`merge_task` 撤销合并，任务从 done 退回 rejected（`return_for_rework`，不计入打回次数），执行 agent 用 `sync_workspace` 把主分支同步进来、解决冲突后重新提交。
+- 可调整部分在 `.agent-hub/policy.json`（沙箱开关、放行域名、各角色额外的 allow/deny），`agent-hub policy apply` 重新生成。
+- 实测约束和排查过程见 [docs/phase2-permissions-log.md](docs/phase2-permissions-log.md)。
+
 ## 9. 技术栈
 
 - 语言：**Python 3.11+**

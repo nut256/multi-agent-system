@@ -22,6 +22,7 @@ const EVENT_ZH = {
   task_unblocked: "任务解除阻塞", task_started: "开始执行", task_submitted: "提交验收", review_started: "开始验收",
   task_done: "验收通过", task_rejected: "打回任务", task_escalated: "任务升级", task_cancelled: "取消了任务",
   task_merged: "合并了任务", task_reclaimed: "收回任务", review_reclaimed: "收回验收",
+  task_returned: "因合并冲突退回任务",
   agent_registered: "接入", agent_online: "上线", agent_offline: "离线", agent_types_changed: "修改了任务类型",
   message: "留言",
 };

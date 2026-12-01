@@ -223,7 +223,10 @@ def build_server(
 
         @tool
         def mark_merged(task_id: int) -> dict[str, Any]:
-            """仅用于不经过工作区、已由人手动合并的任务。正常情况请用 merge_task。"""
+            """校验 Git 后标记已由人手动合并的任务。正常情况请用 merge_task。"""
+            t = board.get_task(task_id)
+            commit = next((a["value"] for a in reversed(t["artifacts"]) if a["kind"] == "commit"), None)
+            ws().verify_merged(task_id, commit)
             return board.mark_merged(name, task_id)
 
     # ---------------------------------------------------------------- 执行 agent

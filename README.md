@@ -32,21 +32,21 @@ agent-hub init
 | reviewer | 验收 agent | - |
 | worker | 执行 agent | backend, frontend |
 
-**2. 分别在 3 个终端启动 agent**
+**2. 一键启动**
+
+```bash
+agent-hub up --web
+```
+
+守护进程会托管所有 agent，`--web` 同时启动网页看板（http://127.0.0.1:8780/）。agent 不会一直开着：**某个 agent 有新的待办时，守护进程才拉起它处理一轮**，处理完就退出，所以没有工作时不消耗 token。每个 agent 都在沙箱和权限白名单下运行（见下文“agent 安全配置”）。
+
+也可以不用守护进程，手动在 3 个终端里分别启动长期运行的 agent，方便直接观察和对话：
 
 ```bash
 agent-hub start orchestrator
 ```
 
-```bash
-agent-hub start worker
-```
-
-```bash
-agent-hub start reviewer
-```
-
-每个 agent 会在沙箱和权限白名单下启动（见下文“agent 安全配置”），从 MCP 服务收到自己角色的工作说明，并通过 `wait_for_work` 循环等待任务。
+（`worker`、`reviewer` 同理。）不要同时用两种方式启动同一个 agent。
 
 **3. 提交目标**
 
@@ -79,6 +79,27 @@ agent-hub events -f
 ```bash
 agent-hub goal accept 1
 ```
+
+## 一键启动（守护进程）
+
+`agent-hub up` 每 3 秒查看一次黑板，按下面的规则调度 agent：
+
+| 规则 | 说明 |
+|---|---|
+| 有新事才拉起 | 出现新的待办或留言时，用 `claude -p` 拉起对应 agent 处理一轮，处理完退出。一轮之后还留着的事项（例如主 agent 在等人决定）不会反复触发 |
+| 没做完会续跑 | 正常退出但手上还有做到一半的任务，最多续跑 2 轮；仍没做完就给人留言 |
+| 异常自动重启 | 异常退出或单轮超时（默认 30 分钟）后按 10 秒、20 秒、40 秒……退避重试，最长 5 分钟；连续失败 5 次就暂停该 agent 并给人留言 |
+| 用量上限 | 遇到 Claude 订阅的用量上限时不算失败，等到提示里的重置时间再拉起，只通知一次 |
+| 保持在线 | 托管期间 agent 一直算在线，空闲时不会被判离线、收回任务 |
+
+| 命令 | 作用 |
+|---|---|
+| `agent-hub up [名字…] [--web] [--run-timeout 秒]` | 启动守护进程（默认托管全部 agent） |
+| `agent-hub down` | 停止守护进程，并终止正在运行的 agent |
+| `agent-hub ps` | 每个 agent 的进程状态：运行中 / 等待工作 / 等待重试 / 已暂停 |
+| `agent-hub logs <名字> [-n 3]` | 最近几轮的输出（保存在 `.agent-hub/logs/<名字>/`，每个 agent 保留 50 轮） |
+
+看板的 agent 栏也会显示进程状态和运行轮数。
 
 ## agent 安全配置
 
@@ -195,6 +216,7 @@ src/agent_hub/
   cli.py         人用的命令行工具
   workspace.py   任务工作区：代替 agent 执行 git 写操作（建 worktree、提交、同步、合并）
   permissions.py 为每个 agent 生成 Claude Code 安全配置（沙箱 + 权限白名单）
+  supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）
   prompts/       各角色的工作说明（作为 MCP instructions 下发）

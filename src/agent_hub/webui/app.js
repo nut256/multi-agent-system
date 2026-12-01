@@ -530,8 +530,25 @@ function renderAgents() {
         a.role === "worker" ? h("div", { class: "line" }, ...a.types.map((t) => h("span", { class: "tag" }, t)),
           h("button", { class: "btn-link", type: "button", onclick: () => editTypes(a) }, "修改")) : null,
         h("div", { class: "line" }, ...line),
+        runtimeLine(a.runtime),
       )));
   }
+}
+
+const RUNTIME_ZH = { idle: "等待工作", running: "运行中", backoff: "等待重试", rate_limited: "用量上限", failed: "已暂停", stopped: "已停止" };
+const RUNTIME_TAG = { idle: "", running: "good", backoff: "warn", rate_limited: "warn", failed: "bad", stopped: "" };
+
+/** 守护进程托管状态（agent-hub up）。没被托管过的 agent 不显示。 */
+function runtimeLine(r) {
+  if (!r) return null;
+  const supervised = r.supervised || r.state === "stopped";
+  const state = supervised ? r.state : "unsupervised";
+  const label = supervised ? (RUNTIME_ZH[r.state] || r.state) : "未托管";
+  const parts = [h("span", { class: `tag ${RUNTIME_TAG[state] || ""}`, title: "agent-hub up 守护进程的托管状态" }, `进程：${label}`)];
+  if (r.run_count) parts.push(h("span", {}, `第 ${r.run_count} 轮`));
+  if (r.failures) parts.push(h("span", { class: "tag bad" }, `连续失败 ${r.failures}`));
+  if (r.detail && supervised) parts.push(h("span", { class: "detail-text", title: r.detail }, r.detail));
+  return h("div", { class: "line" }, ...parts);
 }
 
 async function loadInbox() {

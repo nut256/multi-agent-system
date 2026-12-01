@@ -171,6 +171,17 @@ draft ──(人审批拆分)──> assigned ──> in_progress ──> submit
 - 可调整部分在 `.agent-hub/policy.json`（沙箱开关、放行域名、各角色额外的 allow/deny），`agent-hub policy apply` 重新生成。
 - 实测约束和排查过程见 [docs/phase2-permissions-log.md](docs/phase2-permissions-log.md)。
 
+## 8.5 第二阶段：一键启动
+
+- `agent-hub up` 启动守护进程（`supervisor.py`），托管所有已配置的 agent。
+- **按需拉起，而不是常驻**：常驻的 agent 每次 `wait_for_work` 超时都会醒来一次，空闲时也在消耗 token。守护进程改为自己轮询黑板（`Board.peek_work()`，只读、不标已读），有新待办时才用 `claude -p` 拉起一轮“单轮模式”会话（MCP 服务加 `--mode cycle`，角色说明随之改为“处理完当前待办就结束”）。
+- 待办指纹：每个待办事项生成一个包含状态的键。一轮正常结束时，开始时看到的键记为“已看过”；只有出现新键才再次拉起，避免主 agent 在等人决定时被反复拉起。
+- 未完成续跑、失败指数退避、连续失败暂停、单轮超时，都会给人留言。
+- 进程状态写入新表 `agent_runtime`（看板和 `agent-hub ps` 读取），守护进程超过 30 秒没更新时视为未托管。
+- 遇到 Claude 用量上限时不计入失败，按提示里的重置时间等待后再拉起。
+- 实战记录见 [docs/phase2-supervisor-log.md](docs/phase2-supervisor-log.md)。
+- 同一项目只能有一个守护进程（`.agent-hub/supervisor.pid`）。
+
 ## 9. 技术栈
 
 - 语言：**Python 3.11+**

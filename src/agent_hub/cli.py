@@ -166,6 +166,72 @@ def cmd_policy(args: argparse.Namespace) -> None:
     print("正在运行的 agent 需要重启才会生效。")
 
 
+RUNTIME_ZH = {"idle": "等待工作", "running": "运行中", "backoff": "等待重试", "rate_limited": "用量上限", "failed": "已暂停", "stopped": "已停止"}
+
+
+def cmd_up(args: argparse.Namespace) -> None:
+    import signal
+    import threading
+
+    from .supervisor import Supervisor, SupervisorConfig
+
+    hub = find_db(args.db).parent
+    config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
+    sup = Supervisor(hub, args.names or None, config)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: sup.stop())
+    web = None
+    if args.web:
+        from .web import make_server
+
+        web = make_server(Board(hub / DB_NAME, BoardConfig.from_env()), "127.0.0.1", args.port)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        print(f"看板：http://127.0.0.1:{web.server_address[1]}/")
+    names = ", ".join(sup.slots)
+    print(f"已托管 {len(sup.slots)} 个 agent：{names}")
+    print("有待办时自动拉起对应的 agent，处理完自动退出；日志在 .agent-hub/logs/。按 Ctrl-C 或运行 agent-hub down 停止。")
+    try:
+        sup.run_forever()
+    finally:
+        if web is not None:
+            web.shutdown()
+            web.server_close()
+    print("守护进程已停止。")
+
+
+def cmd_down(args: argparse.Namespace) -> None:
+    from .supervisor import stop_running
+
+    pid = stop_running(find_db(args.db).parent)
+    print("没有正在运行的守护进程。" if pid is None else f"已停止守护进程（pid {pid}）。")
+
+
+def cmd_ps(board: Board, args: argparse.Namespace) -> None:
+    runtime = board.list_runtime()
+    if not runtime:
+        print("没有守护进程托管的 agent。用 agent-hub up 启动。")
+        return
+    alive = any(r["supervised"] for r in runtime.values())
+    print("守护进程：" + ("运行中" if alive else "未运行（以下是最后一次记录的状态）"))
+    for name, r in runtime.items():
+        state = RUNTIME_ZH.get(r["state"], r["state"]) if r["supervised"] or r["state"] == "stopped" else "未托管"
+        pid = f"pid {r['pid']}" if r["pid"] else ""
+        print(f"  {name:<14} {state:<6} 第 {r['run_count']} 轮  失败 {r['failures']}  {pid:<10} {r['detail']}")
+
+
+def cmd_logs(board: Board, args: argparse.Namespace) -> None:
+    from .supervisor import LOG_DIR
+
+    logs = sorted((Path(board.path).parent / LOG_DIR / args.name).glob("*.log"))
+    if not logs:
+        print(f"{args.name} 还没有日志。")
+        return
+    for path in logs[-args.n:]:
+        print(f"==> {path.name}")
+        print(path.read_text(encoding="utf-8", errors="replace").rstrip())
+        print()
+
+
 def cmd_start(args: argparse.Namespace) -> None:
     hub = find_db(args.db).parent
     if not (hub / "mcp" / f"{args.name}.json").exists():
@@ -356,6 +422,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prompt", default=START_PROMPT, help="启动后的第一句话")
     s.add_argument("--print", action="store_true", help="只打印启动命令，不执行")
 
+    s = sub.add_parser("up", help="一键托管所有 agent：有待办时自动拉起，异常时自动重启")
+    s.add_argument("names", nargs="*", help="只托管这些 agent（默认全部）")
+    s.add_argument("--web", action="store_true", help="同时启动网页看板")
+    s.add_argument("--port", type=int, default=8780, help="看板端口")
+    s.add_argument("--poll", type=float, default=3.0, help="检查黑板的间隔秒数")
+    s.add_argument("--run-timeout", type=float, default=1800.0, help="单轮最长运行秒数，超时终止")
+
+    sub.add_parser("down", help="停止 agent-hub up 启动的守护进程")
+    sub.add_parser("ps", help="查看守护进程托管的 agent 进程状态")
+    s = sub.add_parser("logs", help="查看 agent 最近几轮的日志")
+    s.add_argument("name")
+    s.add_argument("-n", type=int, default=1, help="显示最近几轮（默认 1）")
+
     s = sub.add_parser("policy", help="查看或重新应用 agent 安全策略")
     ps = s.add_subparsers(dest="policy_cmd", required=True)
     ps.add_parser("show", help="显示当前策略")
@@ -425,10 +504,15 @@ def main(argv: list[str] | None = None) -> None:
             return cmd_start(args)
         if args.cmd == "policy":
             return cmd_policy(args)
+        if args.cmd == "up":
+            return cmd_up(args)
+        if args.cmd == "down":
+            return cmd_down(args)
         board = Board(find_db(args.db), BoardConfig.from_env())
         {
             "status": cmd_status, "goal": cmd_goal, "task": cmd_task,
             "agents": cmd_agents, "msg": cmd_msg, "events": cmd_events, "set-types": cmd_set_types, "web": cmd_web,
+            "ps": cmd_ps, "logs": cmd_logs,
         }[args.cmd](board, args)
     except BoardError as e:
         raise SystemExit(f"错误：{e}") from None

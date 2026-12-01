@@ -138,6 +138,19 @@ CREATE TABLE IF NOT EXISTS events (
     detail      TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_runtime (
+    name        TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    pid         INTEGER,
+    run_count   INTEGER NOT NULL DEFAULT 0,
+    failures    INTEGER NOT NULL DEFAULT 0,
+    last_exit_code INTEGER,
+    last_started_at TEXT,
+    last_finished_at TEXT,
+    last_log    TEXT,
+    detail      TEXT NOT NULL DEFAULT '',
+    heartbeat   TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
@@ -417,6 +430,35 @@ class Board:
     def type_warnings(self, type_: str) -> list[str]:
         return self._type_warnings(type_)
 
+    # ------------------------------------------------------------------ 进程状态（守护进程写入）
+
+    RUNTIME_FIELDS = ("state", "pid", "run_count", "failures", "last_exit_code",
+                      "last_started_at", "last_finished_at", "last_log", "detail")
+    SUPERVISOR_STALE_S = 30
+
+    def set_runtime(self, name: str, **fields: Any) -> None:
+        unknown = set(fields) - set(self.RUNTIME_FIELDS)
+        if unknown:
+            raise BoardError(f"未知的进程状态字段：{', '.join(sorted(unknown))}")
+        now = self._now()
+        with self._tx():
+            if self._q1("SELECT 1 FROM agent_runtime WHERE name=?", name) is None:
+                self.conn.execute("INSERT INTO agent_runtime (name, state, heartbeat) VALUES (?,?,?)",
+                                  (name, fields.get("state", "idle"), now))
+            sets = ", ".join(f"{k}=?" for k in fields)
+            self.conn.execute(f"UPDATE agent_runtime SET {sets}{', ' if sets else ''}heartbeat=? WHERE name=?",
+                              (*fields.values(), now, name))
+
+    def list_runtime(self) -> dict[str, dict[str, Any]]:
+        """各 agent 的进程状态。守护进程超过 30 秒没更新时，supervised 为 False。"""
+        cutoff = (self.clock() - timedelta(seconds=self.SUPERVISOR_STALE_S)).isoformat(timespec="seconds")
+        out = {}
+        for r in self._q("SELECT * FROM agent_runtime ORDER BY name"):
+            d = dict(r)
+            d["supervised"] = r["heartbeat"] >= cutoff
+            out[r["name"]] = d
+        return out
+
     def touch(self, name: str) -> None:
         with self._tx():
             r = self._agent_row(name)
@@ -426,6 +468,7 @@ class Board:
 
     def list_agents(self, role: str | None = None, type_: str | None = None) -> list[dict[str, Any]]:
         self.sweep_stale()
+        runtime = self.list_runtime()
         out = []
         for r in self._q("SELECT * FROM agents ORDER BY role, name"):
             a = self._agent_dict(r)
@@ -439,6 +482,7 @@ class Board:
             )
             a["busy_with"] = [x["id"] for x in active]
             a["status"] = "offline" if not a["online"] else ("busy" if active else "idle")
+            a["runtime"] = runtime.get(a["name"])
             out.append(a)
         return out
 
@@ -903,7 +947,7 @@ class Board:
                 )
         return out
 
-    def _new_messages_for(self, agent: sqlite3.Row) -> list[dict[str, Any]]:
+    def _new_messages_for(self, agent: sqlite3.Row, mark_read: bool = True) -> list[dict[str, Any]]:
         name, role = agent["name"], agent["role"]
         rows = self._q("SELECT * FROM messages WHERE id>? AND author!=? ORDER BY id", agent["last_msg_seen"], name)
         out = []
@@ -919,72 +963,108 @@ class Board:
                 relevant = False
             if relevant:
                 out.append(self._message_dict(m))
-        if rows:
+        if rows and mark_read:
             self.conn.execute("UPDATE agents SET last_msg_seen=? WHERE name=?", (rows[-1]["id"], name))
         return out
 
     # ------------------------------------------------------------------ 收件箱
 
     def inbox(self, name: str) -> dict[str, Any]:
-        """返回该 agent 现在需要处理的事项。has_work 为 True 表示有事可做。"""
+        """返回该 agent 现在需要处理的事项。has_work 为 True 表示有事可做。留言会被标为已读。"""
         self.sweep_stale()
         self.touch(name)
         with self._tx():
             a = self._agent_row(name)
-            role = Role(a["role"])
-            box: dict[str, Any] = {"agent": name, "role": role}
-            if role == Role.WORKER:
-                types = json.loads(a["types"])
-                box["my_types"] = types
-                marks = ",".join("?" * len(types))
-                rows = self._q(
-                    f"""SELECT * FROM tasks WHERE
-                        (assignee=? AND status IN (?,?,?))
-                        OR (assignee IS NULL AND status=? AND type IN ({marks}))
-                        ORDER BY id""",
-                    name, TaskStatus.IN_PROGRESS, TaskStatus.REJECTED, TaskStatus.ASSIGNED, TaskStatus.ASSIGNED, *types,
-                )
-                box["my_tasks"] = [self._task_dict(r) for r in rows]
-                box["upcoming_blocked"] = [
-                    self._task_dict(r) for r in self._q("SELECT * FROM tasks WHERE assignee=? AND status=? ORDER BY id", name, TaskStatus.BLOCKED)
-                ]
-                actionable = bool(box["my_tasks"])
-            elif role == Role.REVIEWER:
-                rows = self._q(
-                    "SELECT * FROM tasks WHERE (status=? AND (assignee IS NULL OR assignee!=?)) OR (status=? AND reviewer=?) ORDER BY id",
-                    TaskStatus.SUBMITTED, name, TaskStatus.REVIEWING, name,
-                )
-                box["review_queue"] = [self._task_dict(r) for r in rows]
-                actionable = bool(rows)
-            else:
-                box["goals_needing_plan"] = [
-                    self._goal_dict(g)
-                    for g in self._q("SELECT * FROM goals WHERE status IN (?,?) ORDER BY id", GoalStatus.OPEN, GoalStatus.ACTIVE)
-                    if g["status"] == GoalStatus.OPEN
-                    or not self._q1("SELECT 1 FROM tasks WHERE goal_id=? AND status NOT IN (?,?)", g["id"], TaskStatus.DONE, TaskStatus.CANCELLED)
-                ]
-                box["escalated_tasks"] = [self._task_dict(r) for r in self._q("SELECT * FROM tasks WHERE status=? ORDER BY id", TaskStatus.ESCALATED)]
-                box["done_unmerged"] = [
-                    self._task_dict(r)
-                    for r in self._q(
-                        "SELECT * FROM tasks WHERE status=? AND merged=0 AND id IN (SELECT task_id FROM artifacts WHERE kind IN ('branch','worktree','commit')) ORDER BY id",
-                        TaskStatus.DONE,
-                    )
-                ]
-                # 没人能接的任务：指派给离线 agent，或类型池里没有在线 agent
-                online = {r["name"]: json.loads(r["types"]) for r in self._q("SELECT name, types FROM agents WHERE role=? AND online=1", Role.WORKER)}
-                needs = []
-                for r in self._q("SELECT * FROM tasks WHERE status IN (?,?) ORDER BY id", TaskStatus.ASSIGNED, TaskStatus.REJECTED):
-                    if r["assignee"] is not None:
-                        if r["assignee"] not in online:
-                            needs.append(self._task_dict(r))
-                    elif not any(r["type"] in ts for ts in online.values()):
-                        needs.append(self._task_dict(r))
-                box["needs_assignment"] = needs
-                actionable = any(box[k] for k in ("goals_needing_plan", "escalated_tasks", "done_unmerged", "needs_assignment"))
+            box, actionable = self._work_items(a)
             box["new_messages"] = self._new_messages_for(a)
             box["has_work"] = actionable or bool(box["new_messages"])
         return box
+
+    def peek_work(self, name: str) -> dict[str, Any]:
+        """只读地查看 agent 的待办，不标记已读、不更新心跳。供守护进程判断是否需要拉起 agent。
+
+        keys：每个待办事项的指纹（事项或其状态变化时指纹随之变化），用来判断“有没有新的事”。
+        unfinished：agent 自己做到一半的任务（执行中 / 验收中），一轮结束后还剩着说明没做完。
+        """
+        a = self._agent_row(name)
+        box, _ = self._work_items(a)
+        msgs = self._new_messages_for(a, mark_read=False)
+        role = Role(a["role"])
+        keys: list[str] = [f"msg:{m['id']}" for m in msgs]
+        unfinished: list[int] = []
+        if role == Role.WORKER:
+            for t in box["my_tasks"]:
+                keys.append(f"task:{t['id']}:{t['status']}:{t['reject_count']}")
+                if t["status"] == TaskStatus.IN_PROGRESS:
+                    unfinished.append(t["id"])
+        elif role == Role.REVIEWER:
+            for t in box["review_queue"]:
+                attempt = len(self._q("SELECT 1 FROM submissions WHERE task_id=?", t["id"]))
+                keys.append(f"review:{t['id']}:{attempt}")
+                if t["status"] == TaskStatus.REVIEWING:
+                    unfinished.append(t["id"])
+        else:
+            keys += [f"plan:{g['id']}:{g['status']}:{g['updated_at']}" for g in box["goals_needing_plan"]]
+            keys += [f"escalated:{t['id']}:{t['updated_at']}" for t in box["escalated_tasks"]]
+            keys += [f"merge:{t['id']}:{t['updated_at']}" for t in box["done_unmerged"]]
+            keys += [f"assign:{t['id']}:{t['assignee']}:{t['updated_at']}" for t in box["needs_assignment"]]
+            unfinished = [t["id"] for t in box["done_unmerged"]]
+        return {"agent": name, "role": role.value, "keys": sorted(keys), "unfinished": unfinished}
+
+    def _work_items(self, a: sqlite3.Row) -> tuple[dict[str, Any], bool]:
+        name = a["name"]
+        role = Role(a["role"])
+        box: dict[str, Any] = {"agent": name, "role": role}
+        if role == Role.WORKER:
+            types = json.loads(a["types"])
+            box["my_types"] = types
+            marks = ",".join("?" * len(types))
+            rows = self._q(
+                f"""SELECT * FROM tasks WHERE
+                    (assignee=? AND status IN (?,?,?))
+                    OR (assignee IS NULL AND status=? AND type IN ({marks}))
+                    ORDER BY id""",
+                name, TaskStatus.IN_PROGRESS, TaskStatus.REJECTED, TaskStatus.ASSIGNED, TaskStatus.ASSIGNED, *types,
+            )
+            box["my_tasks"] = [self._task_dict(r) for r in rows]
+            box["upcoming_blocked"] = [
+                self._task_dict(r) for r in self._q("SELECT * FROM tasks WHERE assignee=? AND status=? ORDER BY id", name, TaskStatus.BLOCKED)
+            ]
+            actionable = bool(box["my_tasks"])
+        elif role == Role.REVIEWER:
+            rows = self._q(
+                "SELECT * FROM tasks WHERE (status=? AND (assignee IS NULL OR assignee!=?)) OR (status=? AND reviewer=?) ORDER BY id",
+                TaskStatus.SUBMITTED, name, TaskStatus.REVIEWING, name,
+            )
+            box["review_queue"] = [self._task_dict(r) for r in rows]
+            actionable = bool(rows)
+        else:
+            box["goals_needing_plan"] = [
+                self._goal_dict(g)
+                for g in self._q("SELECT * FROM goals WHERE status IN (?,?) ORDER BY id", GoalStatus.OPEN, GoalStatus.ACTIVE)
+                if g["status"] == GoalStatus.OPEN
+                or not self._q1("SELECT 1 FROM tasks WHERE goal_id=? AND status NOT IN (?,?)", g["id"], TaskStatus.DONE, TaskStatus.CANCELLED)
+            ]
+            box["escalated_tasks"] = [self._task_dict(r) for r in self._q("SELECT * FROM tasks WHERE status=? ORDER BY id", TaskStatus.ESCALATED)]
+            box["done_unmerged"] = [
+                self._task_dict(r)
+                for r in self._q(
+                    "SELECT * FROM tasks WHERE status=? AND merged=0 AND id IN (SELECT task_id FROM artifacts WHERE kind IN ('branch','worktree','commit')) ORDER BY id",
+                    TaskStatus.DONE,
+                )
+            ]
+            # 没人能接的任务：指派给离线 agent，或类型池里没有在线 agent
+            online = {r["name"]: json.loads(r["types"]) for r in self._q("SELECT name, types FROM agents WHERE role=? AND online=1", Role.WORKER)}
+            needs = []
+            for r in self._q("SELECT * FROM tasks WHERE status IN (?,?) ORDER BY id", TaskStatus.ASSIGNED, TaskStatus.REJECTED):
+                if r["assignee"] is not None:
+                    if r["assignee"] not in online:
+                        needs.append(self._task_dict(r))
+                elif not any(r["type"] in ts for ts in online.values()):
+                    needs.append(self._task_dict(r))
+            box["needs_assignment"] = needs
+            actionable = any(box[k] for k in ("goals_needing_plan", "escalated_tasks", "done_unmerged", "needs_assignment"))
+        return box, actionable
 
     # ------------------------------------------------------------------ 事件
 

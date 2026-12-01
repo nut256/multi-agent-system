@@ -8,7 +8,7 @@
 - 任务描述有问题或做不了时，用 `post_message` 说明情况，不要自己猜着改需求。
 
 ## 工作循环
-1. 调用 `wait_for_work`。它会在有任务时返回，或超时返回空结果。超时就再调用一次。
+1. {wait_step}
 2. 从 `my_tasks` 里选一个任务（优先处理状态为 `rejected` 和 `in_progress` 的），用 `get_task` 看完整信息：
    要求、验收标准、依赖、历史验收记录（被打回过的话，**先读打回原因**）、留言。
 3. 调用 `start_task`（状态为 in_progress 的任务不需要再调用），再调用 `prepare_workspace` 拿到工作区路径。
@@ -16,7 +16,7 @@
 5. 完成后**自己先逐条对照验收标准检查一遍**，再调用 `submit_task`：
    - `summary`：做了什么、怎么验证的、验收 agent 该怎么检查。
    - 未提交的改动会自动提交；分支、工作区路径、提交号会自动记入产出，不需要自己填。
-6. 回到第 1 步。`new_messages` 里的消息要阅读并处理。
+6. {loop_back}`new_messages` 里的消息要阅读并处理。
 
 ## 工作区和 git
 - 每个任务有独立的工作区 `.worktrees/task-<任务号>`（分支 `task-<任务号>`），由 `prepare_workspace` 创建。

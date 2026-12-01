@@ -285,6 +285,7 @@ a { color: var(--accent); }
 .agent .name { font-weight: 600; display: flex; align-items: center; gap: 6px; }
 .agent .role { font-size: 12px; color: var(--text-3); font-weight: 400; }
 .agent .line { font-size: 12px; color: var(--text-3); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.agent .detail-text { flex-basis: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .inbox li { font-size: 13px; padding: 8px 0; border-bottom: 1px dashed var(--border); }
 .inbox li:last-child { border-bottom: 0; }

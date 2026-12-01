@@ -57,10 +57,11 @@ def build_server(
     types: list[str] | None = None,
     description: str = "",
     workspace: Workspace | None = None,
+    mode: str = "loop",
 ) -> MCPServer:
     role = Role(role)
     agent = board.register_agent(name, role, types, description)
-    mcp = MCPServer(name="agent-hub", instructions=role_instructions(role, name, agent["types"]))
+    mcp = MCPServer(name="agent-hub", instructions=role_instructions(role, name, agent["types"], mode))
 
     def ws() -> Workspace:
         if workspace is None or not workspace.is_repo():
@@ -315,12 +316,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--description", default=os.environ.get("AGENT_DESCRIPTION", ""))
     p.add_argument("--repo", default=os.environ.get("AGENT_HUB_REPO"),
                    help="项目 git 仓库根目录（默认是黑板所在 .agent-hub 目录的上一级）")
+    p.add_argument("--mode", choices=["loop", "cycle"], default="loop",
+                   help="loop：长期会话，用 wait_for_work 等待；cycle：守护进程拉起的单轮会话")
     args = p.parse_args(argv)
 
     board = Board(args.db, BoardConfig.from_env())
     types = [t for t in args.types.split(",") if t.strip()]
     repo = Path(args.repo) if args.repo else Path(args.db).resolve().parent.parent
-    build_server(board, args.name, args.role, types, args.description, Workspace(repo)).run("stdio")
+    build_server(board, args.name, args.role, types, args.description, Workspace(repo), args.mode).run("stdio")
 
 
 if __name__ == "__main__":

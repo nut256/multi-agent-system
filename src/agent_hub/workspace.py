@@ -167,6 +167,26 @@ class Workspace:
 
     # ------------------------------------------------------------------ 主 agent 用
 
+    def verify_merged(self, task_id: int, commit: str | None = None) -> None:
+        """确认任务分支（或删除分支后保留的提交号）已经进入主分支。"""
+        branch = self.branch(task_id)
+        refs = [f"refs/heads/{branch}"] if self._branch_exists(branch) else []
+        if commit is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit):
+                raise WorkspaceError(f"T{task_id} 的提交号无效，无法验证合并")
+            refs.append(f"{commit}^{{commit}}")
+        if not refs:
+            raise WorkspaceError(f"分支 {branch} 不存在，且任务没有记录提交号，无法验证合并")
+        main = self.main_branch()
+        for ref in refs:
+            proc = self._git("merge-base", "--is-ancestor", ref, f"refs/heads/{main}", check=False)
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()
+                raise WorkspaceError(
+                    f"无法确认 T{task_id} 的 {ref} 已合并进 {main}，不能标记为已合并"
+                    + (f"：{detail}" if detail else "")
+                )
+
     def merge(self, task_id: int, title: str, actor: str) -> dict[str, Any]:
         """把任务分支合并进主分支并清理工作区。冲突时撤销合并并返回冲突文件。"""
         branch = self.branch(task_id)

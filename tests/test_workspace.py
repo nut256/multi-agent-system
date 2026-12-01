@@ -158,3 +158,43 @@ def test_return_for_rework_rules(tmp_path):
         board.return_for_rework("boss", tid, "x")
     with pytest.raises(BoardError, match="start_task"):
         board.require_executing("w", tid)
+
+
+def test_mark_merged_verifies_git_before_unlocking_dependencies(repo):
+    board = Board(repo / ".agent-hub" / "board.db")
+    try:
+        boss = build_server(board, "boss", "orchestrator", workspace=Workspace(repo))
+        board.register_agent("w", "worker", ["backend"])
+        board.register_agent("r", "reviewer")
+        gid = board.create_goal("手动合并")["id"]
+        tid = board.create_task("boss", gid, "功能", "backend", "", ["ok"], assignee="w")["id"]
+        dependent = board.create_task("boss", gid, "后续", "backend", "", ["ok"], depends_on=[tid])["id"]
+        board.submit_plan(gid, "boss")
+        board.approve_plan(gid)
+        git(repo, "checkout", "-qb", f"task-{tid}")
+        (repo / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        git(repo, "add", "feature.py")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "feature")
+        commit = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        board.start_task("w", tid)
+        board.submit_task("w", tid, "完成", [{"kind": "commit", "value": commit}])
+        board.start_review("r", tid)
+        board.submit_review("r", tid, "pass", [{"criterion": "ok", "passed": True, "evidence": "已检查"}])
+
+        async def run():
+            async with Client(boss) as client:
+                denied = await client.call_tool("mark_merged", {"task_id": tid})
+                assert denied.is_error and "不能标记" in denied.content[0].text
+                assert not board.get_task(tid)["merged"]
+                assert board.get_task(dependent)["status"] == "blocked"
+
+                git(repo, "merge", "--ff-only", f"task-{tid}")
+                git(repo, "branch", "-d", f"task-{tid}")
+                marked = data(await client.call_tool("mark_merged", {"task_id": tid}))
+                assert marked["merged"]
+                assert board.get_task(dependent)["status"] == "assigned"
+
+        anyio.run(run)
+    finally:
+        board.close()

@@ -1,6 +1,6 @@
 # 多 Agent 协作工作环境 · 设计文档（草稿 v0.1）
 
-待实施的[提交队列和固定版本验收方案](docs/submission-review-workflow.md)说明按提交排队、固定验收快照和历史索引。它是现有流程的后续设计，运行代码尚未实现。
+提交和验收按[提交队列和固定版本验收方案](docs/submission-review-workflow.md)运行（见第 8.6 节）。
 
 ## 1. 目标
 
@@ -183,6 +183,15 @@ draft ──(人审批拆分)──> assigned ──> in_progress ──> submit
 - 遇到 Claude 用量上限时不计入失败，按提示里的重置时间等待后再拉起。
 - 实战记录见 [docs/phase2-supervisor-log.md](docs/phase2-supervisor-log.md)。
 - 同一项目只能有一个守护进程（`.agent-hub/supervisor.pid`）。
+
+## 8.6 第三阶段：提交队列和固定版本验收
+
+- 详细方案见 [docs/submission-review-workflow.md](docs/submission-review-workflow.md)，实现记录见 [docs/phase3-submission-queue-log.md](docs/phase3-submission-queue-log.md)。
+- 排队单位从“待验收的任务”改为“任务的一次提交”。提交有自己的调度状态（preparing / queued / reviewing / passed / rejected / criteria_unclear / superseded / cancelled / failed，升级前的旧提交为 legacy）。
+- 任务增加 `dev_open`（开发轮次是否开放）、`req_version`（要求版本）、`latest_submission_id`、`merged_submission_id`、`merged_sha`；新表 `review_runs` 记录每次验收运行（领取凭证、运行目录、结论）。
+- 发布分两步：先登记 preparing（不可领取），在锁外提交、导出快照，再在事务里发布。
+- 验收运行由守护进程先领取再启动；reviewer 的 MCP 服务绑定一次运行（`--run-id`、`--run-token`），只能对这个版本提交结果。
+- 合并按通过验收的确切 SHA 进行，并与发布、取消共用写锁。
 
 ## 9. 技术栈
 

@@ -23,6 +23,8 @@ const EVENT_ZH = {
   task_done: "验收通过", task_rejected: "打回任务", task_escalated: "任务升级", task_cancelled: "取消了任务",
   task_merged: "合并了任务", task_reclaimed: "收回任务", review_reclaimed: "收回验收",
   task_returned: "因合并冲突退回任务",
+  submission_superseded: "版本被替代", submission_cancelled: "取消了待验收版本", submission_failed: "版本发布失败",
+  submission_reviewed: "完成版本验收", review_abandoned: "撤销验收领取", task_review_passed: "最新版本通过",
   agent_registered: "接入", agent_online: "上线", agent_offline: "离线", agent_types_changed: "修改了任务类型",
   message: "留言",
 };
@@ -487,11 +489,29 @@ function kv(k, ...v) { return h("div", {}, h("div", { class: "k" }, k), h("div",
 function section(title, ...children) { return h("div", { class: "drawer-section" }, h("h3", {}, title), ...children); }
 function joinNodes(nodes, sep) { return nodes.flatMap((n, i) => (i ? [sep, n] : [n])); }
 
+const SUB_ZH = {
+  preparing: "准备中", queued: "排队中", reviewing: "验收中", passed: "通过", rejected: "打回",
+  criteria_unclear: "标准不清", superseded: "已被替代", cancelled: "已取消", failed: "发布失败", legacy: "历史",
+};
+const SUB_TAG = { passed: "good", rejected: "bad", criteria_unclear: "warn", reviewing: "warn", queued: "", superseded: "", failed: "bad" };
+
+/** 版本的调度状态、SHA、替代和合并关系。 */
+function submissionTags(t, s) {
+  const tags = [" "];
+  if (s.status) tags.push(h("span", { class: `tag ${SUB_TAG[s.status] || ""}` }, SUB_ZH[s.status] || s.status), " ");
+  if (s.sha) tags.push(h("span", { class: "tag mono", title: s.sha }, s.sha.slice(0, 12)), " ");
+  if (s.superseded_by) tags.push(h("span", { class: "tag" }, `被 S${s.superseded_by} 替代`), " ");
+  if (s.id === t.latest_submission_id) tags.push(h("span", { class: "tag" }, "最新"), " ");
+  if (s.id === t.merged_submission_id) tags.push(h("span", { class: "tag good" }, "已合并"));
+  return h("span", {}, ...tags);
+}
+
 function attemptBlock(t, s) {
   const arts = t.artifacts.filter((a) => s ? a.submission_id === s.id : a.submission_id == null);
   const reviews = t.reviews.filter((r) => s ? r.submission_id === s.id : r.submission_id == null);
   const block = h("div", { class: "attempt" },
-    h("div", { class: "attempt-head" }, h("strong", {}, s ? `第 ${s.attempt} 次提交 · ${s.created_by}` : "未关联的历史记录"),
+    h("div", { class: "attempt-head" }, h("span", {}, h("strong", {}, s ? `第 ${s.attempt} 次提交 S${s.id} · ${s.created_by}` : "未关联的历史记录"),
+      s ? submissionTags(t, s) : null),
       s ? h("span", { class: "when" }, fullTime(s.created_at)) : null),
     h("div", { class: "attempt-body" }, rich(s ? s.summary : "旧数据的轮次不能唯一定位提交。以下记录单独保留，未归入某次提交。"),
       arts.length ? h("div", { class: "artifacts" }, ...arts.map((a) =>

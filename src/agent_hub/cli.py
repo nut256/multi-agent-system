@@ -86,7 +86,14 @@ def print_task_detail(t: dict[str, Any]) -> None:
     for i, c in enumerate(t["acceptance_criteria"], 1):
         print(f"  {i}. {c}")
     for s in t["submissions"]:
-        print(f"\n第 {s['attempt']} 次提交（{s['created_by']}，{s['created_at']}）：")
+        state = SUB_ZH.get(s["status"], s["status"]) if s["status"] else "历史"
+        extra = "".join([
+            f"，{s['sha'][:12]}" if s["sha"] else "",
+            f"，被 S{s['superseded_by']} 替代" if s["superseded_by"] else "",
+            "，最新版本" if s["id"] == t["latest_submission_id"] else "",
+            "，已合并" if s["id"] == t["merged_submission_id"] else "",
+        ])
+        print(f"\n第 {s['attempt']} 次提交 S{s['id']}（{s['created_by']}，{s['created_at']}，{state}{extra}）：")
         print("  " + s["summary"].replace("\n", "\n  "))
         for a in (a for a in t["artifacts"] if a["submission_id"] == s["id"]):
             print(f"  - [{a['kind']}] {a['value']}  {a['description']}")
@@ -244,11 +251,74 @@ def cmd_logs(board: Board, args: argparse.Namespace) -> None:
         print()
 
 
+SUB_ZH = {"preparing": "准备中", "queued": "排队中", "reviewing": "验收中", "passed": "通过", "rejected": "打回",
+          "criteria_unclear": "标准不清", "superseded": "已被替代", "cancelled": "已取消", "failed": "发布失败",
+          "legacy": "历史"}
+
+
+def cmd_queue(board: Board, args: argparse.Namespace) -> None:
+    """验收队列：准备中、排队中、验收中的版本。"""
+    queue = board.list_queue()
+    if not queue:
+        print("验收队列是空的。")
+        return
+    for s in queue:
+        t = board.get_task(s["task_id"])
+        who = f" ← {s['reviewer']}" if s["reviewer"] else ""
+        sha = s["sha"][:12] if s["sha"] else "（无快照）"
+        print(f"  S{s['id']:<4} {SUB_ZH.get(s['status'], s['status']):<4} T{t['id']} {t['title']}  第 {s['attempt']} 次  {sha}{who}")
+
+
+def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
+    """手动启动 reviewer：前台循环“领取一个版本 → 准备运行目录和配置 → 运行一次会话 → 下一个”。
+
+    每次会话只绑定一个版本，不会沿用上一个版本的目录和权限（docs/submission-review-workflow.md 第 8 节）。
+    """
+    import subprocess
+
+    from .permissions import run_settings_path, write_run_settings
+    from .submissions import SubmissionStore
+    from .supervisor import REVIEW_PROMPT, read_agent_config
+    from .workspace import Workspace
+
+    board = Board(hub / DB_NAME, BoardConfig.from_env())
+    role, types, desc, cfg = read_agent_config(hub, name)
+    board.register_agent(name, role, types, desc)
+    store, ws = SubmissionStore(hub), Workspace(hub.parent)
+    print(f"{name} 开始等待验收任务（Ctrl-C 退出）……")
+    while True:
+        board.touch(name)
+        claim = board.claim_submission(name)
+        if claim is None:
+            time.sleep(poll)
+            continue
+        sub, run_id = claim["submission"], claim["run_id"]
+        paths = store.prepare_run(ws, name, claim)
+        board.set_run_dir(run_id, str(paths["run_dir"]))
+        settings = write_run_settings(hub, name, run_id, paths["run_dir"])
+        mcp = json.loads(json.dumps(cfg))
+        mcp["mcpServers"]["agent-hub"]["args"] += ["--mode", "review", "--run-id", str(run_id), "--run-token", claim["token"]]
+        print(f"\n==> 验收 S{sub['id']}（T{sub['task_id']}，运行 R{run_id}），目录 {paths['run_dir']}")
+        try:
+            subprocess.run(["claude", REVIEW_PROMPT, "--settings", str(settings), "--permission-mode", "dontAsk",
+                            "--mcp-config", json.dumps(mcp, ensure_ascii=False), "--strict-mcp-config"],
+                           cwd=paths["run_dir"])
+        finally:
+            if board.get_run(run_id)["status"] == "running":
+                board.abandon_run(run_id, "手动会话结束但没有提交验收结果", actor=name)
+                print(f"S{sub['id']} 没有提交验收结果，已退回队列。")
+            run_settings_path(hub, name, run_id).unlink(missing_ok=True)
+
+
 def cmd_start(args: argparse.Namespace) -> None:
     hub = find_db(args.db).parent
     if not (hub / "mcp" / f"{args.name}.json").exists():
         raise SystemExit(f"没有名为 {args.name} 的 agent。可用：{', '.join(n for n, _ in configured_agents(hub)) or '无'}")
     role = dict(configured_agents(hub))[args.name]
+    if role == Role.REVIEWER and not args.print:
+        if shutil.which("claude") is None:
+            raise SystemExit("找不到 claude 命令，请先安装 Claude Code")
+        return reviewer_loop(hub, args.name)
     write_agent_settings(hub, args.name, role)
     cmd = start_command(hub, args.name, args.prompt)
     if args.print:
@@ -441,6 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("down", help="停止 agent-hub up 启动的守护进程")
     sub.add_parser("ps", help="查看守护进程托管的 agent 进程状态")
+    sub.add_parser("queue", help="查看验收队列（排队中和验收中的版本）")
     s = sub.add_parser("logs", help="查看 agent 最近几轮的日志")
     s.add_argument("name")
     s.add_argument("-n", type=int, default=1, help="显示最近几轮（默认 1）")
@@ -522,7 +593,7 @@ def main(argv: list[str] | None = None) -> None:
         {
             "status": cmd_status, "goal": cmd_goal, "task": cmd_task,
             "agents": cmd_agents, "msg": cmd_msg, "events": cmd_events, "set-types": cmd_set_types, "web": cmd_web,
-            "ps": cmd_ps, "logs": cmd_logs,
+            "ps": cmd_ps, "logs": cmd_logs, "queue": cmd_queue,
         }[args.cmd](board, args)
     except BoardError as e:
         raise SystemExit(f"错误：{e}") from None

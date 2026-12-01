@@ -94,7 +94,7 @@ def test_merge_task_refuses_cancelled_goal_without_touching_git(repo):
 
     async def run():
         async with Client(build_server(b, "boss", "orchestrator", workspace=ws)) as c:
-            res = await c.call_tool("merge_task", {"task_id": tid})
+            res = await c.call_tool("merge_task", {"task_id": tid, "submission_id": b.get_task(tid)["latest_submission_id"]})
             assert res.is_error and "已取消" in res.content[0].text
 
     anyio.run(run)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,11 +17,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .models import (
+    ACTIVE_SUBMISSION_STATUSES,
     TERMINAL_TASK_STATUSES,
     ArtifactIn,
     CriterionResult,
     GoalStatus,
     Role,
+    SubmissionStatus,
     TaskStatus,
     Verdict,
 )
@@ -153,6 +156,19 @@ CREATE TABLE IF NOT EXISTS agent_runtime (
     detail      TEXT NOT NULL DEFAULT '',
     heartbeat   TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS review_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    submission_id INTEGER NOT NULL REFERENCES submissions(id),
+    task_id     INTEGER NOT NULL REFERENCES tasks(id),
+    reviewer    TEXT NOT NULL,
+    token       TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    run_dir     TEXT,
+    verdict     TEXT,
+    detail      TEXT NOT NULL DEFAULT '',
+    started_at  TEXT NOT NULL,
+    finished_at TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
@@ -194,6 +210,7 @@ class Board:
         self.clock = clock
         self._savepoint_id = 0
         self._migrate_submissions()
+        self._migrate_queue()
 
     def close(self) -> None:
         self.conn.close()
@@ -244,20 +261,89 @@ class Board:
                     )"""
                 )
 
+    # 提交队列（docs/submission-review-workflow.md）新增的列：旧数据库打开时自动补上
+    _QUEUE_COLUMNS = {
+        "submissions": {
+            "status": "TEXT",
+            "sha": "TEXT",
+            "base_sha": "TEXT",
+            "req_version": "INTEGER",
+            "requirements": "TEXT",
+            "snapshot_path": "TEXT",
+            "superseded_by": "INTEGER",
+            "published_at": "TEXT",
+            "request_id": "TEXT",
+            "reviewer": "TEXT",
+        },
+        "reviews": {"run_id": "INTEGER"},
+        "tasks": {
+            "req_version": "INTEGER NOT NULL DEFAULT 1",
+            "dev_open": "INTEGER NOT NULL DEFAULT 0",
+            "latest_submission_id": "INTEGER",
+            "merged_submission_id": "INTEGER",
+            "merged_sha": "TEXT",
+        },
+    }
+
+    def _migrate_queue(self) -> None:
+        """补上提交队列需要的列。升级前的提交标为 legacy（没有固定快照，不冒充新版本）；
+        升级时还在等待验收的旧提交放回队列，让 reviewer 按旧方式（看产出记录）验收。"""
+        with self._tx():
+            for table, cols in self._QUEUE_COLUMNS.items():
+                have = {r["name"] for r in self._q(f"PRAGMA table_info({table})")}
+                for col, decl in cols.items():
+                    if col not in have:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_request ON submissions(task_id, request_id) "
+                "WHERE request_id IS NOT NULL"
+            )
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status)")
+            self.conn.execute("UPDATE submissions SET status=? WHERE status IS NULL", (SubmissionStatus.LEGACY,))
+            self.conn.execute(
+                "UPDATE tasks SET latest_submission_id=(SELECT MAX(id) FROM submissions s WHERE s.task_id=tasks.id) "
+                "WHERE latest_submission_id IS NULL"
+            )
+            for t in self._q("SELECT id, latest_submission_id FROM tasks WHERE status IN (?,?) AND latest_submission_id IS NOT NULL",
+                             TaskStatus.SUBMITTED, TaskStatus.REVIEWING):
+                s = self._q1("SELECT status, published_at, created_at FROM submissions WHERE id=?", t["latest_submission_id"])
+                if s and s["status"] == SubmissionStatus.LEGACY:
+                    self.conn.execute("UPDATE submissions SET status=?, published_at=COALESCE(published_at, created_at) WHERE id=?",
+                                      (SubmissionStatus.QUEUED, t["latest_submission_id"]))
+                    self.conn.execute("UPDATE tasks SET status=?, reviewer=NULL WHERE id=?", (TaskStatus.SUBMITTED, t["id"]))
+
     def next_attempt(self, task_id: int) -> int:
         return self._q1("SELECT COALESCE(MAX(attempt), 0)+1 FROM submissions WHERE task_id=?", task_id)[0]
 
     @contextmanager
-    def merging_task(self, task_id: int) -> Iterator[dict[str, Any]]:
-        """合并与取消共用数据库写锁，避免检查状态后目标才被取消。"""
+    def merging_task(self, task_id: int, submission_id: int | None = None) -> Iterator[dict[str, Any]]:
+        """合并与取消、新提交的发布共用数据库写锁，避免检查之后状态才改变。
+
+        submission_id 给出时，核对它是可以合并的那个版本：属于该任务、已通过验收、仍是最新发布版本、
+        要求版本仍匹配，且 worker 没有开放的开发轮次（docs/submission-review-workflow.md 第 6 节）。
+        """
         with self._tx():
             t = self._task_row(task_id)
-            self._require_status(t, {TaskStatus.DONE}, "合并")
             if self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED:
                 raise BoardError(f"G{t['goal_id']} 已取消，不能合并 T{task_id}")
             if t["merged"]:
                 raise BoardError(f"T{task_id} 已经合并过了")
-            yield self._task_dict(t)
+            if t["dev_open"]:
+                raise BoardError(f"T{task_id} 的执行 agent 正在进行新的开发轮次，等它发布新版本并通过验收后再合并")
+            self._require_status(t, {TaskStatus.DONE}, "合并")
+            task = self._task_dict(t)
+            if submission_id is not None:
+                s = self._submission_row(submission_id)
+                if s["task_id"] != task_id:
+                    raise BoardError(f"S{submission_id} 不属于 T{task_id}")
+                if s["status"] != SubmissionStatus.PASSED:
+                    raise BoardError(f"S{submission_id} 当前状态为 {s['status']}，只有通过验收的版本才能合并")
+                if t["latest_submission_id"] != submission_id:
+                    raise BoardError(f"S{submission_id} 不是 T{task_id} 的最新版本（最新：S{t['latest_submission_id']}），不能合并")
+                if s["req_version"] is not None and s["req_version"] != t["req_version"]:
+                    raise BoardError(f"S{submission_id} 是按旧要求（第 {s['req_version']} 版）验收的，任务要求已更新，不能合并")
+                task["submission"] = self._submission_dict(s)
+            yield task
 
     def _q(self, sql: str, *params: Any) -> list[sqlite3.Row]:
         return self.conn.execute(sql, params).fetchall()
@@ -305,10 +391,44 @@ class Board:
             "escalation_reason": r["escalation_reason"],
             "reviewer": r["reviewer"],
             "merged": bool(r["merged"]),
+            "req_version": r["req_version"],
+            "dev_open": bool(r["dev_open"]),
+            "latest_submission_id": r["latest_submission_id"],
+            "merged_submission_id": r["merged_submission_id"],
+            "merged_sha": r["merged_sha"],
             "created_by": r["created_by"],
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
+
+    @staticmethod
+    def _submission_dict(s: sqlite3.Row) -> dict[str, Any]:
+        out = {k: s[k] for k in ("id", "task_id", "attempt", "summary", "created_by", "created_at", "status", "sha",
+                                 "base_sha", "req_version", "snapshot_path", "superseded_by", "published_at",
+                                 "request_id", "reviewer")}
+        out["requirements"] = json.loads(s["requirements"]) if s["requirements"] else None
+        return out
+
+    @staticmethod
+    def _run_dict(r: sqlite3.Row) -> dict[str, Any]:
+        return {k: r[k] for k in ("id", "submission_id", "task_id", "reviewer", "status", "run_dir", "verdict",
+                                  "detail", "started_at", "finished_at")}
+
+    def _submission_row(self, submission_id: int) -> sqlite3.Row:
+        s = self._q1("SELECT * FROM submissions WHERE id=?", submission_id)
+        if s is None:
+            raise BoardError(f"提交不存在：S{submission_id}")
+        return s
+
+    def _run_row(self, run_id: int) -> sqlite3.Row:
+        r = self._q1("SELECT * FROM review_runs WHERE id=?", run_id)
+        if r is None:
+            raise BoardError(f"验收运行不存在：R{run_id}")
+        return r
+
+    def _set_submission(self, submission_id: int, **fields: Any) -> None:
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.conn.execute(f"UPDATE submissions SET {cols} WHERE id=?", (*fields.values(), submission_id))
 
     @staticmethod
     def _message_dict(r: sqlite3.Row) -> dict[str, Any]:
@@ -410,7 +530,7 @@ class Board:
         """草稿或升级后的任务进入执行队列：依赖完成则 assigned，否则 blocked。"""
         t = self._task_row(task_id)
         status = TaskStatus.ASSIGNED if self._deps_done(json.loads(t["depends_on"])) else TaskStatus.BLOCKED
-        self._set_task(task_id, status=status, escalation_reason=None, reviewer=None)
+        self._set_task(task_id, status=status, escalation_reason=None, reviewer=None, dev_open=0)
         self._log(actor, f"task_{status}", t["assignee"] or f"类型池：{t['type']}", goal_id=t["goal_id"], task_id=task_id)
         return status
 
@@ -652,9 +772,20 @@ class Board:
         with self._tx():
             self._goal_row(goal_id)
             for t in self._q("SELECT id FROM tasks WHERE goal_id=? AND status NOT IN (?,?)", goal_id, TaskStatus.DONE, TaskStatus.CANCELLED):
-                self._set_task(t["id"], status=TaskStatus.CANCELLED)
+                self._set_task(t["id"], status=TaskStatus.CANCELLED, dev_open=0)
+            for t in self._q("SELECT id FROM tasks WHERE goal_id=?", goal_id):
+                self._cancel_waiting_submissions(t["id"], actor)
             self._set_goal_status(goal_id, GoalStatus.CANCELLED, actor)
         return self.get_goal(goal_id)
+
+    def _cancel_waiting_submissions(self, task_id: int, actor: str) -> None:
+        """取消后，等待中的提交不能再被领取；正在验收的继续运行，结果只留档。"""
+        rows = self._q("SELECT id FROM submissions WHERE task_id=? AND status IN (?,?)",
+                       task_id, SubmissionStatus.PREPARING, SubmissionStatus.QUEUED)
+        for s in rows:
+            self._set_submission(s["id"], status=SubmissionStatus.CANCELLED)
+            self._log(actor, "submission_cancelled", f"S{s['id']}", task_id=task_id,
+                      goal_id=self._task_row(task_id)["goal_id"])
 
     # ------------------------------------------------------------------ 任务（主 agent）
 
@@ -720,11 +851,15 @@ class Board:
             if max_rejects is not None:
                 new["max_rejects"] = max_rejects
             self._validate_task_fields(t["goal_id"], task_id, new["type"], new["acceptance_criteria"], new["depends_on"], new["assignee"])
+            # 要求或验收标准变了就升一个要求版本：旧要求下的验收结果只留档，不能用来确认新要求
+            changed = (new["description"] != t["description"]
+                       or new["acceptance_criteria"] != json.loads(t["acceptance_criteria"]))
             self._set_task(
                 task_id,
                 title=new["title"], type=new["type"], description=new["description"],
                 acceptance_criteria=json.dumps(new["acceptance_criteria"], ensure_ascii=False),
                 depends_on=json.dumps(new["depends_on"]), max_rejects=new["max_rejects"],
+                req_version=t["req_version"] + (1 if changed else 0),
             )
             if t["status"] in (TaskStatus.ASSIGNED, TaskStatus.BLOCKED):
                 self._activate(task_id, actor)  # 依赖可能变了，重新判断
@@ -759,7 +894,8 @@ class Board:
         with self._tx():
             t = self._task_row(task_id)
             self._require_status(t, set(TaskStatus) - TERMINAL_TASK_STATUSES, "取消")
-            self._set_task(task_id, status=TaskStatus.CANCELLED)
+            self._set_task(task_id, status=TaskStatus.CANCELLED, dev_open=0)
+            self._cancel_waiting_submissions(task_id, actor)
             self._log(actor, "task_cancelled", reason, goal_id=t["goal_id"], task_id=task_id)
             dependents = [
                 r["id"] for r in self._q("SELECT id, depends_on FROM tasks WHERE goal_id=? AND status NOT IN (?,?)",
@@ -776,9 +912,9 @@ class Board:
         return self.get_task(task_id)
 
     def require_executing(self, actor: str, task_id: int) -> dict[str, Any]:
-        """确认任务正由 actor 执行中，返回任务。用于在改动工作区之前做权限检查。"""
+        """确认 actor 对这个任务有开放的开发轮次，返回任务。用于在改动工作区之前做权限检查。"""
         t = self._task_row(task_id)
-        if t["status"] != TaskStatus.IN_PROGRESS or t["assignee"] != actor:
+        if t["status"] != TaskStatus.IN_PROGRESS or not t["dev_open"] or t["assignee"] != actor:
             raise BoardError(f"T{task_id} 不是你正在执行的任务（状态：{t['status']}，执行：{t['assignee'] or '无'}），请先 start_task")
         return self._task_dict(t)
 
@@ -789,16 +925,21 @@ class Board:
             self._require_status(t, {TaskStatus.DONE}, "退回处理冲突")
             if t["merged"]:
                 raise BoardError(f"T{task_id} 已经合并，不能退回")
-            self._set_task(task_id, status=TaskStatus.REJECTED, reviewer=None)
+            self._set_task(task_id, status=TaskStatus.REJECTED, reviewer=None, dev_open=0)
             self._log(actor, "task_returned", reason, goal_id=t["goal_id"], task_id=task_id)
             self._post_message(actor, f"[合并冲突，需要处理] {reason}", t["goal_id"], task_id, t["assignee"])
         return self.get_task(task_id)
 
-    def mark_merged(self, actor: str, task_id: int) -> dict[str, Any]:
-        with self.merging_task(task_id):
+    def mark_merged(self, actor: str, task_id: int, submission_id: int | None = None,
+                    merge_sha: str | None = None) -> dict[str, Any]:
+        """标记已合并。记录实际合并的提交和合并提交 SHA，之后才解锁依赖。"""
+        with self.merging_task(task_id, submission_id):
             t = self._task_row(task_id)
-            self._set_task(task_id, merged=1)
-            self._log(actor, "task_merged", goal_id=t["goal_id"], task_id=task_id)
+            sid = submission_id if submission_id is not None else t["latest_submission_id"]
+            self._set_task(task_id, merged=1, merged_submission_id=sid, merged_sha=merge_sha)
+            s = self._q1("SELECT sha FROM submissions WHERE id=?", sid) if sid is not None else None
+            detail = f"S{sid}" + (f" {s['sha'][:12]}" if s and s["sha"] else "") + (f" → {merge_sha[:12]}" if merge_sha else "")
+            self._log(actor, "task_merged", detail, goal_id=t["goal_id"], task_id=task_id)
             self._refresh_blocked(t["goal_id"], actor)
             self._check_goal_complete(t["goal_id"], actor)
         return self.get_task(task_id)
@@ -820,23 +961,57 @@ class Board:
             for d in (self._q1("SELECT id, title, status FROM tasks WHERE id=?", dep) for dep in t["depends_on"])
             if d is not None
         ]
-        t["submissions"] = [
-            {k: s[k] for k in ("id", "attempt", "summary", "created_by", "created_at")}
-            for s in self._q("SELECT * FROM submissions WHERE task_id=? ORDER BY id", task_id)
-        ]
+        t["submissions"] = [self._submission_dict(s)
+                            for s in self._q("SELECT * FROM submissions WHERE task_id=? ORDER BY id", task_id)]
         t["artifacts"] = [
             {k: a[k] for k in ("attempt", "submission_id", "kind", "value", "description", "created_by", "created_at")}
             for a in self._q("SELECT * FROM artifacts WHERE task_id=? ORDER BY id", task_id)
         ]
         t["reviews"] = [
             {
-                "attempt": r["attempt"], "submission_id": r["submission_id"], "reviewer": r["reviewer"], "verdict": r["verdict"],
+                "attempt": r["attempt"], "submission_id": r["submission_id"], "run_id": r["run_id"],
+                "reviewer": r["reviewer"], "verdict": r["verdict"],
                 "per_criterion": json.loads(r["per_criterion"]), "comments": r["comments"], "created_at": r["created_at"],
             }
             for r in self._q("SELECT * FROM reviews WHERE task_id=? ORDER BY id", task_id)
         ]
+        t["review_runs"] = [self._run_dict(r) for r in self._q("SELECT * FROM review_runs WHERE task_id=? ORDER BY id", task_id)]
         t["messages"] = [self._message_dict(m) for m in self._q("SELECT * FROM messages WHERE task_id=? ORDER BY id", task_id)]
         return t
+
+    def get_submission(self, submission_id: int) -> dict[str, Any]:
+        return self._submission_dict(self._submission_row(submission_id))
+
+    def snapshot_records(self) -> list[dict[str, Any]]:
+        """所有登记过快照的提交（按发布顺序），并标出是否受保护。
+
+        受保护：准备中、排队、验收中，以及已通过验收但所属任务尚未合并的提交。
+        """
+        out = []
+        for s in self._q("SELECT s.*, t.merged AS task_merged FROM submissions s JOIN tasks t ON t.id=s.task_id "
+                         "WHERE s.snapshot_path IS NOT NULL ORDER BY s.published_at, s.id"):
+            protected = s["status"] in ACTIVE_SUBMISSION_STATUSES or (
+                s["status"] == SubmissionStatus.PASSED and not s["task_merged"])
+            out.append({"id": s["id"], "task_id": s["task_id"], "snapshot_path": s["snapshot_path"],
+                        "sha": s["sha"], "status": s["status"], "protected": protected})
+        return out
+
+    def meta_get(self, key: str) -> str | None:
+        r = self._q1("SELECT value FROM meta WHERE key=?", key)
+        return r["value"] if r else None
+
+    def meta_set(self, key: str, value: str) -> None:
+        with self._tx():
+            self.conn.execute("INSERT INTO meta (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                              (key, value))
+
+    def list_queue(self) -> list[dict[str, Any]]:
+        """准备中、等待领取、验收中的提交（按发布顺序）。"""
+        rows = self._q(
+            "SELECT * FROM submissions WHERE status IN (?,?,?) ORDER BY COALESCE(published_at, created_at), id",
+            *ACTIVE_SUBMISSION_STATUSES,
+        )
+        return [self._submission_dict(s) for s in rows]
 
     # ------------------------------------------------------------------ 执行 agent
 
@@ -845,53 +1020,222 @@ class Board:
             return True
         return t["assignee"] is None and t["type"] in json.loads(agent["types"])
 
+    # worker 可以开启开发轮次的任务状态。验收进行中（submitted / reviewing）也可以开始下一轮开发，
+    # 新版本发布后进入缓存待办区，正在验收的旧版本不受影响。
+    _STARTABLE = {TaskStatus.ASSIGNED, TaskStatus.REJECTED, TaskStatus.SUBMITTED, TaskStatus.REVIEWING, TaskStatus.DONE}
+
     def start_task(self, actor: str, task_id: int) -> dict[str, Any]:
+        """开启一个开发轮次。"""
         with self._tx():
             a = self._agent_row(actor)
             t = self._task_row(task_id)
             if t["status"] == TaskStatus.BLOCKED:
                 raise BoardError(f"T{task_id} 的依赖还没完成，暂时不能开始")
-            self._require_status(t, {TaskStatus.ASSIGNED, TaskStatus.REJECTED}, "开始")
+            if t["status"] == TaskStatus.IN_PROGRESS and t["dev_open"] and t["assignee"] == actor:
+                return self.get_task(task_id)  # 已经在开发中
+            self._require_status(t, self._STARTABLE, "开始")
+            if t["merged"]:
+                raise BoardError(f"T{task_id} 已经合并，不能再开发")
             if not self._worker_can_take(a, t):
                 raise BoardError(f"T{task_id} 没有指派给你（指派给：{t['assignee'] or '类型池 ' + t['type']}）")
-            self._set_task(task_id, status=TaskStatus.IN_PROGRESS, assignee=actor)
-            self._log(actor, "task_started", f"第 {self.next_attempt(task_id)} 次尝试", goal_id=t["goal_id"], task_id=task_id)
+            during = {TaskStatus.SUBMITTED: "，上一版本仍在排队", TaskStatus.REVIEWING: "，上一版本正在验收",
+                      TaskStatus.DONE: "，上一版本已通过但尚未合并（合并要等新版本通过）"}.get(t["status"], "")
+            self._set_task(task_id, status=TaskStatus.IN_PROGRESS, assignee=actor, dev_open=1)
+            self._log(actor, "task_started", f"开始第 {self.next_attempt(task_id)} 轮开发{during}", goal_id=t["goal_id"], task_id=task_id)
         return self.get_task(task_id)
 
-    def submit_task(self, actor: str, task_id: int, summary: str, artifacts: list[ArtifactIn] | None = None) -> dict[str, Any]:
+    def begin_submission(self, actor: str, task_id: int, summary: str, request_id: str | None = None) -> dict[str, Any]:
+        """发布的第一步：登记一条 preparing 状态的提交（不会被领取）。
+
+        之后由调用方在锁外生成 Git 提交和快照，再调用 publish_submission 发布。
+        request_id 用于重试时保证幂等：同一任务的同一个 request_id 只会登记一次。
+        """
         if not summary.strip():
             raise BoardError("提交时请写明做了什么、怎么验证")
         with self._tx():
             t = self._task_row(task_id)
+            if request_id:
+                old = self._q1("SELECT * FROM submissions WHERE task_id=? AND request_id=?", task_id, request_id)
+                if old is not None:
+                    return {**self._submission_dict(old), "existing": True}
             self._require_status(t, {TaskStatus.IN_PROGRESS}, "提交验收")
-            if t["assignee"] != actor:
-                raise BoardError(f"T{task_id} 不是由你执行的")
-            attempt = self.next_attempt(task_id)
-            now = self._now()
-            submission = self.conn.execute(
-                "INSERT INTO submissions (task_id, attempt, summary, created_by, created_at) VALUES (?,?,?,?,?)",
-                (task_id, attempt, summary, actor, now),
+            if t["assignee"] != actor or not t["dev_open"]:
+                raise BoardError(f"T{task_id} 不是由你执行的，或者没有开放的开发轮次（请先 start_task）")
+            if self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED:
+                raise BoardError(f"G{t['goal_id']} 已取消，不能再提交")
+            requirements = {"description": t["description"], "acceptance_criteria": json.loads(t["acceptance_criteria"])}
+            cur = self.conn.execute(
+                "INSERT INTO submissions (task_id, attempt, summary, created_by, created_at, status, req_version, "
+                "requirements, request_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                (task_id, self.next_attempt(task_id), summary, actor, self._now(), SubmissionStatus.PREPARING,
+                 t["req_version"], json.dumps(requirements, ensure_ascii=False), request_id),
             )
+            sid = cur.lastrowid
+        return {**self.get_submission(sid), "existing": False}
+
+    def publish_submission(
+        self,
+        actor: str,
+        submission_id: int,
+        sha: str | None = None,
+        base_sha: str | None = None,
+        snapshot_path: str | None = None,
+        artifacts: list[ArtifactIn] | None = None,
+    ) -> dict[str, Any]:
+        """发布的第二步：在一个事务里把提交置为 queued、更新任务的最新版本、关闭开发轮次。
+
+        同一任务里更早的等待版本记为 superseded；正在验收的旧版本保持 reviewing，只记下替代关系。
+        发布与合并共用写锁：合并已经开始时，这里会等它结束，然后因任务已合并而拒绝。
+        """
+        with self._tx():
+            s = self._submission_row(submission_id)
+            if s["status"] != SubmissionStatus.PREPARING:
+                return self.get_task(s["task_id"])  # 已经发布过（重试），直接返回
+            t = self._task_row(s["task_id"])
+            task_id, gid = t["id"], t["goal_id"]
+            if self._goal_row(gid)["status"] == GoalStatus.CANCELLED or t["status"] == TaskStatus.CANCELLED:
+                self._set_submission(submission_id, status=SubmissionStatus.CANCELLED)
+                raise BoardError(f"T{task_id} 已取消，这次提交不会进入验收")
+            if t["merged"]:
+                self._set_submission(submission_id, status=SubmissionStatus.CANCELLED)
+                raise BoardError(f"T{task_id} 已经合并，不能再发布新版本；需要继续修改请让主 agent 重新打开目标")
+            if t["status"] != TaskStatus.IN_PROGRESS or not t["dev_open"] or t["assignee"] != actor:
+                self._set_submission(submission_id, status=SubmissionStatus.FAILED)
+                raise BoardError(f"T{task_id} 的开发轮次已经不属于你，这次提交未发布")
+            now = self._now()
+            self._set_submission(submission_id, status=SubmissionStatus.QUEUED, sha=sha, base_sha=base_sha,
+                                 snapshot_path=snapshot_path, published_at=now)
             for art in artifacts or []:
                 art = ArtifactIn.model_validate(art)
                 self.conn.execute(
-                    "INSERT INTO artifacts (task_id, attempt, submission_id, kind, value, description, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                    (task_id, attempt, submission.lastrowid, art.kind, art.value, art.description, actor, now),
+                    "INSERT INTO artifacts (task_id, attempt, submission_id, kind, value, description, created_by, created_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (task_id, s["attempt"], submission_id, art.kind, art.value, art.description, actor, now),
                 )
-            self._set_task(task_id, status=TaskStatus.SUBMITTED, reviewer=None)
-            self._log(actor, "task_submitted", f"第 {attempt} 次提交", goal_id=t["goal_id"], task_id=task_id)
+            for old in self._q("SELECT id, status FROM submissions WHERE task_id=? AND id<? AND status IN (?,?)",
+                               task_id, submission_id, SubmissionStatus.QUEUED, SubmissionStatus.REVIEWING):
+                if old["status"] == SubmissionStatus.QUEUED:
+                    self._set_submission(old["id"], status=SubmissionStatus.SUPERSEDED, superseded_by=submission_id)
+                    self._log(actor, "submission_superseded", f"S{old['id']} 被 S{submission_id} 替代", goal_id=gid, task_id=task_id)
+                else:
+                    self._set_submission(old["id"], superseded_by=submission_id)  # 验收继续，结果只留档
+            self._set_task(task_id, status=TaskStatus.SUBMITTED, reviewer=None, dev_open=0, latest_submission_id=submission_id)
+            self._log(actor, "task_submitted", f"第 {s['attempt']} 次提交（S{submission_id}{' ' + sha[:12] if sha else ''}）",
+                      goal_id=gid, task_id=task_id)
         return self.get_task(task_id)
 
-    # ------------------------------------------------------------------ 验收 agent
+    def fail_submission(self, submission_id: int, reason: str) -> None:
+        """发布前失败：记为 failed，不会被领取。"""
+        with self._tx():
+            s = self._submission_row(submission_id)
+            if s["status"] == SubmissionStatus.PREPARING:
+                self._set_submission(submission_id, status=SubmissionStatus.FAILED)
+                t = self._task_row(s["task_id"])
+                self._log(s["created_by"], "submission_failed", f"S{submission_id}：{reason}", goal_id=t["goal_id"], task_id=t["id"])
+
+    def submit_task(self, actor: str, task_id: int, summary: str, artifacts: list[ArtifactIn] | None = None,
+                    request_id: str | None = None) -> dict[str, Any]:
+        """不需要快照时（没有 Git 仓库的任务）一步完成登记和发布。"""
+        s = self.begin_submission(actor, task_id, summary, request_id)
+        if s["existing"]:
+            return self.get_task(task_id)
+        return self.publish_submission(actor, s["id"], artifacts=artifacts)
+
+    # ------------------------------------------------------------------ 验收：领取与运行
+
+    def claim_submission(self, reviewer: str, task_id: int | None = None,
+                         submission_id: int | None = None) -> dict[str, Any] | None:
+        """领取一条等待中的提交，生成验收运行和领取凭证。没有可领取的提交时返回 None。
+
+        守护进程在启动 reviewer 会话之前调用（先领取，再按本次运行生成配置）。
+        不指定时按发布顺序领取最早的一条。
+        """
+        with self._tx():
+            a = self._agent_row(reviewer)
+            if a["role"] != Role.REVIEWER:
+                raise BoardError(f"{reviewer} 不是验收 agent")
+            sql = ("SELECT s.* FROM submissions s JOIN tasks t ON t.id=s.task_id "
+                   "WHERE s.status=? AND (t.assignee IS NULL OR t.assignee!=?)")
+            params: list[Any] = [SubmissionStatus.QUEUED, reviewer]
+            if task_id is not None:
+                sql += " AND s.task_id=?"
+                params.append(task_id)
+            if submission_id is not None:
+                sql += " AND s.id=?"
+                params.append(submission_id)
+            s = self._q1(sql + " ORDER BY s.published_at, s.id LIMIT 1", *params)
+            if s is None:
+                return None
+            now = self._now()
+            token = secrets.token_hex(16)
+            cur = self.conn.execute(
+                "INSERT INTO review_runs (submission_id, task_id, reviewer, token, status, started_at) VALUES (?,?,?,?,?,?)",
+                (s["id"], s["task_id"], reviewer, token, "running", now),
+            )
+            run_id = cur.lastrowid
+            self._set_submission(s["id"], status=SubmissionStatus.REVIEWING, reviewer=reviewer)
+            t = self._task_row(s["task_id"])
+            if t["latest_submission_id"] == s["id"] and t["status"] == TaskStatus.SUBMITTED:
+                self._set_task(t["id"], status=TaskStatus.REVIEWING, reviewer=reviewer)
+            self._log(reviewer, "review_started", f"S{s['id']} 运行 R{run_id}", goal_id=t["goal_id"], task_id=t["id"])
+        return {"run_id": run_id, "token": token, "submission": self.get_submission(s["id"]), "task_id": s["task_id"]}
+
+    def get_run(self, run_id: int) -> dict[str, Any]:
+        return self._run_dict(self._run_row(run_id))
+
+    def set_run_dir(self, run_id: int, run_dir: str) -> None:
+        with self._tx():
+            self.conn.execute("UPDATE review_runs SET run_dir=? WHERE id=?", (run_dir, run_id))
+
+    def check_run(self, run_id: int, token: str, reviewer: str) -> dict[str, Any]:
+        """核对验收运行的凭证：必须是这个 reviewer 的、仍在运行中的那次。"""
+        r = self._run_row(run_id)
+        # 按字节比较：compare_digest 不接受含非 ASCII 字符的 str，agent 传错的凭证不能让它抛 TypeError
+        if r["reviewer"] != reviewer or not secrets.compare_digest(r["token"].encode(), (token or "").encode()):
+            raise BoardError(f"验收运行 R{run_id} 的凭证不对，不能代表它提交结果")
+        if r["status"] != "running":
+            raise BoardError(f"验收运行 R{run_id} 已经结束（{r['status']}），不能再提交结果")
+        return self._run_dict(r)
+
+    def abandon_run(self, run_id: int, reason: str, actor: str = "supervisor") -> dict[str, Any]:
+        """运行结束但没有结果（异常退出、超时、启动失败等）：撤销领取，把提交退回队列。
+
+        退回时若它已被更新的版本替代，就不再验收（记为 superseded）；任务已取消则记为 cancelled。
+        """
+        with self._tx():
+            r = self._run_row(run_id)
+            if r["status"] != "running":
+                return self._run_dict(r)
+            self.conn.execute("UPDATE review_runs SET status='abandoned', detail=?, finished_at=? WHERE id=?",
+                              (reason, self._now(), run_id))
+            s = self._submission_row(r["submission_id"])
+            t = self._task_row(s["task_id"])
+            if s["status"] == SubmissionStatus.REVIEWING and s["reviewer"] == r["reviewer"]:
+                cancelled = (t["status"] == TaskStatus.CANCELLED
+                             or self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED)
+                if cancelled:
+                    new = SubmissionStatus.CANCELLED
+                elif s["superseded_by"] is not None:
+                    new = SubmissionStatus.SUPERSEDED
+                else:
+                    new = SubmissionStatus.QUEUED
+                self._set_submission(s["id"], status=new, reviewer=None)
+                if t["latest_submission_id"] == s["id"] and t["status"] == TaskStatus.REVIEWING:
+                    self._set_task(t["id"], status=TaskStatus.SUBMITTED, reviewer=None)
+                self._log(actor, "review_abandoned", f"R{run_id}（S{s['id']} → {new}）：{reason}",
+                          goal_id=t["goal_id"], task_id=t["id"])
+        return self.get_run(run_id)
+
+    # ------------------------------------------------------------------ 验收：提交结果
 
     def start_review(self, actor: str, task_id: int) -> dict[str, Any]:
-        with self._tx():
+        """领取指定任务最新等待中的提交（供命令行和测试使用；agent 由守护进程派发）。"""
+        if self._q1("SELECT 1 FROM tasks WHERE id=? AND assignee=?", task_id, actor):
+            raise BoardError("不能验收自己执行的任务")
+        claim = self.claim_submission(actor, task_id=task_id)
+        if claim is None:
             t = self._task_row(task_id)
-            self._require_status(t, {TaskStatus.SUBMITTED}, "开始验收")
-            if t["assignee"] == actor:
-                raise BoardError("不能验收自己执行的任务")
-            self._set_task(task_id, status=TaskStatus.REVIEWING, reviewer=actor)
-            self._log(actor, "review_started", goal_id=t["goal_id"], task_id=task_id)
+            raise BoardError(f"T{task_id} 当前状态为 {t['status']}，没有等待验收的提交，不能开始验收")
         return self.get_task(task_id)
 
     def submit_review(
@@ -902,14 +1246,39 @@ class Board:
         per_criterion: list[CriterionResult] | None = None,
         comments: str = "",
     ) -> dict[str, Any]:
+        """以 actor 在这个任务上正在进行的验收运行提交结果（供命令行和测试使用）。"""
+        r = self._q1("SELECT * FROM review_runs WHERE task_id=? AND reviewer=? AND status='running' ORDER BY id DESC LIMIT 1",
+                     task_id, actor)
+        if r is None:
+            t = self._task_row(task_id)
+            raise BoardError(f"T{task_id} 当前状态为 {t['status']}，你没有正在进行的验收，不能提交验收结果")
+        return self.submit_review_run(actor, r["id"], r["token"], verdict, per_criterion, comments)
+
+    def submit_review_run(
+        self,
+        actor: str,
+        run_id: int,
+        token: str,
+        verdict: Verdict | str,
+        per_criterion: list[CriterionResult] | None = None,
+        comments: str = "",
+    ) -> dict[str, Any]:
+        """提交一次验收运行的结果。结果只写入这次运行实际领取的版本。
+
+        只有当这个版本仍是任务的最新版本、要求版本也一致时，结果才会改变任务状态；
+        否则只留档，并把意见转给 worker（docs/submission-review-workflow.md 第 4 节）。
+        """
         verdict = Verdict(verdict)
         results = [CriterionResult.model_validate(c) for c in (per_criterion or [])]
         with self._tx():
-            t = self._task_row(task_id)
-            self._require_status(t, {TaskStatus.REVIEWING}, "提交验收结果")
-            if t["reviewer"] != actor:
-                raise BoardError(f"T{task_id} 正在由 {t['reviewer']} 验收，不是你")
-            criteria = json.loads(t["acceptance_criteria"])
+            run = self.check_run(run_id, token, actor)
+            s = self._submission_row(run["submission_id"])
+            if s["status"] != SubmissionStatus.REVIEWING or s["reviewer"] != actor:
+                raise BoardError(f"S{s['id']} 当前状态为 {s['status']}，不能提交验收结果")
+            t = self._task_row(s["task_id"])
+            task_id, gid = t["id"], t["goal_id"]
+            requirements = json.loads(s["requirements"]) if s["requirements"] else None
+            criteria = requirements["acceptance_criteria"] if requirements else json.loads(t["acceptance_criteria"])
 
             if verdict == Verdict.CRITERIA_UNCLEAR:
                 if not comments.strip():
@@ -927,36 +1296,76 @@ class Board:
                 if verdict == Verdict.REJECT and not comments.strip():
                     raise BoardError("打回时请写明需要修改什么")
 
-            submission = self._q1("SELECT id, attempt FROM submissions WHERE task_id=? ORDER BY id DESC LIMIT 1", task_id)
-            if submission is None:
-                raise BoardError(f"T{task_id} 没有可验收的提交记录")
-            attempt = submission["attempt"]
+            now = self._now()
             self.conn.execute(
-                "INSERT INTO reviews (task_id, attempt, submission_id, reviewer, verdict, per_criterion, comments, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                (task_id, attempt, submission["id"], actor, verdict,
-                 json.dumps([r.model_dump() for r in results], ensure_ascii=False), comments, self._now()),
+                "INSERT INTO reviews (task_id, attempt, submission_id, run_id, reviewer, verdict, per_criterion, comments, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (task_id, s["attempt"], s["id"], run_id, actor, verdict,
+                 json.dumps([r.model_dump() for r in results], ensure_ascii=False), comments, now),
             )
+            self.conn.execute("UPDATE review_runs SET status='finished', verdict=?, finished_at=? WHERE id=?",
+                              (verdict, now, run_id))
+            new_status = {Verdict.PASS: SubmissionStatus.PASSED, Verdict.REJECT: SubmissionStatus.REJECTED,
+                          Verdict.CRITERIA_UNCLEAR: SubmissionStatus.CRITERIA_UNCLEAR}[verdict]
+            self._set_submission(s["id"], status=new_status)
+            self._log(actor, "submission_reviewed", f"S{s['id']} {verdict}", goal_id=gid, task_id=task_id)
 
-            gid = t["goal_id"]
-            if verdict == Verdict.PASS:
-                self._set_task(task_id, status=TaskStatus.DONE)
-                self._log(actor, "task_done", goal_id=gid, task_id=task_id)
-                self._refresh_blocked(gid, actor)
-                self._check_goal_complete(gid, actor)
-            elif verdict == Verdict.REJECT:
-                count = t["reject_count"] + 1
-                if count >= t["max_rejects"]:
-                    reason = f"已被打回 {count} 次，达到上限 {t['max_rejects']}"
-                    self._set_task(task_id, status=TaskStatus.ESCALATED, reject_count=count, escalation_reason=reason)
-                    self._log(actor, "task_escalated", reason, goal_id=gid, task_id=task_id)
-                else:
-                    self._set_task(task_id, status=TaskStatus.REJECTED, reject_count=count)
-                    self._log(actor, "task_rejected", f"第 {count} 次打回", goal_id=gid, task_id=task_id)
+            flow = {TaskStatus.IN_PROGRESS, TaskStatus.SUBMITTED, TaskStatus.REVIEWING, TaskStatus.REJECTED, TaskStatus.DONE}
+            is_latest = t["latest_submission_id"] == s["id"]
+            same_req = s["req_version"] is None or s["req_version"] == t["req_version"]
+            if is_latest and same_req and t["status"] in flow and not t["merged"]:
+                self._apply_review(actor, t, verdict, comments)
             else:
-                reason = f"验收标准无法检查：{comments}"
-                self._set_task(task_id, status=TaskStatus.ESCALATED, escalation_reason=reason)
-                self._log(actor, "task_escalated", reason, goal_id=gid, task_id=task_id)
+                self._forward_stale_review(actor, t, s, verdict, results, comments, is_latest, same_req)
         return self.get_task(task_id)
+
+    def _apply_review(self, actor: str, t: sqlite3.Row, verdict: Verdict, comments: str) -> None:
+        """最新版本的结论改变任务状态。worker 已开启新开发轮次时，任务保持执行中。"""
+        task_id, gid, dev_open = t["id"], t["goal_id"], bool(t["dev_open"])
+        if verdict == Verdict.PASS:
+            if dev_open:
+                self._log(actor, "task_review_passed", "最新版本通过，但执行 agent 已开始新的开发轮次", goal_id=gid, task_id=task_id)
+                return
+            self._set_task(task_id, status=TaskStatus.DONE)
+            self._log(actor, "task_done", goal_id=gid, task_id=task_id)
+            self._refresh_blocked(gid, actor)
+            self._check_goal_complete(gid, actor)
+        elif verdict == Verdict.REJECT:
+            count = t["reject_count"] + 1
+            if count >= t["max_rejects"]:
+                reason = f"已被打回 {count} 次，达到上限 {t['max_rejects']}"
+                self._set_task(task_id, status=TaskStatus.ESCALATED, reject_count=count, escalation_reason=reason, dev_open=0)
+                self._log(actor, "task_escalated", reason, goal_id=gid, task_id=task_id)
+            else:
+                self._set_task(task_id, reject_count=count, **({} if dev_open else {"status": TaskStatus.REJECTED}))
+                self._log(actor, "task_rejected", f"第 {count} 次打回", goal_id=gid, task_id=task_id)
+        else:
+            reason = f"验收标准无法检查：{comments}"
+            self._set_task(task_id, status=TaskStatus.ESCALATED, escalation_reason=reason, dev_open=0)
+            self._log(actor, "task_escalated", reason, goal_id=gid, task_id=task_id)
+
+    def _forward_stale_review(self, actor: str, t: sqlite3.Row, s: sqlite3.Row, verdict: Verdict,
+                              results: list[CriterionResult], comments: str, is_latest: bool, same_req: bool) -> None:
+        """旧版本（或按旧要求验收）的结果只留档，不改变任务状态，并把意见转给 worker。"""
+        task_id, gid = t["id"], t["goal_id"]
+        if is_latest and not same_req and t["status"] in (TaskStatus.SUBMITTED, TaskStatus.REVIEWING):
+            # 最新版本是按旧要求做的：需要按新要求重新提交（不计入打回次数）
+            self._set_task(task_id, status=TaskStatus.REJECTED, reviewer=None)
+        if not t["assignee"]:
+            return
+        why = (f"它已被 S{s['superseded_by']} 替代" if s["superseded_by"] else
+               "它是按旧版要求验收的，任务要求已更新" if not same_req else "任务当前不在等待这个结论的状态")
+        lines = [f"[旧版本的验收结果] S{s['id']}（第 {s['attempt']} 次提交"
+                 + (f"，{s['sha']}" if s["sha"] else "") + f"）结论：{verdict}。{why}，这个结论只留档，"
+                 "不改变最新版本的状态，也不计入打回次数。"]
+        failed = [r for r in results if not r.passed]
+        if failed:
+            lines.append("未通过的标准：" + "；".join(f"{r.criterion}（{r.evidence}）" for r in failed))
+        if comments.strip():
+            lines.append(f"意见：{comments}")
+        if verdict != Verdict.PASS:
+            lines.append("请判断较新的版本是否也有同样的问题；需要修改时 start_task 开启新的开发轮次，修改后再提交。")
+        self._post_message(actor, "\n".join(lines), gid, task_id, t["assignee"])
 
     # ------------------------------------------------------------------ 消息
 
@@ -1052,11 +1461,11 @@ class Board:
                 if t["status"] == TaskStatus.IN_PROGRESS:
                     unfinished.append(t["id"])
         elif role == Role.REVIEWER:
-            for t in box["review_queue"]:
-                attempt = len(self._q("SELECT 1 FROM submissions WHERE task_id=?", t["id"]))
-                keys.append(f"review:{t['id']}:{attempt}")
-                if t["status"] == TaskStatus.REVIEWING:
-                    unfinished.append(t["id"])
+            # 按提交 ID 判断（docs/submission-review-workflow.md 第 8 节）；守护进程实际按领取派发
+            for sub in box["review_queue"]:
+                keys.append(f"submission:{sub['id']}:{sub['status']}")
+                if sub["status"] == SubmissionStatus.REVIEWING:
+                    unfinished.append(sub["task_id"])
         else:
             keys += [f"plan:{g['id']}:{g['status']}:{g['updated_at']}" for g in box["goals_needing_plan"]]
             keys += [f"escalated:{t['id']}:{t['updated_at']}" for t in box["escalated_tasks"]]
@@ -1086,11 +1495,16 @@ class Board:
             ]
             actionable = bool(box["my_tasks"])
         elif role == Role.REVIEWER:
+            # 等待领取的提交，以及这个 reviewer 正在验收的提交
             rows = self._q(
-                "SELECT * FROM tasks WHERE (status=? AND (assignee IS NULL OR assignee!=?)) OR (status=? AND reviewer=?) ORDER BY id",
-                TaskStatus.SUBMITTED, name, TaskStatus.REVIEWING, name,
+                "SELECT s.* FROM submissions s JOIN tasks t ON t.id=s.task_id WHERE "
+                "(s.status=? AND (t.assignee IS NULL OR t.assignee!=?)) OR (s.status=? AND s.reviewer=?) "
+                "ORDER BY s.published_at, s.id",
+                SubmissionStatus.QUEUED, name, SubmissionStatus.REVIEWING, name,
             )
-            box["review_queue"] = [self._task_dict(r) for r in rows]
+            box["review_queue"] = [
+                {**self._submission_dict(r), "task_title": self._task_row(r["task_id"])["title"]} for r in rows
+            ]
             actionable = bool(rows)
         else:
             box["goals_needing_plan"] = [

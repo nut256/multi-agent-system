@@ -99,10 +99,15 @@ def test_end_to_end_over_mcp_with_conflict(repo):
     board.submit_plan(gid, "boss")
     board.approve_plan(gid)
 
-    async def review_pass(cr):
-        data(await cr.call_tool("start_review", {"task_id": tid}))
-        data(await cr.call_tool("submit_review", {"task_id": tid, "verdict": "pass",
-             "per_criterion": [{"criterion": "ok", "passed": True, "evidence": "看过"}]}))
+    async def review_pass(cr):  # 守护进程先领取，再启动绑定这次运行的 reviewer 会话
+        claim = board.claim_submission("r")
+        async with Client(build_server(board, "r", "reviewer", workspace=ws,
+                                       review_run=(claim["run_id"], claim["token"]))) as crr:
+            data(await crr.call_tool("submit_review", {"verdict": "pass",
+                 "per_criterion": [{"criterion": "ok", "passed": True, "evidence": "看过"}]}))
+
+    def latest() -> int:
+        return board.get_task(tid)["latest_submission_id"]
 
     async def run():
         async with Client(boss) as cb, Client(worker) as cw, Client(rev) as cr:
@@ -120,7 +125,7 @@ def test_end_to_end_over_mcp_with_conflict(repo):
             # 主分支同时被改动，制造冲突
             (repo / "app.py").write_text("print('main')\n", encoding="utf-8")
             git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "main 改动")
-            res = data(await cb.call_tool("merge_task", {"task_id": tid}))
+            res = data(await cb.call_tool("merge_task", {"task_id": tid, "submission_id": latest()}))
             assert res["result"]["merged"] is False and res["task"]["status"] == "rejected"
             assert res["task"]["reject_count"] == 0  # 冲突不算打回
             box = data(await cw.call_tool("check_inbox", {}))
@@ -135,9 +140,9 @@ def test_end_to_end_over_mcp_with_conflict(repo):
             data(await cw.call_tool("submit_task", {"task_id": tid, "summary": "解决了冲突"}))
 
             await review_pass(cr)
-            res = data(await cb.call_tool("merge_task", {"task_id": tid}))
+            res = data(await cb.call_tool("merge_task", {"task_id": tid, "submission_id": latest()}))
             assert res["result"]["merged"] and res["task"]["merged"]
-            again = await cb.call_tool("merge_task", {"task_id": tid})
+            again = await cb.call_tool("merge_task", {"task_id": tid, "submission_id": latest()})
             assert again.is_error and "已经合并" in again.content[0].text
 
     anyio.run(run)

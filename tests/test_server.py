@@ -34,7 +34,7 @@ def test_tools_are_scoped_by_role(tmp_path):
         assert common <= orch and common <= worker and common <= rev
         assert {"create_task", "submit_plan", "assign_task", "reactivate_task", "merge_task", "mark_merged"} <= orch
         assert worker - common == {"start_task", "prepare_workspace", "commit_work", "sync_workspace", "submit_task"}
-        assert rev - common == {"start_review", "submit_review"}
+        assert rev - common == {"get_review_assignment", "submit_review"}  # 不能自己挑选要验收的版本
 
     anyio.run(run)
 
@@ -80,12 +80,18 @@ def test_end_to_end_over_mcp(tmp_path):
                 "artifacts": [{"kind": "branch", "value": "task/1"}]}))
 
             box = data(await cr.call_tool("wait_for_work", {"timeout_seconds": 0}))
-            assert box["review_queue"][0]["id"] == t["id"]
-            data(await cr.call_tool("start_review", {"task_id": t["id"]}))
-            done = data(await cr.call_tool("submit_review", {
-                "task_id": t["id"], "verdict": "pass",
-                "per_criterion": [{"criterion": "pytest 通过", "passed": True, "evidence": "运行 pytest，3 passed"}]}))
-            assert done["status"] == "done"
+            assert box["review_queue"][0]["task_id"] == t["id"] and box["review_queue"][0]["status"] == "queued"
+            unbound = await cr.call_tool("get_review_assignment", {})
+            assert unbound.is_error and "没有绑定" in unbound.content[0].text
+            # 守护进程先领取，再启动绑定这次运行的 reviewer 会话
+            claim = board.claim_submission("r")
+            async with Client(build_server(board, "r", "reviewer", review_run=(claim["run_id"], claim["token"]))) as crr:
+                job = data(await crr.call_tool("get_review_assignment", {}))
+                assert job["submission"]["requirements"]["acceptance_criteria"] == ["pytest 通过"] and job["is_latest"]
+                done = data(await crr.call_tool("submit_review", {
+                    "verdict": "pass",
+                    "per_criterion": [{"criterion": "pytest 通过", "passed": True, "evidence": "运行 pytest，3 passed"}]}))
+                assert done["task_status"] == "done" and done["submission"]["status"] == "passed"
 
             box = data(await cb.call_tool("check_inbox", {}))
             assert box["done_unmerged"][0]["id"] == t["id"]

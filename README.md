@@ -2,7 +2,7 @@
 
 一个**不挑 agent 的协作层**：任何支持 MCP 的 agent（Claude Code 等）接入后，就能按“主 agent 指派 → 执行 agent 完成 → 验收 agent 验收”的流程协作。任务、要求、验收标准、产出、验收记录都放在共享黑板（SQLite）上。
 
-设计见 [DESIGN.md](DESIGN.md)。
+设计见 [DESIGN.md](DESIGN.md)。待实施的[提交队列和固定版本验收方案](docs/submission-review-workflow.md)单独记录，当前命令仍按现有流程运行。
 
 ## 安装
 

@@ -94,7 +94,10 @@ def test_end_to_end_over_mcp(tmp_path):
             assert empty["has_work"] is False
 
             assert board.get_goal(gid)["status"] == "active"  # 未合并前不进入待交付
-            data(await cb.call_tool("mark_merged", {"task_id": t["id"]}))
+            # PR #6 起 mark_merged 要先在 git 里核对；这个测试没有 git 仓库，所以必须拒绝，任务保持未合并
+            refused = await cb.call_tool("mark_merged", {"task_id": t["id"]})
+            assert refused.is_error and "git 仓库" in refused.content[0].text
+            assert board.get_task(t["id"])["merged"] is False
 
     anyio.run(run)
-    assert board.get_goal(gid)["status"] == "awaiting_acceptance"
+    assert board.get_goal(gid)["status"] == "active"  # 合并流程见 test_workspace.py 的端到端测试

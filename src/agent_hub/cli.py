@@ -15,7 +15,7 @@ from typing import Any
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import GoalStatus, Role
 from .permissions import POLICY_FILE, load_policy, settings_path, start_command, write_agent_settings
-from .workspace import WORKTREES_DIR
+from .workspace import worker_root
 
 HUB_DIR = ".agent-hub"
 DB_NAME = "board.db"
@@ -88,10 +88,22 @@ def print_task_detail(t: dict[str, Any]) -> None:
     for s in t["submissions"]:
         print(f"\n第 {s['attempt']} 次提交（{s['created_by']}，{s['created_at']}）：")
         print("  " + s["summary"].replace("\n", "\n  "))
-        for a in (a for a in t["artifacts"] if a["attempt"] == s["attempt"]):
+        for a in (a for a in t["artifacts"] if a["submission_id"] == s["id"]):
             print(f"  - [{a['kind']}] {a['value']}  {a['description']}")
-        for r in (r for r in t["reviews"] if r["attempt"] == s["attempt"]):
+        for r in (r for r in t["reviews"] if r["submission_id"] == s["id"]):
             print(f"  验收（{r['reviewer']}）：{r['verdict']}")
+            for pc in r["per_criterion"]:
+                print(f"    {'✓' if pc['passed'] else '✗'} {pc['criterion']}：{pc['evidence']}")
+            if r["comments"]:
+                print("    意见：" + r["comments"].replace("\n", "\n    "))
+    legacy_artifacts = [a for a in t["artifacts"] if a["submission_id"] is None]
+    legacy_reviews = [r for r in t["reviews"] if r["submission_id"] is None]
+    if legacy_artifacts or legacy_reviews:
+        print("\n未关联的历史记录（旧轮次不能唯一定位提交）：")
+        for a in legacy_artifacts:
+            print(f"  - [{a['kind']}] {a['value']}  {a['description']}")
+        for r in legacy_reviews:
+            print(f"  验收（原第 {r['attempt']} 轮，{r['reviewer']}）：{r['verdict']}")
             for pc in r["per_criterion"]:
                 print(f"    {'✓' if pc['passed'] else '✗'} {pc['criterion']}：{pc['evidence']}")
             if r["comments"]:
@@ -139,7 +151,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         print("\n在项目目录分别打开终端，启动各个 agent：")
         for name, _, _ in DEFAULT_AGENTS:
             print(f"  agent-hub start {name}")
-        print("\nagent 运行在沙箱里：只能写项目目录、不能联网，不在白名单里的操作会被直接拒绝。")
+        print("\nagent 运行在沙箱里：执行 agent 只能写自己的工作目录，主 agent 和验收 agent 对项目只读；默认不能联网。")
     if not (root / ".git").exists():
         print("\n提示：该目录还不是 git 仓库。agent 用 git 分支和 worktree 协作，请先运行 `git init` 并做一次初始提交。")
 
@@ -237,18 +249,16 @@ def cmd_start(args: argparse.Namespace) -> None:
     if not (hub / "mcp" / f"{args.name}.json").exists():
         raise SystemExit(f"没有名为 {args.name} 的 agent。可用：{', '.join(n for n, _ in configured_agents(hub)) or '无'}")
     role = dict(configured_agents(hub))[args.name]
-    if not settings_path(hub, args.name).exists():
-        write_agent_settings(hub, args.name, role)
+    write_agent_settings(hub, args.name, role)
     cmd = start_command(hub, args.name, args.prompt)
     if args.print:
         print(" ".join(shlex.quote(c) for c in cmd))
         return
     if shutil.which("claude") is None:
         raise SystemExit("找不到 claude 命令，请先安装 Claude Code")
-    # 沙箱在启动时逐项挂载项目根目录下已有的条目，之后在根目录新建的目录在沙箱里看不到。
-    # 所以要在启动前建好 .worktrees/，之后在它里面新建的任务工作区就都能看到。
-    (hub.parent / WORKTREES_DIR).mkdir(exist_ok=True)
-    os.chdir(hub.parent)  # agent 的工作目录是项目根目录
+    cwd = worker_root(hub.parent, args.name) if role == Role.WORKER else hub.parent
+    cwd.mkdir(parents=True, exist_ok=True)
+    os.chdir(cwd)
     os.execvp(cmd[0], cmd)
 
 

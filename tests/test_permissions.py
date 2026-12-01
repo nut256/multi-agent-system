@@ -16,16 +16,17 @@ def rules(settings):
 def test_common_settings(tmp_path):
     hub = tmp_path / ".agent-hub"
     hub.mkdir()
-    s = build_settings("worker", tmp_path, hub, load_policy(hub))
+    s = build_settings("worker", tmp_path, hub, load_policy(hub), name="w")
     allow, deny = rules(s)
     assert s["permissions"]["defaultMode"] == "dontAsk"
     assert s["permissions"]["disableBypassPermissionsMode"] == "disable"
     assert "mcp__agent-hub" in allow and "Read" in allow
-    assert {"WebFetch", "WebSearch", "Bash(git push *)", "Read(~/.ssh/**)", "Read(./.env)"} <= set(deny)
+    assert {"WebFetch", "WebSearch", "Bash(git push *)", "Read(~/.ssh/**)", f"Read({abs_rule(tmp_path / '.env')})"} <= set(deny)
     assert f"Edit({abs_rule(hub)}/**)" in deny
     sb = s["sandbox"]
     assert sb["enabled"] and sb["failIfUnavailable"] and sb["allowUnsandboxedCommands"] is False
-    assert sb["filesystem"]["denyWrite"] == [str(hub.resolve())]
+    assert sb["filesystem"]["denyWrite"] == [str(hub.resolve()), str(tmp_path.resolve() / ".git")]
+    assert sb["filesystem"]["allowWrite"] == [str(tmp_path.resolve() / ".worktrees" / "agents" / "w")]
     assert sb["network"]["allowedDomains"] == []
 
 
@@ -43,9 +44,11 @@ def test_role_differences(tmp_path):
     hub = tmp_path / ".agent-hub"
     hub.mkdir()
     policy = load_policy(hub)
-    worker_allow, worker_deny = rules(build_settings("worker", tmp_path, hub, policy))
-    assert f"Edit({abs_rule(tmp_path / '.worktrees')}/**)" in worker_allow
+    worker_allow, worker_deny = rules(build_settings("worker", tmp_path, hub, policy, name="w"))
+    assert f"Edit({abs_rule(tmp_path / '.worktrees' / 'agents' / 'w')}/**)" in worker_allow
     assert "Edit" not in worker_deny
+    # 不带名字的 worker 拿不到编辑权限
+    assert "Edit" in rules(build_settings("worker", tmp_path, hub, policy))[1]
     for role in ("orchestrator", "reviewer"):
         allow, deny = rules(build_settings(role, tmp_path, hub, policy))
         assert {"Edit", "Write", "NotebookEdit"} <= set(deny)

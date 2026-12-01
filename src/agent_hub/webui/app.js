@@ -456,7 +456,7 @@ function renderDrawer() {
   const latest = t.reviews.length ? t.reviews[t.reviews.length - 1] : null;
   const crit = h("ol", { class: "criteria" });
   t.acceptance_criteria.forEach((c, i) => {
-    const r = latest && latest.per_criterion[i];
+    const r = latest && latest.per_criterion[i] && latest.per_criterion[i].criterion === c ? latest.per_criterion[i] : null;
     crit.append(h("li", {}, h("span", {}, ...inlineCode(c)),
       r ? h("span", { class: `mark ${r.passed ? "pass" : "fail"}` }, r.passed ? "✓ 通过" : "✗ 未通过") : h("span", {})));
   });
@@ -465,6 +465,9 @@ function renderDrawer() {
   const attempts = h("div", {});
   if (!t.submissions.length) attempts.append(h("p", { class: "muted-text" }, "还没有提交。"));
   for (const s of [...t.submissions].reverse()) attempts.append(attemptBlock(t, s));
+  if (t.artifacts.some((a) => a.submission_id == null) || t.reviews.some((r) => r.submission_id == null)) {
+    attempts.append(attemptBlock(t, null));
+  }
   body.append(section("提交与验收", attempts));
 
   const msgs = h("ul", { class: "msg-list" });
@@ -485,11 +488,12 @@ function section(title, ...children) { return h("div", { class: "drawer-section"
 function joinNodes(nodes, sep) { return nodes.flatMap((n, i) => (i ? [sep, n] : [n])); }
 
 function attemptBlock(t, s) {
-  const arts = t.artifacts.filter((a) => a.attempt === s.attempt);
-  const reviews = t.reviews.filter((r) => r.attempt === s.attempt);
+  const arts = t.artifacts.filter((a) => s ? a.submission_id === s.id : a.submission_id == null);
+  const reviews = t.reviews.filter((r) => s ? r.submission_id === s.id : r.submission_id == null);
   const block = h("div", { class: "attempt" },
-    h("div", { class: "attempt-head" }, h("strong", {}, `第 ${s.attempt} 次提交 · ${s.created_by}`), h("span", { class: "when" }, fullTime(s.created_at))),
-    h("div", { class: "attempt-body" }, rich(s.summary),
+    h("div", { class: "attempt-head" }, h("strong", {}, s ? `第 ${s.attempt} 次提交 · ${s.created_by}` : "未关联的历史记录"),
+      s ? h("span", { class: "when" }, fullTime(s.created_at)) : null),
+    h("div", { class: "attempt-body" }, rich(s ? s.summary : "旧数据的轮次不能唯一定位提交。以下记录单独保留，未归入某次提交。"),
       arts.length ? h("div", { class: "artifacts" }, ...arts.map((a) =>
         h("span", { class: "tag mono", title: a.description || a.kind }, `${a.kind}: ${a.value}`))) : null),
   );

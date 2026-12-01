@@ -3,14 +3,13 @@
 两层防护：
 1. 权限规则（工具级）：每个角色只允许必要的工具，配合 dontAsk 模式，不在白名单里的操作直接拒绝，
    不会弹窗卡住无人值守的 agent；同时禁止切换到跳过权限确认的模式。
-2. 沙箱（系统级，bubblewrap）：所有 Bash 命令只能写项目目录，不能联网，不能写黑板目录。
+2. 沙箱（系统级，bubblewrap）：worker 从自己的目录启动，Bash 只写自己的目录；其他角色对项目只读。
    官方文档明确说 Bash 命令规则“不是安全边界”，真正的限制靠沙箱。
 
 实测得出的约束（见 docs/phase2-permissions-log.md）：
 - 沙箱里 .git 是只读的，所以 git 写操作由 agent-hub 的 MCP 服务代办（见 workspace.py）。
 - 沙箱里每条命令有独立的网络空间：启动服务和用 curl 测试必须写在同一条命令里。
-- 沙箱在启动时逐项挂载项目根目录下已有的条目，会话开始后才在根目录新建的目录看不到，
-  所以 `agent-hub start` 会先建好 .worktrees/。
+- 启动 worker 前建好 .worktrees/agents/<名字>/，任务工作区随后在这个目录内创建。
 
 可调整的部分放在 .agent-hub/policy.json，修改后运行 `agent-hub policy apply` 重新生成。
 """
@@ -23,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import Role
+from .workspace import worker_root
 
 POLICY_FILE = "policy.json"
 SETTINGS_DIR = "claude"
@@ -74,10 +74,11 @@ def load_policy(hub_dir: Path) -> dict[str, Any]:
     return policy
 
 
-def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: dict[str, Any]) -> dict[str, Any]:
+def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: dict[str, Any], name: str | None = None) -> dict[str, Any]:
     role = Role(role)
     project_root, hub_dir = project_root.resolve(), hub_dir.resolve()
     sandbox_on = bool(policy.get("sandbox", True))
+    writable = worker_root(project_root, name) if role == Role.WORKER and name is not None else None
 
     allow = [
         "mcp__agent-hub",  # 黑板工具
@@ -90,12 +91,14 @@ def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: 
         "WebFetch", "WebSearch",
         "Bash(git push *)", "Bash(git -C * push *)",
         f"Edit({abs_rule(hub_dir)}/**)",
-        *SECRET_READ_DENY,
+        *(rule if not rule.startswith("Read(./") else
+          f"Read({abs_rule(project_root / rule[7:-1])})" for rule in SECRET_READ_DENY),
     ]
-    if role == Role.WORKER:
-        allow.append(f"Edit({abs_rule(project_root / '.worktrees')}/**)")
+    if writable is not None:
+        allow.extend(f"{tool}({abs_rule(writable)}/**)" for tool in EDIT_TOOLS)
+        deny.extend(f"{tool}({abs_rule(writable)}/**/.git)" for tool in EDIT_TOOLS)
     else:
-        deny.extend(EDIT_TOOLS)  # 主 agent 和验收 agent 不改文件
+        deny.extend(EDIT_TOOLS)  # 没有明确身份的 worker 也不能取得通用编辑权限。
 
     extra = policy.get("roles", {}).get(role.value, {})
     allow += [r for r in extra.get("allow", []) if r not in allow]
@@ -115,7 +118,12 @@ def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: 
             "failIfUnavailable": True,  # 沙箱起不来就拒绝启动，而不是无保护运行
             "allowUnsandboxedCommands": False,  # 不允许 agent 请求在沙箱外运行命令
             "autoAllowBashIfSandboxed": True,  # 沙箱内的命令不需要逐条授权
-            "filesystem": {"denyWrite": [str(hub_dir)]},
+            # worker 必须从 writable 启动。其他角色的项目目录保持只读，测试输出用临时目录。
+            "filesystem": {
+                "allowWrite": [str(writable)] if writable is not None else [],
+                "denyWrite": [str(hub_dir), str(project_root / ".git"), str(writable / "**" / ".git")]
+                if writable is not None else [str(project_root)],
+            },
             "network": {"allowedDomains": list(policy.get("network_allowed_domains", []))},
         }
     return settings
@@ -128,7 +136,7 @@ def settings_path(hub_dir: Path, name: str) -> Path:
 def write_agent_settings(hub_dir: Path, name: str, role: Role | str) -> Path:
     hub_dir = hub_dir.resolve()
     policy = load_policy(hub_dir)
-    settings = build_settings(role, hub_dir.parent, hub_dir, policy)
+    settings = build_settings(role, hub_dir.parent, hub_dir, policy, name=name)
     path = settings_path(hub_dir, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

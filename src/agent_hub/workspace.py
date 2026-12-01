@@ -25,6 +25,17 @@ class WorkspaceError(BoardError):
     """git 操作失败。信息会原样返回给 agent。"""
 
 
+def worker_root(root: Path, name: str) -> Path:
+    """每个执行 agent 的启动目录和可写目录。"""
+    if not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:
+        raise WorkspaceError("agent 名字只能包含字母、数字、下划线、点和连字符")
+    root = root.resolve()
+    path = root / WORKTREES_DIR / "agents" / name
+    if not path.resolve().is_relative_to(root) or any(p.is_symlink() for p in (path, path.parent, path.parent.parent)):
+        raise WorkspaceError("执行 agent 的工作目录不能通过符号链接指向其他位置")
+    return path
+
+
 class Workspace:
     def __init__(self, root: str | Path, main_branch: str | None = None) -> None:
         self.root = Path(root).resolve()
@@ -55,6 +66,9 @@ class Workspace:
         return branch
 
     def path(self, task_id: int) -> Path:
+        for path, branch in self._registered_worktrees():
+            if branch == f"refs/heads/{self.branch(task_id)}":
+                return path
         return self.root / WORKTREES_DIR / f"task-{task_id}"
 
     @staticmethod
@@ -78,8 +92,16 @@ class Workspace:
         return self._git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
 
     def _is_worktree(self, path: Path) -> bool:
-        out = self._git("worktree", "list", "--porcelain").stdout
-        return any(line == f"worktree {path}" for line in out.splitlines())
+        return any(registered == path.resolve() for registered, _ in self._registered_worktrees())
+
+    def _registered_worktrees(self) -> list[tuple[Path, str | None]]:
+        out = self._git("worktree", "list", "--porcelain", "-z").stdout
+        result = []
+        for record in out.split("\0\0"):
+            fields = dict(field.split(" ", 1) for field in record.split("\0") if " " in field)
+            if "worktree" in fields:
+                result.append((Path(fields["worktree"]).resolve(), fields.get("branch")))
+        return result
 
     def _changed_files(self, path: Path) -> list[str]:
         out = self._git("status", "--porcelain", "--untracked-files=all", cwd=path).stdout
@@ -114,12 +136,19 @@ class Workspace:
 
     # ------------------------------------------------------------------ 执行 agent 用
 
-    def prepare(self, task_id: int) -> dict[str, Any]:
+    def prepare(self, task_id: int, owner: str | None = None) -> dict[str, Any]:
         """建好任务的 worktree（已存在则直接返回）。新分支从主分支最新提交拉出。"""
         if not self.is_repo():
             raise WorkspaceError(f"{self.root} 不是 git 仓库，无法建立工作区")
         self._ensure_excluded()
-        path, branch = self.path(task_id), self.branch(task_id)
+        old_path, branch = self.path(task_id), self.branch(task_id)
+        path = worker_root(self.root, owner) / f"task-{task_id}" if owner is not None else old_path
+        if old_path != path and old_path.exists() and self._is_worktree(old_path):
+            if path.exists():
+                raise WorkspaceError(f"{path} 已存在，无法迁移任务工作区")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._git("worktree", "move", str(old_path), str(path))
+            return {**self.info(task_id), "created": False, "moved_from": str(old_path)}
         if path.exists() and self._is_worktree(path):
             return {**self.info(task_id), "created": False}
         if path.exists():

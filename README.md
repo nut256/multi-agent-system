@@ -88,7 +88,7 @@ agent-hub goal accept 1
 |---|---|
 | 有新事才拉起 | 出现新的待办或留言时，用 `claude -p` 拉起对应 agent 处理一轮，处理完退出。一轮之后还留着的事项（例如主 agent 在等人决定）不会反复触发 |
 | 没做完会续跑 | 正常退出但手上还有做到一半的任务，最多续跑 2 轮；仍没做完就给人留言 |
-| 异常自动重启 | 异常退出或单轮超时（默认 30 分钟）后按 10 秒、20 秒、40 秒……退避重试，最长 5 分钟；连续失败 5 次就暂停该 agent 并给人留言 |
+| 异常自动重启 | 启动失败、异常退出或单轮超时（默认 30 分钟）后按 10 秒、20 秒、40 秒……退避重试，最长 5 分钟；连续失败 5 次就暂停该 agent 并给人留言，其他 agent 继续工作 |
 | 用量上限 | 遇到 Claude 订阅的用量上限时不算失败，等到提示里的重置时间再拉起，只通知一次 |
 | 保持在线 | 托管期间 agent 一直算在线，空闲时不会被判离线、收回任务 |
 
@@ -106,7 +106,8 @@ agent-hub goal accept 1
 `agent-hub start` 用 Claude Code 的两层机制限制 agent：
 
 **1. 沙箱（系统级，Linux 上用 bubblewrap）**：所有 Bash 命令
-- 只能写项目目录，不能写黑板目录 `.agent-hub/`
+- 执行 agent 从 `.worktrees/agents/<名字>/` 启动，只能写自己的目录及其下的任务工作区；项目根目录、其他 agent 的目录和黑板目录 `.agent-hub/` 不可写
+- 主 agent 和验收 agent 对项目只读，测试缓存和临时输出放在沙箱临时目录
 - `.git` 是只读的（git 写操作由 agent-hub 代办，见下文）
 - 不能联网（可以在 `policy.json` 的 `network_allowed_domains` 里放行域名）
 - 沙箱启动失败时直接拒绝运行，而不是无保护地运行
@@ -117,14 +118,20 @@ agent-hub goal accept 1
 |---|---|---|---|
 | 黑板工具 | ✓ | ✓ | ✓ |
 | 读文件、搜索 | ✓ | ✓ | ✓ |
-| 编辑文件 | ✗ | 只限 `.worktrees/` | ✗ |
+| 编辑文件 | ✗ | 只限 `.worktrees/agents/<自己的名字>/` | ✗ |
 | Bash（在沙箱里） | ✓ | ✓ | ✓ |
 | WebFetch / WebSearch | ✗ | ✗ | ✗ |
 | 读 `~/.ssh`、`~/.aws`、`.env` 等 | ✗ | ✗ | ✗ |
 
 **git 由 agent-hub 代办**：沙箱里 `.git` 是只读的，agent 不能自己 commit。MCP 服务运行在沙箱外，负责：
-- 执行 agent：`prepare_workspace`（建工作区 `.worktrees/task-<id>`）、`commit_work`、`sync_workspace`（同步主分支）；`submit_task` 会自动提交并记录分支和提交号
+- 执行 agent：`prepare_workspace`（建工作区 `.worktrees/agents/<名字>/task-<id>`）、`commit_work`、`sync_workspace`（同步主分支）；`submit_task` 会自动提交并记录分支和提交号
 - 主 agent：`merge_task` 合并到主分支并清理工作区。有冲突时自动撤销合并，把任务退回执行 agent（不计入打回次数）
+
+取消目标后，其尚未合并的任务会从待合并队列移除，直接调用合并工具也会被拒绝。取消与合并共用数据库写锁；若合并已开始，取消会等待它完成，已进入主分支的代码不会自动回滚。
+
+提交轮次独立递增，合并冲突退回或清零打回次数不会重置提交轮次。产出和验收记录按唯一提交 ID 关联。验收结果必须按原顺序填写标准原文；标准不同、遗漏或用其他标准重复填充都会被拒绝。
+
+升级时，黑板会自动增加提交关联字段。旧轮次能够唯一定位提交的记录会自动关联；有歧义的记录在看板和命令行中单独显示为未关联的历史记录。
 
 **调整策略**：编辑 `.agent-hub/policy.json`，例如允许访问 PyPI、给执行 agent 加一条规则：
 
@@ -139,6 +146,10 @@ agent-hub goal accept 1
 ```
 
 然后运行 `agent-hub policy apply`，并重启 agent。
+
+从旧版本升级时，先停止已有 agent 和守护进程，再运行 `agent-hub policy apply` 并重新启动。启动命令会重新生成安全配置；已有任务工作区在下一次 `prepare_workspace` 时迁入其执行 agent 的目录。改派任务时也会迁移对应的工作区。修改 worker 类型以黑板记录为准，重新接入或启动新一轮不会覆盖看板、`set-types` 保存的类型。
+
+以上写入边界适用于默认沙箱策略和 `agent-hub start` / `up` 启动方式。自行扩大策略权限或关闭沙箱会改变隔离范围。这次路径调整尚未在真实 Linux Claude 沙箱中验证。
 
 **注意事项**（实测得出）：
 - Linux 需要安装 `bubblewrap` 和 `socat`

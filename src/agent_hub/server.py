@@ -19,7 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pathlib import Path
 
 from .board import Board, BoardConfig, BoardError
-from .models import ArtifactIn, CriterionResult, Role, TaskStatus, Verdict
+from .models import ArtifactIn, CriterionResult, Role, Verdict
 from .prompts import role_instructions
 from .workspace import Workspace, WorkspaceError
 
@@ -209,25 +209,22 @@ def build_server(
             合并成功后任务标记为已合并，依赖它的任务随之解锁。
             有冲突时会自动撤销合并，把任务退回给执行 agent 处理冲突（不计入打回次数）。
             """
-            t = board.get_task(task_id)
-            if t["status"] != TaskStatus.DONE:
-                raise BoardError(f"T{task_id} 当前状态为 {t['status']}，只有验收通过（done）的任务才能合并")
-            if t["merged"]:
-                raise BoardError(f"T{task_id} 已经合并过了")
-            result = ws().merge(task_id, t["title"], name)
-            if result["merged"]:
-                return {"result": result, "task": board.mark_merged(name, task_id)}
-            reason = (f"把 {result['branch']} 合并进 {result['main']} 时这些文件有冲突：{', '.join(result['conflicts'])}。"
-                      f"请调用 sync_workspace 把 {result['main']} 同步进任务分支，解决冲突后重新提交验收")
-            return {"result": result, "task": board.return_for_rework(name, task_id, reason)}
+            with board.merging_task(task_id) as t:
+                result = ws().merge(task_id, t["title"], name)
+                if result["merged"]:
+                    return {"result": result, "task": board.mark_merged(name, task_id)}
+                reason = (f"把 {result['branch']} 合并进 {result['main']} 时这些文件有冲突：{', '.join(result['conflicts'])}。"
+                          f"请调用 sync_workspace 把 {result['main']} 同步进任务分支，解决冲突后重新提交验收")
+                return {"result": result, "task": board.return_for_rework(name, task_id, reason)}
 
         @tool
         def mark_merged(task_id: int) -> dict[str, Any]:
             """校验 Git 后标记已由人手动合并的任务。正常情况请用 merge_task。"""
-            t = board.get_task(task_id)
-            commit = next((a["value"] for a in reversed(t["artifacts"]) if a["kind"] == "commit"), None)
-            ws().verify_merged(task_id, commit)
-            return board.mark_merged(name, task_id)
+            with board.merging_task(task_id):
+                t = board.get_task(task_id)
+                commit = next((a["value"] for a in reversed(t["artifacts"]) if a["kind"] == "commit"), None)
+                ws().verify_merged(task_id, commit)
+                return board.mark_merged(name, task_id)
 
     # ---------------------------------------------------------------- 执行 agent
 
@@ -245,12 +242,13 @@ def build_server(
             只能在这个目录里改文件。被打回后再次调用会返回同一个工作区。
             """
             board.require_executing(name, task_id)
-            return ws().prepare(task_id)
+            return ws().prepare(task_id, owner=name)
 
         @tool
         def commit_work(task_id: int, message: str) -> dict[str, Any]:
             """把工作区里的所有改动提交到任务分支（你不能自己运行 git commit，沙箱里 .git 是只读的）。"""
             board.require_executing(name, task_id)
+            ws().prepare(task_id, owner=name)
             return ws().commit(task_id, name, message)
 
         @tool
@@ -260,6 +258,7 @@ def build_server(
             有冲突时返回 conflicts 列表，文件里会留下冲突标记：编辑这些文件解决冲突后调用 commit_work。
             """
             board.require_executing(name, task_id)
+            ws().prepare(task_id, owner=name)
             return ws().sync(task_id, name)
 
         @tool
@@ -274,7 +273,8 @@ def build_server(
             board.require_executing(name, task_id)
             extra: list[Any] = list(artifacts or [])
             if workspace is not None and workspace.is_repo() and workspace.info(task_id)["exists"]:
-                attempt = board.get_task(task_id)["reject_count"] + 1
+                workspace.prepare(task_id, owner=name)
+                attempt = board.next_attempt(task_id)
                 info = workspace.commit(task_id, name, f"T{task_id} 第 {attempt} 次提交")
                 if info["conflicts"]:
                     raise BoardError(f"还有未解决的冲突：{', '.join(info['conflicts'])}")

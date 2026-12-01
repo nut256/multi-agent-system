@@ -29,8 +29,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import Role
-from .permissions import settings_path
-from .workspace import WORKTREES_DIR
+from .permissions import settings_path, write_agent_settings
+from .workspace import worker_root
 
 PIDFILE = "supervisor.pid"
 LOG_DIR = "logs"
@@ -162,7 +162,13 @@ class Supervisor:
 
     def command(self, slot: Slot) -> list[str]:
         cfg = json.loads(json.dumps(slot.mcp_config))
-        cfg["mcpServers"]["agent-hub"]["args"] += ["--mode", "cycle"]
+        args = cfg["mcpServers"]["agent-hub"]["args"]
+        types = self.board.get_agent(slot.name)["types"]
+        if "--types" in args:
+            args[args.index("--types") + 1] = ",".join(types)
+        elif types:
+            args += ["--types", ",".join(types)]
+        args += ["--mode", "cycle"]
         return [
             self.config.claude_cmd, "-p", CYCLE_PROMPT,
             "--settings", str(settings_path(self.hub_dir, slot.name)),
@@ -174,18 +180,24 @@ class Supervisor:
 
     def _launch(self, slot: Slot, keys: set[str], reason: str, now: float) -> None:
         log_dir = self.hub_dir / LOG_DIR / slot.name
-        log_dir.mkdir(parents=True, exist_ok=True)
         slot.run_count += 1
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         slot.log_path = log_dir / f"{stamp}-{slot.run_count:04d}.log"
-        (self.root / WORKTREES_DIR).mkdir(exist_ok=True)  # 沙箱只能看到启动前已存在的根目录条目
+        log_dir.mkdir(parents=True, exist_ok=True)
+        cwd = worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
+        cwd.mkdir(parents=True, exist_ok=True)
+        write_agent_settings(self.hub_dir, slot.name, slot.role)
         with slot.log_path.open("wb") as log:
             log.write(f"# agent-hub: 拉起 {slot.name}（{reason}）\n".encode())
             log.flush()
-            slot.proc = subprocess.Popen(
-                self.command(slot), cwd=self.root, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-            )
+            try:
+                slot.proc = subprocess.Popen(
+                    self.command(slot), cwd=cwd, stdin=subprocess.DEVNULL,
+                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            except OSError as e:
+                log.write(f"# agent-hub: 启动失败：{e}\n".encode())
+                raise
         slot.started_at = now
         slot.keys_at_start = keys
         self.board.set_runtime(
@@ -217,18 +229,21 @@ class Supervisor:
     def _notify_human(self, content: str) -> None:
         self.board.post_message("supervisor", content, recipient=HUMAN)
 
-    def _finish(self, slot: Slot, code: int, now: float, timed_out: bool = False) -> None:
+    def _finish(self, slot: Slot, code: int, now: float, timed_out: bool = False, launch_error: str | None = None) -> None:
         slot.proc = None
         ok = code == 0 and not timed_out
         slot.last_exit_ok = ok
-        fields: dict[str, Any] = {"pid": None, "last_exit_code": code, "last_finished_at": self.board._now()}
+        fields: dict[str, Any] = {
+            "pid": None, "last_exit_code": code, "last_finished_at": self.board._now(),
+            "run_count": slot.run_count, "last_log": str(slot.log_path) if slot.log_path else None,
+        }
         if ok:
             slot.failures = 0
             slot.limit_notified = False
             slot.seen_keys |= slot.keys_at_start  # 这一轮看到的事项都算处理过了
             self.board.set_runtime(slot.name, state="idle", failures=0, detail="等待新的工作", **fields)
             return
-        delay = None if timed_out else usage_limit_delay(self._log_tail(slot))
+        delay = None if timed_out or launch_error else usage_limit_delay(self._log_tail(slot))
         if delay is not None:
             # 用量上限不是 agent 的问题：不计入失败次数，等到重置时间再拉起
             slot.next_allowed = now + delay
@@ -240,7 +255,8 @@ class Supervisor:
                 self._notify_human(f"{slot.name} 遇到 Claude 用量上限，守护进程会在约 {resume_at} 恢复后自动继续，不需要处理。")
             return
         slot.failures += 1
-        why = f"运行超过 {int(self.config.run_timeout)} 秒被终止" if timed_out else f"异常退出（退出码 {code}）"
+        why = (f"启动失败：{launch_error}" if launch_error else
+               f"运行超过 {int(self.config.run_timeout)} 秒被终止" if timed_out else f"异常退出（退出码 {code}）")
         if slot.failures >= self.config.max_failures:
             slot.paused = True
             self.board.set_runtime(slot.name, state="failed", failures=slot.failures,
@@ -278,7 +294,11 @@ class Supervisor:
             if now < slot.next_allowed:
                 self.board.set_runtime(slot.name)
                 continue
-            self._maybe_launch(slot, now)
+            try:
+                self._maybe_launch(slot, now)
+            except OSError as e:
+                # 找不到可执行文件、权限错误等也属于该 agent 的失败，不终止其他 agent。
+                self._finish(slot, -1, now, launch_error=str(e))
 
     def _maybe_launch(self, slot: Slot, now: float) -> None:
         peek = self.board.peek_work(slot.name)

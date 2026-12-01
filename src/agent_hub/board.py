@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id     INTEGER NOT NULL REFERENCES tasks(id),
     attempt     INTEGER NOT NULL,
+    submission_id INTEGER REFERENCES submissions(id),
     kind        TEXT NOT NULL,
     value       TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id     INTEGER NOT NULL REFERENCES tasks(id),
     attempt     INTEGER NOT NULL,
+    submission_id INTEGER REFERENCES submissions(id),
     reviewer    TEXT NOT NULL,
     verdict     TEXT NOT NULL,
     per_criterion TEXT NOT NULL DEFAULT '[]',
@@ -190,6 +192,8 @@ class Board:
         self.conn.executescript(SCHEMA)
         self.config = config or BoardConfig()
         self.clock = clock
+        self._savepoint_id = 0
+        self._migrate_submissions()
 
     def close(self) -> None:
         self.conn.close()
@@ -202,6 +206,18 @@ class Board:
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         """写事务。BEGIN IMMEDIATE 保证多个进程同时领取任务时不会冲突。"""
+        if self.conn.in_transaction:
+            self._savepoint_id += 1
+            savepoint = f"board_{self._savepoint_id}"
+            self.conn.execute(f"SAVEPOINT {savepoint}")
+            try:
+                yield self.conn
+            except BaseException:
+                self.conn.execute(f"ROLLBACK TO {savepoint}")
+                raise
+            finally:
+                self.conn.execute(f"RELEASE {savepoint}")
+            return
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             yield self.conn
@@ -210,6 +226,38 @@ class Board:
             raise
         else:
             self.conn.execute("COMMIT")
+
+    def _migrate_submissions(self) -> None:
+        """旧记录只有轮次；仅在轮次能唯一定位提交时补关联，保留有歧义的历史。"""
+        with self._tx():
+            for table in ("artifacts", "reviews"):
+                columns = {r["name"] for r in self._q(f"PRAGMA table_info({table})")}
+                if "submission_id" not in columns:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN submission_id INTEGER REFERENCES submissions(id)")
+                self.conn.execute(
+                    f"""UPDATE {table} SET submission_id=(
+                        SELECT MIN(s.id) FROM submissions s
+                        WHERE s.task_id={table}.task_id AND s.attempt={table}.attempt
+                    ) WHERE submission_id IS NULL AND 1=(
+                        SELECT COUNT(*) FROM submissions s
+                        WHERE s.task_id={table}.task_id AND s.attempt={table}.attempt
+                    )"""
+                )
+
+    def next_attempt(self, task_id: int) -> int:
+        return self._q1("SELECT COALESCE(MAX(attempt), 0)+1 FROM submissions WHERE task_id=?", task_id)[0]
+
+    @contextmanager
+    def merging_task(self, task_id: int) -> Iterator[dict[str, Any]]:
+        """合并与取消共用数据库写锁，避免检查状态后目标才被取消。"""
+        with self._tx():
+            t = self._task_row(task_id)
+            self._require_status(t, {TaskStatus.DONE}, "合并")
+            if self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED:
+                raise BoardError(f"G{t['goal_id']} 已取消，不能合并 T{task_id}")
+            if t["merged"]:
+                raise BoardError(f"T{task_id} 已经合并过了")
+            yield self._task_dict(t)
 
     def _q(self, sql: str, *params: Any) -> list[sqlite3.Row]:
         return self.conn.execute(sql, params).fetchall()
@@ -390,23 +438,25 @@ class Board:
     def register_agent(self, name: str, role: Role | str, types: list[str] | None = None, description: str = "") -> dict[str, Any]:
         role = Role(role)
         types = [t.strip() for t in (types or []) if t.strip()]
-        if role == Role.WORKER and not types:
-            raise BoardError("执行 agent 至少要声明一种任务类型")
         if name == HUMAN:
             raise BoardError(f"名字 {HUMAN} 保留给人使用")
         now = self._now()
         with self._tx():
             existing = self._q1("SELECT role FROM agents WHERE name=?", name)
             if existing is None:
+                if role == Role.WORKER and not types:
+                    raise BoardError("执行 agent 至少要声明一种任务类型")
                 self.conn.execute(
                     "INSERT INTO agents (name, role, types, description, online, last_seen, created_at) VALUES (?,?,?,?,1,?,?)",
                     (name, role, json.dumps(types, ensure_ascii=False), description, now, now),
                 )
                 self._log(name, "agent_registered", f"{role} {types}")
             else:
+                if existing["role"] != role:
+                    raise BoardError(f"{name} 已登记为 {existing['role']}，不能以 {role} 重新接入")
                 self.conn.execute(
-                    "UPDATE agents SET role=?, types=?, description=?, online=1, last_seen=? WHERE name=?",
-                    (role, json.dumps(types, ensure_ascii=False), description, now, name),
+                    "UPDATE agents SET online=1, last_seen=? WHERE name=?",
+                    (now, name),
                 )
                 self._log(name, "agent_online", f"{role} {types}")
         return self.get_agent(name)
@@ -745,9 +795,8 @@ class Board:
         return self.get_task(task_id)
 
     def mark_merged(self, actor: str, task_id: int) -> dict[str, Any]:
-        with self._tx():
+        with self.merging_task(task_id):
             t = self._task_row(task_id)
-            self._require_status(t, {TaskStatus.DONE}, "标记为已合并")
             self._set_task(task_id, merged=1)
             self._log(actor, "task_merged", goal_id=t["goal_id"], task_id=task_id)
             self._refresh_blocked(t["goal_id"], actor)
@@ -772,16 +821,16 @@ class Board:
             if d is not None
         ]
         t["submissions"] = [
-            {k: s[k] for k in ("attempt", "summary", "created_by", "created_at")}
+            {k: s[k] for k in ("id", "attempt", "summary", "created_by", "created_at")}
             for s in self._q("SELECT * FROM submissions WHERE task_id=? ORDER BY id", task_id)
         ]
         t["artifacts"] = [
-            {k: a[k] for k in ("attempt", "kind", "value", "description", "created_by", "created_at")}
+            {k: a[k] for k in ("attempt", "submission_id", "kind", "value", "description", "created_by", "created_at")}
             for a in self._q("SELECT * FROM artifacts WHERE task_id=? ORDER BY id", task_id)
         ]
         t["reviews"] = [
             {
-                "attempt": r["attempt"], "reviewer": r["reviewer"], "verdict": r["verdict"],
+                "attempt": r["attempt"], "submission_id": r["submission_id"], "reviewer": r["reviewer"], "verdict": r["verdict"],
                 "per_criterion": json.loads(r["per_criterion"]), "comments": r["comments"], "created_at": r["created_at"],
             }
             for r in self._q("SELECT * FROM reviews WHERE task_id=? ORDER BY id", task_id)
@@ -806,7 +855,7 @@ class Board:
             if not self._worker_can_take(a, t):
                 raise BoardError(f"T{task_id} 没有指派给你（指派给：{t['assignee'] or '类型池 ' + t['type']}）")
             self._set_task(task_id, status=TaskStatus.IN_PROGRESS, assignee=actor)
-            self._log(actor, "task_started", f"第 {t['reject_count'] + 1} 次尝试", goal_id=t["goal_id"], task_id=task_id)
+            self._log(actor, "task_started", f"第 {self.next_attempt(task_id)} 次尝试", goal_id=t["goal_id"], task_id=task_id)
         return self.get_task(task_id)
 
     def submit_task(self, actor: str, task_id: int, summary: str, artifacts: list[ArtifactIn] | None = None) -> dict[str, Any]:
@@ -817,17 +866,17 @@ class Board:
             self._require_status(t, {TaskStatus.IN_PROGRESS}, "提交验收")
             if t["assignee"] != actor:
                 raise BoardError(f"T{task_id} 不是由你执行的")
-            attempt = t["reject_count"] + 1
+            attempt = self.next_attempt(task_id)
             now = self._now()
-            self.conn.execute(
+            submission = self.conn.execute(
                 "INSERT INTO submissions (task_id, attempt, summary, created_by, created_at) VALUES (?,?,?,?,?)",
                 (task_id, attempt, summary, actor, now),
             )
             for art in artifacts or []:
                 art = ArtifactIn.model_validate(art)
                 self.conn.execute(
-                    "INSERT INTO artifacts (task_id, attempt, kind, value, description, created_by, created_at) VALUES (?,?,?,?,?,?,?)",
-                    (task_id, attempt, art.kind, art.value, art.description, actor, now),
+                    "INSERT INTO artifacts (task_id, attempt, submission_id, kind, value, description, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (task_id, attempt, submission.lastrowid, art.kind, art.value, art.description, actor, now),
                 )
             self._set_task(task_id, status=TaskStatus.SUBMITTED, reviewer=None)
             self._log(actor, "task_submitted", f"第 {attempt} 次提交", goal_id=t["goal_id"], task_id=task_id)
@@ -868,6 +917,8 @@ class Board:
             else:
                 if len(results) != len(criteria):
                     raise BoardError(f"需要逐条给出结果：该任务有 {len(criteria)} 条验收标准，你提交了 {len(results)} 条")
+                if [r.criterion for r in results] != criteria:
+                    raise BoardError("验收结果必须按原顺序逐条对应验收标准原文，不能遗漏、替换或重复其他标准")
                 if any(not r.evidence.strip() for r in results):
                     raise BoardError("每条验收结果都要写明检查方式和证据")
                 all_passed = all(r.passed for r in results)
@@ -876,10 +927,13 @@ class Board:
                 if verdict == Verdict.REJECT and not comments.strip():
                     raise BoardError("打回时请写明需要修改什么")
 
-            attempt = t["reject_count"] + 1
+            submission = self._q1("SELECT id, attempt FROM submissions WHERE task_id=? ORDER BY id DESC LIMIT 1", task_id)
+            if submission is None:
+                raise BoardError(f"T{task_id} 没有可验收的提交记录")
+            attempt = submission["attempt"]
             self.conn.execute(
-                "INSERT INTO reviews (task_id, attempt, reviewer, verdict, per_criterion, comments, created_at) VALUES (?,?,?,?,?,?,?)",
-                (task_id, attempt, actor, verdict,
+                "INSERT INTO reviews (task_id, attempt, submission_id, reviewer, verdict, per_criterion, comments, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (task_id, attempt, submission["id"], actor, verdict,
                  json.dumps([r.model_dump() for r in results], ensure_ascii=False), comments, self._now()),
             )
 
@@ -1049,8 +1103,9 @@ class Board:
             box["done_unmerged"] = [
                 self._task_dict(r)
                 for r in self._q(
-                    "SELECT * FROM tasks WHERE status=? AND merged=0 AND id IN (SELECT task_id FROM artifacts WHERE kind IN ('branch','worktree','commit')) ORDER BY id",
-                    TaskStatus.DONE,
+                    "SELECT * FROM tasks WHERE status=? AND merged=0 AND goal_id IN (SELECT id FROM goals WHERE status!=?) "
+                    "AND id IN (SELECT task_id FROM artifacts WHERE kind IN ('branch','worktree','commit')) ORDER BY id",
+                    TaskStatus.DONE, GoalStatus.CANCELLED,
                 )
             ]
             # 没人能接的任务：指派给离线 agent，或类型池里没有在线 agent

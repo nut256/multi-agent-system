@@ -40,16 +40,54 @@ class Workspace:
     def __init__(self, root: str | Path, main_branch: str | None = None) -> None:
         self.root = Path(root).resolve()
         self._main_branch = main_branch
+        self._repaired: list[str] = []
 
     # ------------------------------------------------------------------ 基础
 
     def _git(self, *args: str, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if cwd is not None and Path(cwd).resolve() != self.root:
+            self._guard_worktree(Path(cwd))
         proc = subprocess.run(
             ["git", *args], cwd=cwd or self.root, capture_output=True, text=True, timeout=180,
         )
         if check and proc.returncode != 0:
             raise WorkspaceError(f"git {' '.join(args[:2])} 失败：{(proc.stderr or proc.stdout).strip()}")
         return proc
+
+    def _guard_worktree(self, path: Path) -> None:
+        """在 worktree 里执行 git 之前，核对它的 .git 指针文件。
+
+        worker 能写自己的工作区，也就能改 worktree 里的 .git 指针文件（沙箱路径不支持中间带 ** 的
+        通配符，无法单独禁止）。agent-hub 在沙箱外执行 git，如果指针被改成指向别处，提交和合并就会
+        落到错误的仓库。所以每次都按主仓库里登记的信息核对：内容不对就恢复；被换成目录或符号链接就拒绝。
+        """
+        path = path.resolve()
+        common = Path(self._git("rev-parse", "--git-common-dir").stdout.strip())
+        if not common.is_absolute():
+            common = self.root / common
+        gitfile = path / ".git"
+
+        def registered(gd: Path) -> Path:
+            # 只解析父目录：.git 本身可能已被换成符号链接，不能跟着它走
+            p = Path(gd.read_text(encoding="utf-8").strip())
+            return p.parent.resolve() / p.name
+
+        admin = next(
+            (gd.parent.resolve() for gd in (common / "worktrees").glob("*/gitdir") if registered(gd) == gitfile),
+            None,
+        )
+        if admin is None:
+            raise WorkspaceError(f"{path} 不是本仓库登记的 worktree，拒绝执行 git 操作")
+        if gitfile.is_symlink() or gitfile.is_dir():
+            kind = "符号链接" if gitfile.is_symlink() else "目录"
+            raise WorkspaceError(f"{gitfile} 被换成了{kind}，拒绝执行 git 操作，请人工检查这个工作区")
+        try:
+            current = gitfile.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            current = ""
+        if current != f"gitdir: {admin}\n":
+            gitfile.write_text(f"gitdir: {admin}\n", encoding="utf-8")
+            self._repaired.append(str(gitfile))
 
     def is_repo(self) -> bool:
         try:
@@ -132,6 +170,8 @@ class Workspace:
             out["head"] = self._head(path)
             out["uncommitted"] = self._changed_files(path)
             out["conflicts"] = self._conflicts(path)
+        if self._repaired:  # 让调用方（和 agent）知道 .git 指针被改过并已恢复
+            out["repaired_gitfiles"], self._repaired = self._repaired, []
         return out
 
     # ------------------------------------------------------------------ 执行 agent 用

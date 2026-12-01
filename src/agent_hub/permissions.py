@@ -95,8 +95,11 @@ def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: 
           f"Read({abs_rule(project_root / rule[7:-1])})" for rule in SECRET_READ_DENY),
     ]
     if writable is not None:
-        allow.extend(f"{tool}({abs_rule(writable)}/**)" for tool in EDIT_TOOLS)
-        deny.extend(f"{tool}({abs_rule(writable)}/**/.git)" for tool in EDIT_TOOLS)
+        # 只写 Edit 规则：Claude Code 只用 Edit(path) 检查文件编辑，它覆盖 Write 和 NotebookEdit。
+        # 不能再加 Edit(<目录>/**/.git) 这类中间带 ** 的禁令：Claude Code 会把它转换成沙箱路径，
+        # bubblewrap 把 ** 当成真实文件名去创建，沙箱启动失败，worker 的所有 Bash 命令都无法执行
+        # （2026-12-01 实测）。worktree 里 .git 指针文件的保护改由 workspace.py 在执行 git 前校验。
+        allow.append(f"Edit({abs_rule(writable)}/**)")
     else:
         deny.extend(EDIT_TOOLS)  # 没有明确身份的 worker 也不能取得通用编辑权限。
 
@@ -119,9 +122,10 @@ def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: 
             "allowUnsandboxedCommands": False,  # 不允许 agent 请求在沙箱外运行命令
             "autoAllowBashIfSandboxed": True,  # 沙箱内的命令不需要逐条授权
             # worker 必须从 writable 启动。其他角色的项目目录保持只读，测试输出用临时目录。
+            # 沙箱路径不能带任何通配符（* 或 **，原因同上，均已实测）。
             "filesystem": {
                 "allowWrite": [str(writable)] if writable is not None else [],
-                "denyWrite": [str(hub_dir), str(project_root / ".git"), str(writable / "**" / ".git")]
+                "denyWrite": [str(hub_dir), str(project_root / ".git")]
                 if writable is not None else [str(project_root)],
             },
             "network": {"allowedDomains": list(policy.get("network_allowed_domains", []))},

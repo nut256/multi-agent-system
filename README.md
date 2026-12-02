@@ -2,7 +2,7 @@
 
 一个**不挑 agent 的协作层**：任何支持 MCP 的 agent（Claude Code 等）接入后，就能按“主 agent 指派 → 执行 agent 完成 → 验收 agent 验收”的流程协作。任务、要求、验收标准、产出、验收记录都放在共享黑板（SQLite）上。
 
-设计见 [DESIGN.md](DESIGN.md)。待实施的[提交队列和固定版本验收方案](docs/submission-review-workflow.md)单独记录，当前命令仍按现有流程运行。
+设计见 [DESIGN.md](DESIGN.md)。提交和验收按[提交队列和固定版本验收方案](docs/submission-review-workflow.md)运行。
 
 ## 安装
 
@@ -91,15 +91,29 @@ agent-hub goal accept 1
 | 异常自动重启 | 启动失败、异常退出或单轮超时（默认 30 分钟）后按 10 秒、20 秒、40 秒……退避重试，最长 5 分钟；连续失败 5 次就暂停该 agent 并给人留言，其他 agent 继续工作 |
 | 用量上限 | 遇到 Claude 订阅的用量上限时不算失败，等到提示里的重置时间再拉起，只通知一次 |
 | 保持在线 | 托管期间 agent 一直算在线，空闲时不会被判离线、收回任务 |
+| reviewer 先领取再启动 | 有等待验收的版本时，守护进程先替 reviewer 领取一个版本、建好本次运行目录、生成只包含这个目录的配置，再启动会话；会话结束没有结果就撤销领取，版本退回队列。多个 reviewer 空闲时按入队顺序各领一条 |
 
 | 命令 | 作用 |
 |---|---|
 | `agent-hub up [名字…] [--web] [--run-timeout 秒]` | 启动守护进程（默认托管全部 agent） |
 | `agent-hub down` | 停止守护进程，并终止正在运行的 agent |
 | `agent-hub ps` | 每个 agent 的进程状态：运行中 / 等待工作 / 等待重试 / 已暂停 |
+| `agent-hub queue` | 验收队列：排队中和验收中的版本 |
 | `agent-hub logs <名字> [-n 3]` | 最近几轮的输出（保存在 `.agent-hub/logs/<名字>/`，每个 agent 保留 50 轮） |
 
 看板的 agent 栏也会显示进程状态和运行轮数。
+
+## 提交队列和固定版本验收
+
+worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收的是这个版本，而不是 worker 还在变化的工作区：
+
+1. agent-hub 在沙箱外提交工作区，记下完整 SHA 和开发基线 SHA，用 `git archive` 导出只读快照（`.agent-hub/submissions/T<任务>/S<提交>/code/`，没有 `.git`），写提交清单，并保留引用 `refs/agent-hub-submission-<ID>` 防止提交被清理。
+2. 准备好之后才在一个事务里发布：版本进入队列（`queued`），worker 本轮开发结束。
+3. **验收期间 worker 可以继续开发**：再 `start_task` 开启下一轮，发布的新版本排进队列。同一任务里还在排队的旧版本记为“已被替代”，只验收最新的；正在验收的旧版本照常完成，结论只留档，并以留言转给 worker。
+4. 守护进程先领取一个版本，再启动 reviewer。每次验收运行有自己的目录 `.worktrees/reviewers/<reviewer>/S<提交>/R<运行>/`：`work/` 是快照的副本（测试在这里跑），`output/` 放证据。reviewer 只能写这个目录，只能对绑定的这个版本提交结果。
+5. 主 agent 合并时要指定 `submission_id`：必须是任务最新的、已通过验收的版本，合并的是它确切的 SHA；worker 开着新的开发轮次时不能合并。
+
+要求或验收标准被修改后，任务的要求版本会加一；按旧要求验收的结果只留档，不能用来确认新要求。代码快照最多保留 50 份，超出时删除最旧且不受保护的（排队、验收中、已通过未合并的受保护），被删的可以按 SHA 重新生成。worker 和 reviewer 的逐次索引在 `.agent-hub/history/` 下。
 
 ## agent 安全配置
 
@@ -107,7 +121,7 @@ agent-hub goal accept 1
 
 **1. 沙箱（系统级，Linux 上用 bubblewrap）**：所有 Bash 命令
 - 执行 agent 从 `.worktrees/agents/<名字>/` 启动，只能写自己的目录及其下的任务工作区；项目根目录、其他 agent 的目录和黑板目录 `.agent-hub/` 不可写
-- 主 agent 和验收 agent 对项目只读，测试缓存和临时输出放在沙箱临时目录
+- 主 agent 对项目只读；验收 agent 只能写本次验收运行的目录（`work/` 副本和 `output/`），配置按每次运行单独生成，写入确切路径
 - `.git` 是只读的（git 写操作由 agent-hub 代办，见下文）
 - 不能联网（可以在 `policy.json` 的 `network_allowed_domains` 里放行域名）
 - 沙箱启动失败时直接拒绝运行，而不是无保护地运行
@@ -124,8 +138,8 @@ agent-hub goal accept 1
 | 读 `~/.ssh`、`~/.aws`、`.env` 等 | ✗ | ✗ | ✗ |
 
 **git 由 agent-hub 代办**：沙箱里 `.git` 是只读的，agent 不能自己 commit。MCP 服务运行在沙箱外，负责：
-- 执行 agent：`prepare_workspace`（建工作区 `.worktrees/agents/<名字>/task-<id>`）、`commit_work`、`sync_workspace`（同步主分支）；`submit_task` 会自动提交并记录分支和提交号
-- 主 agent：`merge_task` 合并到主分支并清理工作区。有冲突时自动撤销合并，把任务退回执行 agent（不计入打回次数）
+- 执行 agent：`prepare_workspace`（建工作区 `.worktrees/agents/<名字>/task-<id>`）、`commit_work`、`sync_workspace`（同步主分支）；`submit_task` 会自动提交、导出快照并发布固定版本
+- 主 agent：`merge_task(task_id, submission_id)` 把通过验收的版本按确切 SHA 合并到主分支并清理工作区。有冲突时自动撤销合并，把任务退回执行 agent（不计入打回次数）
 
 取消目标后，其尚未合并的任务会从待合并队列移除，直接调用合并工具也会被拒绝。取消与合并共用数据库写锁；若合并已开始，取消会等待它完成，已进入主分支的代码不会自动回滚。
 
@@ -229,7 +243,8 @@ src/agent_hub/
   cli.py         人用的命令行工具
   workspace.py   任务工作区：代替 agent 执行 git 写操作（建 worktree、提交、同步、合并）
   permissions.py 为每个 agent 生成 Claude Code 安全配置（沙箱 + 权限白名单）
-  supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态
+  supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
+  submissions.py 固定版本：快照、提交清单、历史索引、验收运行目录、快照上限
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）
   prompts/       各角色的工作说明（作为 MCP instructions 下发）

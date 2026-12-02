@@ -21,6 +21,7 @@ from pathlib import Path
 from .board import Board, BoardConfig, BoardError
 from .models import ArtifactIn, CriterionResult, Role, Verdict
 from .prompts import role_instructions
+from .submissions import SubmissionStore
 from .workspace import Workspace, WorkspaceError
 
 POLL_INTERVAL_S = 3.0
@@ -58,10 +59,15 @@ def build_server(
     description: str = "",
     workspace: Workspace | None = None,
     mode: str = "loop",
+    review_run: tuple[int, str] | None = None,
+    store: SubmissionStore | None = None,
 ) -> MCPServer:
     role = Role(role)
     agent = board.register_agent(name, role, types, description)
+    if role == Role.REVIEWER and review_run is not None:
+        mode = "review"
     mcp = MCPServer(name="agent-hub", instructions=role_instructions(role, name, agent["types"], mode))
+    store = store or SubmissionStore(Path(board.path).resolve().parent)
 
     def ws() -> Workspace:
         if workspace is None or not workspace.is_repo():
@@ -203,18 +209,22 @@ def build_server(
             return board.cancel_task(name, task_id, reason)
 
         @tool
-        def merge_task(task_id: int) -> dict[str, Any]:
-            """把验收通过的任务分支合并进主分支，并清理它的工作区。
+        def merge_task(task_id: int, submission_id: int) -> dict[str, Any]:
+            """把通过验收的版本合并进主分支，并清理任务的工作区。
 
-            合并成功后任务标记为已合并，依赖它的任务随之解锁。
-            有冲突时会自动撤销合并，把任务退回给执行 agent 处理冲突（不计入打回次数）。
+            submission_id 必须是该任务最新的、已通过验收的版本（见 done_unmerged 或 get_task 里的 latest_submission_id）。
+            合并的是这个版本确切的提交 SHA。合并成功后任务标记为已合并，依赖它的任务随之解锁。
+            有冲突时自动撤销合并，把任务退回执行 agent 处理冲突（不计入打回次数）。
             """
-            with board.merging_task(task_id) as t:
-                result = ws().merge(task_id, t["title"], name)
+            with board.merging_task(task_id, submission_id) as t:
+                sha = t["submission"]["sha"]
+                result = ws().merge(task_id, t["title"], name, sha=sha)
                 if result["merged"]:
-                    return {"result": result, "task": board.mark_merged(name, task_id)}
-                reason = (f"把 {result['branch']} 合并进 {result['main']} 时这些文件有冲突：{', '.join(result['conflicts'])}。"
-                          f"请调用 sync_workspace 把 {result['main']} 同步进任务分支，解决冲突后重新提交验收")
+                    return {"result": result,
+                            "task": board.mark_merged(name, task_id, submission_id, result["merge_sha"])}
+                reason = (f"把 S{submission_id}（{sha or result['branch']}）合并进 {result['main']} 时这些文件有冲突："
+                          f"{', '.join(result['conflicts'])}。请 start_task 开启新的开发轮次，调用 sync_workspace 把 "
+                          f"{result['main']} 同步进任务分支，解决冲突后重新提交验收")
                 return {"result": result, "task": board.return_for_rework(name, task_id, reason)}
 
         @tool
@@ -222,7 +232,9 @@ def build_server(
             """校验 Git 后标记已由人手动合并的任务。正常情况请用 merge_task。"""
             with board.merging_task(task_id):
                 t = board.get_task(task_id)
-                commit = next((a["value"] for a in reversed(t["artifacts"]) if a["kind"] == "commit"), None)
+                latest = next((s for s in t["submissions"] if s["id"] == t["latest_submission_id"]), None)
+                commit = (latest or {}).get("sha") or next(
+                    (a["value"] for a in reversed(t["artifacts"]) if a["kind"] == "commit"), None)
                 ws().verify_merged(task_id, commit)
                 return board.mark_merged(name, task_id)
 
@@ -232,7 +244,7 @@ def build_server(
 
         @tool
         def start_task(task_id: int) -> dict[str, Any]:
-            """开始执行任务（状态 assigned 或 rejected 的任务）。"""
+            """开启一个开发轮次。可用于 assigned / rejected 的任务；上一个版本还在排队或验收时也可以开始下一轮。"""
             return board.start_task(name, task_id)
 
         @tool
@@ -262,50 +274,100 @@ def build_server(
             return ws().sync(task_id, name)
 
         @tool
-        def submit_task(task_id: int, summary: str, artifacts: list[ArtifactIn] | None = None) -> dict[str, Any]:
-            """提交任务等待验收。工作区里未提交的改动会先自动提交，分支、工作区路径和提交号会自动记入产出。
+        def submit_task(task_id: int, summary: str, artifacts: list[ArtifactIn] | None = None,
+                        request_id: str | None = None) -> dict[str, Any]:
+            """发布一个固定版本等待验收，并结束本轮开发。
+
+            工作区里未提交的改动会先自动提交；agent-hub 为这个提交保存完整 SHA 和只读快照，reviewer 验收的是这份快照。
+            发布后你可以继续 start_task 开启下一轮开发，新版本会排在队列里，正在验收的旧版本不受影响。
 
             Args:
                 task_id: 任务号。
                 summary: 做了什么、怎么验证的、验收时该怎么检查。
                 artifacts: 额外的产出，如关键文件、运行命令。
+                request_id: 可选。重试同一次提交时传相同的值，避免重复发布。
             """
-            board.require_executing(name, task_id)
+            # 权限检查由 begin_submission 完成（在改动工作区之前）；同一 request_id 已发布时它直接返回，
+            # 所以这里不能先调用 require_executing——发布后开发轮次已关闭，重试会被误拒。
             extra: list[Any] = list(artifacts or [])
-            if workspace is not None and workspace.is_repo() and workspace.info(task_id)["exists"]:
+            if not (workspace is not None and workspace.is_repo() and workspace.info(task_id)["exists"]):
+                return board.submit_task(name, task_id, summary, extra, request_id)  # 没有代码工作区：不需要快照
+            sub = board.begin_submission(name, task_id, summary, request_id)
+            if sub["existing"]:
+                return board.get_task(task_id)
+            try:
                 workspace.prepare(task_id, owner=name)
-                attempt = board.next_attempt(task_id)
-                info = workspace.commit(task_id, name, f"T{task_id} 第 {attempt} 次提交")
+                info = workspace.commit(task_id, name, f"T{task_id} 第 {sub['attempt']} 次提交")
                 if info["conflicts"]:
                     raise BoardError(f"还有未解决的冲突：{', '.join(info['conflicts'])}")
-                extra = [
-                    ArtifactIn(kind="branch", value=info["branch"]),
-                    ArtifactIn(kind="worktree", value=info["path"]),
-                    ArtifactIn(kind="commit", value=info["head"]),
-                    *extra,
-                ]
-            return board.submit_task(name, task_id, summary, extra)
+                sha = workspace.task_head(task_id)
+                base = workspace.merge_base(sha)
+                manifest = store.create_snapshot(workspace, board.get_task(task_id), sub, sha, base)
+            except Exception as e:
+                board.fail_submission(sub["id"], str(e))
+                raise
+            task = board.publish_submission(
+                name, sub["id"], sha=sha, base_sha=base, snapshot_path=manifest["snapshot_path"],
+                artifacts=[ArtifactIn(kind="branch", value=info["branch"]),
+                           ArtifactIn(kind="worktree", value=info["path"]),
+                           ArtifactIn(kind="commit", value=sha), *extra],
+            )
+            store.prune(board)
+            return task
 
     # ---------------------------------------------------------------- 验收 agent
 
     elif role == Role.REVIEWER:
 
-        @tool
-        def start_review(task_id: int) -> dict[str, Any]:
-            """开始验收一个待验收（submitted）的任务。"""
-            return board.start_review(name, task_id)
+        def bound_run() -> tuple[int, str]:
+            if review_run is None:
+                raise BoardError("这个验收会话没有绑定验收运行。验收由守护进程领取后启动，请用 agent-hub up 或 agent-hub start reviewer")
+            return review_run
 
         @tool
-        def submit_review(task_id: int, verdict: Verdict, per_criterion: list[CriterionResult] | None = None, comments: str = "") -> dict[str, Any]:
-            """提交验收结果。
+        def get_review_assignment() -> dict[str, Any]:
+            """查看本次要验收的版本：要求和验收标准（按发布时的版本）、提交说明、SHA、快照副本和输出目录。"""
+            run_id, token = bound_run()
+            run = board.check_run(run_id, token, name)
+            sub = board.get_submission(run["submission_id"])
+            task = board.get_task(sub["task_id"])
+            run_dir = Path(run["run_dir"]) if run["run_dir"] else None
+            hint = None
+            if sub["sha"]:
+                base = sub["base_sha"] or f"{sub['sha']}^"
+                hint = {"diff": f"git -C {store.root} diff {base}..{sub['sha']}",
+                        "show": f"git -C {store.root} show --stat {sub['sha']}"}
+            return {
+                "run_id": run_id,
+                "submission": sub,
+                "task": {k: task[k] for k in ("id", "goal_id", "title", "type", "assignee", "req_version", "latest_submission_id")},
+                "is_latest": task["latest_submission_id"] == sub["id"],
+                "superseded_by": sub["superseded_by"],
+                "artifacts": [a for a in task["artifacts"] if a["submission_id"] == sub["id"]],
+                "earlier_reviews": [r for r in task["reviews"] if r["submission_id"] != sub["id"]],
+                "work_dir": str(run_dir / "work") if run_dir else None,
+                "output_dir": str(run_dir / "output") if run_dir else None,
+                "snapshot_path": sub["snapshot_path"],
+                "git_hints": hint,
+                "messages": task["messages"],
+            }
+
+        @tool
+        def submit_review(verdict: Verdict, per_criterion: list[CriterionResult] | None = None, comments: str = "") -> dict[str, Any]:
+            """提交本次验收的结果（只对绑定的这个版本生效）。
 
             Args:
-                task_id: 任务号。
                 verdict: pass（全部通过）/ reject（打回）/ criteria_unclear（验收标准无法检查，退回主 agent）。
-                per_criterion: 逐条结果，按验收标准原顺序，每条写明检查方式和证据。criteria_unclear 时可省略。
+                per_criterion: 逐条结果，按验收标准原顺序（get_review_assignment 里的 requirements），每条写明检查方式和证据。
                 comments: reject 时写要改什么；criteria_unclear 时写哪条标准有问题。
             """
-            return board.submit_review(name, task_id, verdict, per_criterion, comments)
+            run_id, token = bound_run()
+            run = board.check_run(run_id, token, name)
+            task = board.submit_review_run(name, run_id, token, verdict, per_criterion, comments)
+            sub = board.get_submission(run["submission_id"])
+            review = next((r for r in reversed(task["reviews"]) if r["run_id"] == run_id), None)
+            store.write_review_index(name, sub, board.get_run(run_id), review)
+            return {"submission": sub, "task_status": task["status"], "review": review}
 
     return mcp
 
@@ -319,14 +381,18 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--description", default=os.environ.get("AGENT_DESCRIPTION", ""))
     p.add_argument("--repo", default=os.environ.get("AGENT_HUB_REPO"),
                    help="项目 git 仓库根目录（默认是黑板所在 .agent-hub 目录的上一级）")
-    p.add_argument("--mode", choices=["loop", "cycle"], default="loop",
-                   help="loop：长期会话，用 wait_for_work 等待；cycle：守护进程拉起的单轮会话")
+    p.add_argument("--mode", choices=["loop", "cycle", "review"], default="loop",
+                   help="loop：长期会话；cycle：守护进程拉起的单轮会话；review：绑定一次验收运行的 reviewer 会话")
+    p.add_argument("--run-id", type=int, help="reviewer 绑定的验收运行 ID（由守护进程领取后传入）")
+    p.add_argument("--run-token", default=os.environ.get("AGENT_HUB_RUN_TOKEN"), help="验收运行的领取凭证")
     args = p.parse_args(argv)
 
     board = Board(args.db, BoardConfig.from_env())
     types = [t for t in args.types.split(",") if t.strip()]
     repo = Path(args.repo) if args.repo else Path(args.db).resolve().parent.parent
-    build_server(board, args.name, args.role, types, args.description, Workspace(repo), args.mode).run("stdio")
+    review_run = (args.run_id, args.run_token or "") if args.run_id is not None else None
+    build_server(board, args.name, args.role, types, args.description, Workspace(repo), args.mode,
+                 review_run=review_run).run("stdio")
 
 
 if __name__ == "__main__":

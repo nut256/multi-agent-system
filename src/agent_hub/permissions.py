@@ -74,11 +74,18 @@ def load_policy(hub_dir: Path) -> dict[str, Any]:
     return policy
 
 
-def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: dict[str, Any], name: str | None = None) -> dict[str, Any]:
+def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: dict[str, Any], name: str | None = None,
+                   run_dir: Path | None = None) -> dict[str, Any]:
+    """run_dir：reviewer 本次验收运行的目录（会话的启动目录和唯一可写目录）。
+
+    每次运行的目录不同，而沙箱路径不能带通配符，所以 reviewer 的配置按运行单独生成，写入确切路径。
+    """
     role = Role(role)
     project_root, hub_dir = project_root.resolve(), hub_dir.resolve()
     sandbox_on = bool(policy.get("sandbox", True))
     writable = worker_root(project_root, name) if role == Role.WORKER and name is not None else None
+    bash_writable = writable if writable is not None else (
+        run_dir.resolve() if role == Role.REVIEWER and run_dir is not None else None)
 
     allow = [
         "mcp__agent-hub",  # 黑板工具
@@ -124,9 +131,9 @@ def build_settings(role: Role | str, project_root: Path, hub_dir: Path, policy: 
             # worker 必须从 writable 启动。其他角色的项目目录保持只读，测试输出用临时目录。
             # 沙箱路径不能带任何通配符（* 或 **，原因同上，均已实测）。
             "filesystem": {
-                "allowWrite": [str(writable)] if writable is not None else [],
+                "allowWrite": [str(bash_writable)] if bash_writable is not None else [],
                 "denyWrite": [str(hub_dir), str(project_root / ".git")]
-                if writable is not None else [str(project_root)],
+                if bash_writable is not None else [str(project_root)],
             },
             "network": {"allowedDomains": list(policy.get("network_allowed_domains", []))},
         }
@@ -142,6 +149,20 @@ def write_agent_settings(hub_dir: Path, name: str, role: Role | str) -> Path:
     policy = load_policy(hub_dir)
     settings = build_settings(role, hub_dir.parent, hub_dir, policy, name=name)
     path = settings_path(hub_dir, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def run_settings_path(hub_dir: Path, name: str, run_id: int) -> Path:
+    return hub_dir / SETTINGS_DIR / "runs" / f"{name}-R{run_id}.json"
+
+
+def write_run_settings(hub_dir: Path, name: str, run_id: int, run_dir: Path) -> Path:
+    """为 reviewer 的一次验收运行生成配置：Bash 只能写这次运行的目录。"""
+    hub_dir = hub_dir.resolve()
+    settings = build_settings(Role.REVIEWER, hub_dir.parent, hub_dir, load_policy(hub_dir), name=name, run_dir=run_dir)
+    path = run_settings_path(hub_dir, name, run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path

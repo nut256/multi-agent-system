@@ -29,8 +29,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import Role
-from .permissions import settings_path, write_agent_settings
-from .workspace import worker_root
+from .permissions import run_settings_path, settings_path, write_agent_settings, write_run_settings
+from .submissions import SubmissionStore
+from .workspace import Workspace, worker_root
 
 PIDFILE = "supervisor.pid"
 LOG_DIR = "logs"
@@ -72,6 +73,11 @@ CYCLE_PROMPT = (
     "调用 check_inbox 查看待办并逐项处理完；处理完再调用一次 check_inbox，has_work 为 false 就结束本轮。"
     "不要调用 wait_for_work，也不要为了等待而停留。Communicate in Chinese."
 )
+REVIEW_PROMPT = (
+    "你被 agent-hub 守护进程拉起来验收一个固定版本（本次会话只绑定这一个提交）。"
+    "先调用 get_review_assignment 查看要求、提交说明、快照副本和输出目录，按角色说明逐条检查，"
+    "然后调用一次 submit_review 并结束本次会话。Communicate in Chinese."
+)
 
 
 @dataclass
@@ -105,6 +111,7 @@ class Slot:
     run_count: int = 0
     last_exit_ok: bool = True
     limit_notified: bool = False
+    run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
 
 
 def read_agent_config(hub_dir: Path, name: str) -> tuple[Role, list[str], str, dict[str, Any]]:
@@ -133,6 +140,44 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def recover_review_runs(board: Board, hub_dir: Path, reviewers: list[str]) -> list[int]:
+    """启动自查：确认旧进程已退出，再撤销其遗留的验收领取。
+
+    先检查全部运行，发现仍存活的进程就停止启动，不杀进程、不覆盖运行状态。
+    升级前的运行没有 owner_pid / process_pid，兼容读取旧的 agent_runtime.pid；
+    没有留下任何进程信息的旧手动会话，仍要求升级前先停止。
+    """
+    recovered: list[dict[str, Any]] = []
+    store = SubmissionStore(hub_dir)
+    with board._tx():
+        runtime = board.list_runtime()
+        pending = [run for name in reviewers for run in board.running_review_runs(name)]
+        for run in pending:
+            pids = {run.get("owner_pid"), run.get("process_pid")}
+            if not any(pids):
+                pids.add(runtime.get(run["reviewer"], {}).get("pid"))
+            # 排除自己：容器重启后 pid 可能被复用，旧记录里的 pid 恰好等于当前进程时不能当成旧进程存活
+            alive = sorted(pid for pid in pids if pid and pid != os.getpid() and _pid_alive(pid))
+            if alive:
+                raise BoardError(
+                    f"启动自查：{run['reviewer']} 的验收 R{run['id']} 仍有关联进程存活（pid {alive}）。"
+                    "请先停止旧会话，再重新启动；没有撤销领取或派发重复验收。"
+                )
+        for run in pending:
+            board.abandon_run(run["id"], "启动自查：上次运行未结束，未发现存活的已记录关联进程")
+            recovered.append(run)
+    for run in recovered:
+        store.write_review_index(run["reviewer"], board.get_submission(run["submission_id"]),
+                                 board.get_run(run["id"]), None)
+        run_settings_path(hub_dir, run["reviewer"], run["id"]).unlink(missing_ok=True)
+    if recovered:
+        board.post_message(
+            "supervisor", "启动自查已恢复中断的验收：" + ", ".join(f"R{r['id']}（S{r['submission_id']}）" for r in recovered)
+            + "。有效提交重新排队，已取消或被替代的版本不再派发。", recipient=HUMAN,
+        )
+    return [run["id"] for run in recovered]
+
+
 class Supervisor:
     def __init__(
         self,
@@ -156,11 +201,13 @@ class Supervisor:
             role, types, desc, cfg = read_agent_config(self.hub_dir, name)
             self.board.register_agent(name, role, types, desc)  # 还没启动过的 agent 也能被查询待办
             self.slots[name] = Slot(name, role, cfg)
+        self.ws = Workspace(self.root)
+        self.store = SubmissionStore(self.hub_dir)
         self._stop = threading.Event()
 
     # ------------------------------------------------------------------ 拉起与回收
 
-    def command(self, slot: Slot) -> list[str]:
+    def command(self, slot: Slot, run: dict[str, Any] | None = None) -> list[str]:
         cfg = json.loads(json.dumps(slot.mcp_config))
         args = cfg["mcpServers"]["agent-hub"]["args"]
         types = self.board.get_agent(slot.name)["types"]
@@ -168,33 +215,43 @@ class Supervisor:
             args[args.index("--types") + 1] = ",".join(types)
         elif types:
             args += ["--types", ",".join(types)]
-        args += ["--mode", "cycle"]
+        if run is not None:  # reviewer：会话绑定一次验收运行，配置按运行单独生成
+            args += ["--mode", "review", "--run-id", str(run["run_id"]), "--run-token", run["token"]]
+            prompt, settings = REVIEW_PROMPT, run_settings_path(self.hub_dir, slot.name, run["run_id"])
+        else:
+            args += ["--mode", "cycle"]
+            prompt, settings = CYCLE_PROMPT, settings_path(self.hub_dir, slot.name)
         return [
-            self.config.claude_cmd, "-p", CYCLE_PROMPT,
-            "--settings", str(settings_path(self.hub_dir, slot.name)),
+            self.config.claude_cmd, "-p", prompt,
+            "--settings", str(settings),
             "--permission-mode", "dontAsk",
             "--mcp-config", json.dumps(cfg, ensure_ascii=False),
             "--strict-mcp-config",
             "--output-format", "text",
         ]
 
-    def _launch(self, slot: Slot, keys: set[str], reason: str, now: float) -> None:
+    def _launch(self, slot: Slot, keys: set[str], reason: str, now: float, run: dict[str, Any] | None = None) -> None:
         log_dir = self.hub_dir / LOG_DIR / slot.name
         slot.run_count += 1
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         slot.log_path = log_dir / f"{stamp}-{slot.run_count:04d}.log"
         log_dir.mkdir(parents=True, exist_ok=True)
-        cwd = worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
-        cwd.mkdir(parents=True, exist_ok=True)
-        write_agent_settings(self.hub_dir, slot.name, slot.role)
+        if run is not None:
+            cwd = Path(run["run_dir"])  # 运行目录在领取后、启动前已经建好
+        else:
+            cwd = worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
+            cwd.mkdir(parents=True, exist_ok=True)
+            write_agent_settings(self.hub_dir, slot.name, slot.role)
         with slot.log_path.open("wb") as log:
             log.write(f"# agent-hub: 拉起 {slot.name}（{reason}）\n".encode())
             log.flush()
             try:
                 slot.proc = subprocess.Popen(
-                    self.command(slot), cwd=cwd, stdin=subprocess.DEVNULL,
+                    self.command(slot, run), cwd=cwd, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                 )
+                if run is not None:
+                    self.board.set_run_process(run["run_id"], slot.proc.pid)
             except OSError as e:
                 log.write(f"# agent-hub: 启动失败：{e}\n".encode())
                 raise
@@ -231,7 +288,8 @@ class Supervisor:
 
     def _finish(self, slot: Slot, code: int, now: float, timed_out: bool = False, launch_error: str | None = None) -> None:
         slot.proc = None
-        ok = code == 0 and not timed_out
+        no_result = self._close_run(slot, code, timed_out, launch_error)
+        ok = code == 0 and not timed_out and not no_result
         slot.last_exit_ok = ok
         fields: dict[str, Any] = {
             "pid": None, "last_exit_code": code, "last_finished_at": self.board._now(),
@@ -256,7 +314,8 @@ class Supervisor:
             return
         slot.failures += 1
         why = (f"启动失败：{launch_error}" if launch_error else
-               f"运行超过 {int(self.config.run_timeout)} 秒被终止" if timed_out else f"异常退出（退出码 {code}）")
+               f"运行超过 {int(self.config.run_timeout)} 秒被终止" if timed_out else
+               "运行结束但没有提交验收结果" if no_result and code == 0 else f"异常退出（退出码 {code}）")
         if slot.failures >= self.config.max_failures:
             slot.paused = True
             self.board.set_runtime(slot.name, state="failed", failures=slot.failures,
@@ -295,10 +354,46 @@ class Supervisor:
                 self.board.set_runtime(slot.name)
                 continue
             try:
-                self._maybe_launch(slot, now)
-            except OSError as e:
-                # 找不到可执行文件、权限错误等也属于该 agent 的失败，不终止其他 agent。
+                if slot.role == Role.REVIEWER:
+                    self._dispatch_review(slot, now)
+                else:
+                    self._maybe_launch(slot, now)
+            except (OSError, BoardError) as e:
+                # 找不到可执行文件、准备运行目录失败等也属于该 agent 的失败，不终止其他 agent。
                 self._finish(slot, -1, now, launch_error=str(e))
+
+    def _dispatch_review(self, slot: Slot, now: float) -> None:
+        """reviewer：先领取一条等待中的提交，建好运行目录、生成本次运行的配置，再启动会话。"""
+        claim = self.board.claim_submission(slot.name)
+        if claim is None:
+            self.board.set_runtime(slot.name, state="idle", detail="等待新的提交")
+            return
+        slot.run = claim
+        sub = claim["submission"]
+        paths = self.store.prepare_run(self.ws, slot.name, claim)
+        claim["run_dir"] = str(paths["run_dir"])
+        self.board.set_run_dir(claim["run_id"], claim["run_dir"])
+        write_run_settings(self.hub_dir, slot.name, claim["run_id"], paths["run_dir"])
+        self._launch(slot, set(), f"验收 S{sub['id']}（T{sub['task_id']}，运行 R{claim['run_id']}）", now, run=claim)
+
+    def _close_run(self, slot: Slot, code: int, timed_out: bool, launch_error: str | None) -> bool:
+        """reviewer 的一次运行结束：没有提交结果就撤销领取、把提交退回队列。返回是否“没有结果”。"""
+        run, slot.run = slot.run, None
+        if run is None:
+            return False
+        run_id = run["run_id"]
+        no_result = False
+        try:
+            if self.board.get_run(run_id)["status"] == "running":
+                why = (f"启动失败：{launch_error}" if launch_error else "运行超时" if timed_out else
+                       f"会话结束（退出码 {code}）但没有提交验收结果")
+                self.board.abandon_run(run_id, why)
+                no_result = True
+                self.store.write_review_index(slot.name, self.board.get_submission(run["submission"]["id"]),
+                                              self.board.get_run(run_id), None)
+        finally:
+            run_settings_path(self.hub_dir, slot.name, run_id).unlink(missing_ok=True)
+        return no_result
 
     def _maybe_launch(self, slot: Slot, now: float) -> None:
         peek = self.board.peek_work(slot.name)
@@ -335,6 +430,9 @@ class Supervisor:
                 pid = 0
             if pid and pid != os.getpid() and _pid_alive(pid):
                 raise BoardError(f"已经有守护进程在运行（pid {pid}）。用 agent-hub down 停止它")
+        reviewers = [slot.name for slot in self.slots.values() if slot.role == Role.REVIEWER]
+        restored = recover_review_runs(self.board, self.hub_dir, reviewers)
+        print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行。")
         pidfile.write_text(str(os.getpid()))
         try:
             for slot in self.slots.values():  # 清掉上一次守护进程留下的计数
@@ -355,6 +453,8 @@ class Supervisor:
         for slot in self.slots.values():
             self._terminate(slot)
             slot.proc = None
+            if slot.run is not None:
+                self._close_run(slot, -1, False, "守护进程停止")
             self.board.set_runtime(slot.name, state="stopped", pid=None, detail="守护进程已停止")
         self._prune_logs()
 
@@ -379,3 +479,4 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
     return pid
+

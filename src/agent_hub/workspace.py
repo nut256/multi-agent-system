@@ -148,6 +148,65 @@ class Workspace:
     def _head(self, path: Path) -> str:
         return self._git("rev-parse", "--short", "HEAD", cwd=path).stdout.strip()
 
+    # ------------------------------------------------------------------ 固定版本（提交队列）
+
+    def full_sha(self, rev: str, cwd: Path | None = None) -> str:
+        return self._git("rev-parse", "--verify", f"{rev}^{{commit}}", cwd=cwd).stdout.strip()
+
+    def _commit_exists(self, sha: str) -> bool:
+        return self._git("cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
+
+    def task_head(self, task_id: int) -> str:
+        """任务工作区当前提交的完整 SHA。"""
+        return self.full_sha("HEAD", cwd=self.path(task_id))
+
+    def merge_base(self, sha: str) -> str | None:
+        """开发基线：这个提交和主分支的共同祖先。"""
+        proc = self._git("merge-base", sha, f"refs/heads/{self.main_branch()}", check=False)
+        return proc.stdout.strip() or None
+
+    def keep_ref(self, submission_id: int, sha: str) -> str:
+        """保留一个引用，防止提交对象被清理（任务分支删除后仍能按 SHA 找回代码）。
+
+        用不带层级的 refs/agent-hub-submission-<ID>，直接放在已有的 refs/ 目录下：在 sshfs 挂载的磁盘上，
+        git 在新建的 refs 子目录里写引用会失败（实测，与早先 task/1 分支建不出来同源）。
+        这个名字不会出现在 git branch / git tag 里，默认也不会被推送。
+        """
+        ref = f"refs/agent-hub-submission-{submission_id}"
+        self._git("update-ref", ref, sha)
+        return ref
+
+    def export_snapshot(self, sha: str, dest: Path) -> Path:
+        """用 git archive 把提交导出到 dest（没有 .git，内容只由 SHA 决定）。
+
+        不使用 worktree：避免 .git/worktrees 登记信息累积，也不引入 .git 指针文件。
+        先导出到临时目录再改名，中途失败不会留下半成品。
+        """
+        import io
+        import shutil
+        import tarfile
+
+        if not self._commit_exists(sha):
+            raise WorkspaceError(f"提交 {sha} 不存在，无法生成快照")
+        data = subprocess.run(["git", "archive", "--format=tar", sha], cwd=self.root,
+                              capture_output=True, timeout=300)
+        if data.returncode != 0:
+            raise WorkspaceError(f"git archive 失败：{data.stderr.decode(errors='replace').strip()}")
+        tmp = dest.with_name(dest.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        with tarfile.open(fileobj=io.BytesIO(data.stdout)) as tar:
+            tar.extractall(tmp, filter="data")
+        shutil.rmtree(dest, ignore_errors=True)
+        try:
+            tmp.rename(dest)
+        except OSError:  # sshfs 上新建目录里的重命名可能失败（实测）：改为直接导出到目标目录
+            shutil.rmtree(tmp, ignore_errors=True)
+            dest.mkdir(parents=True)
+            with tarfile.open(fileobj=io.BytesIO(data.stdout)) as tar:
+                tar.extractall(dest, filter="data")
+        return dest
+
     def _conflicts(self, path: Path) -> list[str]:
         """仍有冲突标记的文件。git 在 add 之前一直把冲突文件算作未合并，所以要看文件内容。"""
         unmerged = [f for f in self._git("diff", "--name-only", "--diff-filter=U", cwd=path).stdout.splitlines() if f]
@@ -256,10 +315,20 @@ class Workspace:
                     + (f"：{detail}" if detail else "")
                 )
 
-    def merge(self, task_id: int, title: str, actor: str) -> dict[str, Any]:
-        """把任务分支合并进主分支并清理工作区。冲突时撤销合并并返回冲突文件。"""
+    def merge(self, task_id: int, title: str, actor: str, sha: str | None = None) -> dict[str, Any]:
+        """把任务合并进主分支并清理工作区。冲突时撤销合并并返回冲突文件。
+
+        sha 给出时合并这个确切的提交（通过验收的版本），而不是任务分支的当前位置：
+        任务分支之后即使移动，也不会改变已批准的合并对象。
+        """
         branch = self.branch(task_id)
-        if not self._branch_exists(branch):
+        if sha is not None:
+            if not re.fullmatch(r"[0-9a-fA-F]{40,64}", sha) or not self._commit_exists(sha):
+                raise WorkspaceError(f"要合并的提交 {sha} 无效或不存在")
+            target = sha
+        elif self._branch_exists(branch):
+            target = branch
+        else:
             raise WorkspaceError(f"分支 {branch} 不存在")
         main = self.main_branch()
         path = self.path(task_id)
@@ -270,7 +339,7 @@ class Workspace:
             raise WorkspaceError(f"项目根目录有未提交的改动，无法合并：{', '.join(dirty[:10])}")
         email = f"{actor}@agent-hub.local"
         proc = self._git("-c", f"user.name={actor}", "-c", f"user.email={email}",
-                         "merge", "--no-ff", "-m", f"合并任务 #{task_id}：{title}", branch, check=False)
+                         "merge", "--no-ff", "-m", f"合并任务 #{task_id}：{title}", target, check=False)
         if proc.returncode != 0:
             conflicts = self._conflicts(self.root)
             self._git("merge", "--abort", check=False)
@@ -278,8 +347,10 @@ class Workspace:
                 raise WorkspaceError(f"合并失败：{(proc.stderr or proc.stdout).strip()}")
             return {"merged": False, "conflicts": conflicts, "branch": branch, "main": main}
         commit = self._head(self.root)
+        merge_sha = self.full_sha("HEAD")
         self.remove(task_id)
-        return {"merged": True, "commit": commit, "branch": branch, "main": main}
+        return {"merged": True, "commit": commit, "merge_sha": merge_sha, "merged_target": target,
+                "branch": branch, "main": main}
 
     def remove(self, task_id: int) -> None:
         path, branch = self.path(task_id), self.branch(task_id)

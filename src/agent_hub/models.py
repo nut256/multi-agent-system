@@ -38,6 +38,24 @@ class TaskStatus(StrEnum):
 TERMINAL_TASK_STATUSES = {TaskStatus.DONE, TaskStatus.CANCELLED}
 
 
+class SubmissionStatus(StrEnum):
+    """一次提交（一个固定版本）的调度状态。"""
+
+    PREPARING = "preparing"  # 正在生成提交和快照，不能被领取
+    QUEUED = "queued"  # 已发布，等待领取
+    REVIEWING = "reviewing"  # 已被某次验收运行领取
+    PASSED = "passed"
+    REJECTED = "rejected"
+    CRITERIA_UNCLEAR = "criteria_unclear"
+    SUPERSEDED = "superseded"  # 排队期间被同一任务的更新版本替代
+    CANCELLED = "cancelled"
+    FAILED = "failed"  # 发布前失败
+    LEGACY = "legacy"  # 升级前的旧提交，没有固定快照
+
+
+ACTIVE_SUBMISSION_STATUSES = {SubmissionStatus.PREPARING, SubmissionStatus.QUEUED, SubmissionStatus.REVIEWING}
+
+
 class Verdict(StrEnum):
     PASS = "pass"
     REJECT = "reject"

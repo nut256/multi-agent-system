@@ -21,6 +21,7 @@ MODES = {
                      "**不要留下做到一半的任务**：开始了的任务要在本轮提交（或说明原因后留言）。",
     },
 }
+MODES["review"] = MODES["cycle"]  # reviewer 绑定一次验收运行；它的说明不使用这两个占位符
 
 
 def role_instructions(role: Role | str, name: str, types: list[str] | None = None, mode: str = "loop") -> str:

@@ -1,0 +1,39 @@
+# 更新日志
+
+## v0.1.0（2026-12-03）
+
+第一个可发布版本：接入支持 MCP 的 agent（目前以 Claude Code 为主）后，按“主 agent 拆分 → 执行 agent 开发 → 验收 agent 验收 → 主 agent 合并”的流程协作，人只需要提交目标、审批拆分、确认交付。
+
+### 功能
+
+- **共享黑板**：目标、任务、要求、验收标准、提交、产出、验收记录、留言和事件都存在项目内的 SQLite（`.agent-hub/board.db`）。依赖未完成的任务自动阻塞；打回达到上限后升级给主 agent。
+- **MCP 接入**：`agent-hub-mcp` 按角色（主 agent / 执行 agent / 验收 agent）暴露不同的工具，任何支持 stdio MCP 的 agent 都能接入。
+- **提交队列和固定版本验收**（[方案](docs/submission-review-workflow.md)）：
+  - 每次 `submit_task` 发布一个固定版本：完整 SHA、开发基线、`git archive` 导出的只读快照和提交清单，发布前不会被领取；支持 `request_id` 幂等重试。
+  - 验收期间 worker 可以继续开发；还在排队的旧版本自动标记为已替代，正在验收的旧版本结论只留档并转给 worker。
+  - 守护进程先领取再启动 reviewer，每次验收运行有独立目录和凭证，只能对绑定的版本提交结果；会话中断后版本自动退回队列，启动时自查并恢复中断的验收。
+  - `merge_task(task_id, submission_id)` 按通过验收的确切 SHA 合并。
+- **git 由 agent-hub 代办**：建工作区、提交、同步主分支、合并都在沙箱外完成；合并冲突自动撤销并退回执行 agent。
+- **agent 安全配置**：沙箱（Linux 上用 bubblewrap，默认不能联网）+ 权限白名单（`dontAsk` 模式）。主 agent 只读，执行 agent 只能写自己的工作区，验收 agent 只能写本次验收运行的目录。策略在 `.agent-hub/policy.json` 中调整。
+- **一键启动**：`agent-hub up` 守护进程有新待办才拉起 agent 处理一轮；没做完的续跑，异常退出按退避重启，连续失败暂停并通知人，遇到 Claude 用量上限等到重置时间再继续。
+- **网页看板**：`agent-hub web`（或 `agent-hub up --web`）在一个页面里审批、看进度、看逐条验收证据、留言、管理 agent；默认只允许本机访问。
+- **命令行**：`init`、`up` / `down` / `ps` / `queue` / `logs`、`status`、`goal`、`task`、`msg`、`events`、`policy`、`add-agent`、`set-types` 等。
+
+### 升级说明
+
+- 从开发中的旧版本升级：先 `agent-hub down` 停止守护进程和所有 agent，再更新代码，运行 `agent-hub policy apply`，然后重新 `agent-hub up`。旧守护进程和新代码不兼容。
+- 打开旧数据库时自动迁移：旧提交标记为 `legacy`（没有快照），升级时还在验收的旧提交放回队列，执行中的任务保留开放的开发轮次。
+
+### 已知限制
+
+- **网页看板沿用当前版本**，界面和交互会在后续版本优化。
+- 看板没有登录功能，只建议在本机使用；`--allow-remote` 会让任何能访问该地址的人都能操作。
+- 领取凭证通过命令行参数传给 reviewer 的 MCP 服务，本机 `ps` 可见。
+- 每次验收运行复制一份完整快照，运行目录暂不自动清理。
+- 安全配置依赖 Claude Code 的沙箱，目前只在 Linux 上验证过；需要安装 `bubblewrap` 和 `socat`。
+- agent 在 `dontAsk` 模式下运行，Claude Code 会拒绝部分复合 Bash 命令（例如子 shell、命令替换），agent 需要拆开重试；实测中 reviewer 因此没能把测试日志写进 `output/` 证据目录，但结论依据的是拆开后的实际运行结果。
+
+### 验证
+
+- 自动测试 100 个全部通过（规则测试 + 通过 MCP 客户端的端到端测试 + 假 claude 驱动的守护进程测试）。
+- 发布前在演示项目里用真实 Claude Code 跑通完整流程：提交目标 → 主 agent 拆分 → 人审批 → worker 开发并发布固定版本 → reviewer 在快照副本里逐条验收通过 → 主 agent 按 SHA 合并 → 人确认交付，全程约 2 分钟，无失败重试。

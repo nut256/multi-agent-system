@@ -156,7 +156,8 @@ def recover_review_runs(board: Board, hub_dir: Path, reviewers: list[str]) -> li
             pids = {run.get("owner_pid"), run.get("process_pid")}
             if not any(pids):
                 pids.add(runtime.get(run["reviewer"], {}).get("pid"))
-            alive = sorted(pid for pid in pids if pid and _pid_alive(pid))
+            # 排除自己：容器重启后 pid 可能被复用，旧记录里的 pid 恰好等于当前进程时不能当成旧进程存活
+            alive = sorted(pid for pid in pids if pid and pid != os.getpid() and _pid_alive(pid))
             if alive:
                 raise BoardError(
                     f"启动自查：{run['reviewer']} 的验收 R{run['id']} 仍有关联进程存活（pid {alive}）。"

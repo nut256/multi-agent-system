@@ -287,7 +287,8 @@ def build_server(
                 artifacts: 额外的产出，如关键文件、运行命令。
                 request_id: 可选。重试同一次提交时传相同的值，避免重复发布。
             """
-            board.require_executing(name, task_id)
+            # 权限检查由 begin_submission 完成（在改动工作区之前）；同一 request_id 已发布时它直接返回，
+            # 所以这里不能先调用 require_executing——发布后开发轮次已关闭，重试会被误拒。
             extra: list[Any] = list(artifacts or [])
             if not (workspace is not None and workspace.is_repo() and workspace.info(task_id)["exists"]):
                 return board.submit_task(name, task_id, summary, extra, request_id)  # 没有代码工作区：不需要快照

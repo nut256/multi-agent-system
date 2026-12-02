@@ -295,6 +295,9 @@ class Board:
                 for col, decl in cols.items():
                     if col not in have:
                         self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                        if (table, col) == ("tasks", "dev_open"):
+                            # 升级前执行中的任务仍在开发：恢复开放的开发轮次，让原执行人能继续（issue #11）
+                            self.conn.execute("UPDATE tasks SET dev_open=1 WHERE status=?", (TaskStatus.IN_PROGRESS,))
             self.conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_request ON submissions(task_id, request_id) "
                 "WHERE request_id IS NOT NULL"
@@ -1045,6 +1048,18 @@ class Board:
             self._log(actor, "task_started", f"开始第 {self.next_attempt(task_id)} 轮开发{during}", goal_id=t["goal_id"], task_id=task_id)
         return self.get_task(task_id)
 
+    def _existing_submission(self, s: sqlite3.Row, actor: str) -> dict[str, Any]:
+        """同一 request_id 的重试：只有已经发布过的提交才算成功，其余情况明确报错，不冒充已提交。"""
+        sid = s["id"]
+        if s["created_by"] != actor:
+            raise BoardError(f"request_id 已被 S{sid} 使用（提交者：{s['created_by']}），请换一个")
+        if s["status"] == SubmissionStatus.PREPARING:
+            raise BoardError(f"S{sid}（同一 request_id）还在准备中，没有发布。若上次调用已经中断，请换一个新的 request_id 重新提交")
+        if s["status"] == SubmissionStatus.FAILED or (s["status"] == SubmissionStatus.CANCELLED and s["published_at"] is None):
+            raise BoardError(f"S{sid}（同一 request_id）发布未成功（{s['status']}），没有进入验收。"
+                             "处理问题后请换一个新的 request_id 重新提交")
+        return self._submission_dict(s)
+
     def begin_submission(self, actor: str, task_id: int, summary: str, request_id: str | None = None) -> dict[str, Any]:
         """发布的第一步：登记一条 preparing 状态的提交（不会被领取）。
 
@@ -1058,7 +1073,7 @@ class Board:
             if request_id:
                 old = self._q1("SELECT * FROM submissions WHERE task_id=? AND request_id=?", task_id, request_id)
                 if old is not None:
-                    return {**self._submission_dict(old), "existing": True}
+                    return {**self._existing_submission(old, actor), "existing": True}
             self._require_status(t, {TaskStatus.IN_PROGRESS}, "提交验收")
             if t["assignee"] != actor or not t["dev_open"]:
                 raise BoardError(f"T{task_id} 不是由你执行的，或者没有开放的开发轮次（请先 start_task）")

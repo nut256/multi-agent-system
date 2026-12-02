@@ -17,6 +17,7 @@ from mcp import Client
 from agent_hub.board import Board, BoardError
 from agent_hub.server import build_server
 from agent_hub.submissions import SubmissionStore
+from agent_hub.supervisor import recover_review_runs
 from agent_hub.workspace import Workspace
 from conftest import FakeClock
 from test_server import data
@@ -111,7 +112,7 @@ def test_superseding_fifo_and_exclusive_claims(tmp_path):
     clock = FakeClock()
     board = Board(tmp_path / "b.db", clock=clock)
     for name, role, types in (("boss", "orchestrator", []), ("w", "worker", ["backend"]), ("r", "reviewer", []),
-                              ("r2", "reviewer", [])):
+                              ("r2", "reviewer", []), ("r3", "reviewer", [])):
         board.register_agent(name, role, types)
     a = new_task(board, "A")
     b = new_task(board, "B")
@@ -130,9 +131,11 @@ def test_superseding_fifo_and_exclusive_claims(tmp_path):
     assert board.get_submission(s2)["status"] == "superseded" and board.get_submission(s2)["superseded_by"] == s3
     claim2 = board.claim_submission("r2")
     assert claim2["submission"]["id"] == s_b  # B 比 S3 先入队
-    claim3 = board.claim_submission("r2")
+    assert board.claim_submission("r2") is None  # 同一个 reviewer 同时只持有一个验收运行
+    claim3 = board.claim_submission("r3")
     assert claim3["submission"]["id"] == s3
-    assert board.claim_submission("r") is None  # 没有可领取的了
+    board.register_agent("r4", "reviewer")
+    assert board.claim_submission("r4") is None  # 没有可领取的了
     assert len({claim1["run_id"], claim2["run_id"], claim3["run_id"]}) == 3
 
 
@@ -275,15 +278,44 @@ def test_preparing_is_not_claimable_and_request_id_is_idempotent(tmp_path):
     board.start_task("w", tid)
     sub = board.begin_submission("w", tid, "x", request_id="req-1")
     assert sub["status"] == "preparing" and board.claim_submission("r") is None  # 半成品不会被领取
-    again = board.begin_submission("w", tid, "x", request_id="req-1")
-    assert again["existing"] and again["id"] == sub["id"]
+    with pytest.raises(BoardError, match="还在准备中"):
+        board.begin_submission("w", tid, "x", request_id="req-1")  # 未发布的不冒充已提交
     board.publish_submission("w", sub["id"])
     board.publish_submission("w", sub["id"])  # 重复发布不报错也不重复
     assert len(board.get_task(tid)["submissions"]) == 1
+    again = board.begin_submission("w", tid, "x", request_id="req-1")  # 发布后（开发轮次已关闭）重试：返回原提交
+    assert again["existing"] and again["id"] == sub["id"]
+    board.register_agent("w2", "worker", ["backend"])
+    with pytest.raises(BoardError, match="已被 S"):
+        board.begin_submission("w2", tid, "x", request_id="req-1")
     board.start_task("w", tid)
-    s2 = board.begin_submission("w", tid, "y")
+    s2 = board.begin_submission("w", tid, "y", request_id="req-2")
     board.fail_submission(s2["id"], "git 出错")
     assert board.get_submission(s2["id"])["status"] == "failed" and board.claim_submission("r")["submission"]["id"] == sub["id"]
+    with pytest.raises(BoardError, match="发布未成功"):
+        board.begin_submission("w", tid, "y", request_id="req-2")  # 失败的提交重试时明确报错
+    assert board.begin_submission("w", tid, "y", request_id="req-3")["status"] == "preparing"  # 换新 request_id 可以重新提交
+
+
+def test_startup_recovery_ignores_own_pid_but_blocks_live_process(tmp_path):
+    board = Board(tmp_path / "b.db")
+    for name, role, types in (("boss", "orchestrator", []), ("w", "worker", ["backend"]), ("r", "reviewer", [])):
+        board.register_agent(name, role, types)
+    tid = new_task(board)
+    board.start_task("w", tid)
+    sid = board.get_task(board.submit_task("w", tid, "x")["id"])["latest_submission_id"]
+    claim = board.claim_submission("r")  # owner_pid 记为当前进程：模拟容器重启后 pid 被复用
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        board.set_run_process(claim["run_id"], child.pid)
+        with pytest.raises(BoardError, match="仍有关联进程存活"):
+            recover_review_runs(board, tmp_path, ["r"])  # 别的存活进程：拒绝启动，不撤销领取
+        assert board.get_run(claim["run_id"])["status"] == "running"
+    finally:
+        child.kill()
+        child.wait()
+    assert recover_review_runs(board, tmp_path, ["r"]) == [claim["run_id"]]  # 只剩自己的 pid：正常恢复
+    assert board.get_submission(sid)["status"] == "queued"
 
 
 def test_reviewer_restart_requeues_and_late_result_is_rejected(tmp_path):
@@ -330,6 +362,9 @@ def test_legacy_database_upgrade(tmp_path):
     con.execute("INSERT INTO tasks (id, goal_id, title, type, acceptance_criteria, assignee, status, max_rejects, reviewer, "
                 "created_by, created_at, updated_at) VALUES (2,1,'验收中的','backend','[\"ok\"]','w','reviewing',3,'r','h',?,?)",
                 (now, now))
+    con.execute("INSERT INTO tasks (id, goal_id, title, type, acceptance_criteria, assignee, status, max_rejects, "
+                "created_by, created_at, updated_at) VALUES (3,1,'执行中的','backend','[\"ok\"]','w','in_progress',3,'h',?,?)",
+                (now, now))
     con.execute("INSERT INTO submissions VALUES (1,1,1,'旧','w',?)", (now,))
     con.execute("INSERT INTO submissions VALUES (2,2,1,'旧','w',?)", (now,))
     con.commit()
@@ -343,6 +378,12 @@ def test_legacy_database_upgrade(tmp_path):
     claim = board.claim_submission("r")
     assert claim["submission"]["id"] == 2
     assert board.get_task(1)["latest_submission_id"] == 1
+    # 升级时执行中的任务：原执行人能继续开发和提交（issue #11）
+    board.register_agent("w", "worker", ["backend"])
+    assert board.get_task(3)["dev_open"] is True
+    assert board.start_task("w", 3)["status"] == "in_progress"
+    board.require_executing("w", 3)
+    assert board.begin_submission("w", 3, "继续完成")["status"] == "preparing"
     Board(db).close()  # 再次打开（迁移可重复）
 
 
@@ -538,6 +579,8 @@ def test_worker_submit_over_mcp_creates_fixed_version(env):
             path = Path(data(await c.call_tool("prepare_workspace", {"task_id": tid}))["path"])
             (path / "app.py").write_text("mcp\n", encoding="utf-8")
             t = data(await c.call_tool("submit_task", {"task_id": tid, "summary": "完成", "request_id": "r-1"}))
+            retry = data(await c.call_tool("submit_task", {"task_id": tid, "summary": "完成", "request_id": "r-1"}))
+            assert retry["latest_submission_id"] == t["latest_submission_id"]  # 发布后重试：返回原结果，不报错
             again = data(await c.call_tool("start_task", {"task_id": tid}))  # 验收前可以开启下一轮
             assert again["status"] == "in_progress" and again["dev_open"]
             return t

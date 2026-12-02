@@ -278,13 +278,15 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
 
     from .permissions import run_settings_path, write_run_settings
     from .submissions import SubmissionStore
-    from .supervisor import REVIEW_PROMPT, read_agent_config
+    from .supervisor import REVIEW_PROMPT, read_agent_config, recover_review_runs
     from .workspace import Workspace
 
     board = Board(hub / DB_NAME, BoardConfig.from_env())
     role, types, desc, cfg = read_agent_config(hub, name)
     board.register_agent(name, role, types, desc)
     store, ws = SubmissionStore(hub), Workspace(hub.parent)
+    restored = recover_review_runs(board, hub, [name])
+    print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行。")
     print(f"{name} 开始等待验收任务（Ctrl-C 退出）……")
     while True:
         board.touch(name)
@@ -300,9 +302,11 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
         mcp["mcpServers"]["agent-hub"]["args"] += ["--mode", "review", "--run-id", str(run_id), "--run-token", claim["token"]]
         print(f"\n==> 验收 S{sub['id']}（T{sub['task_id']}，运行 R{run_id}），目录 {paths['run_dir']}")
         try:
-            subprocess.run(["claude", REVIEW_PROMPT, "--settings", str(settings), "--permission-mode", "dontAsk",
-                            "--mcp-config", json.dumps(mcp, ensure_ascii=False), "--strict-mcp-config"],
-                           cwd=paths["run_dir"])
+            proc = subprocess.Popen(["claude", REVIEW_PROMPT, "--settings", str(settings), "--permission-mode", "dontAsk",
+                                     "--mcp-config", json.dumps(mcp, ensure_ascii=False), "--strict-mcp-config"],
+                                    cwd=paths["run_dir"])
+            board.set_run_process(run_id, proc.pid)
+            proc.wait()
         finally:
             if board.get_run(run_id)["status"] == "running":
                 board.abandon_run(run_id, "手动会话结束但没有提交验收结果", actor=name)
@@ -603,3 +607,4 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+

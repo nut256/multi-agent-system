@@ -140,6 +140,43 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def recover_review_runs(board: Board, hub_dir: Path, reviewers: list[str]) -> list[int]:
+    """启动自查：确认旧进程已退出，再撤销其遗留的验收领取。
+
+    先检查全部运行，发现仍存活的进程就停止启动，不杀进程、不覆盖运行状态。
+    升级前的运行没有 owner_pid / process_pid，兼容读取旧的 agent_runtime.pid；
+    没有留下任何进程信息的旧手动会话，仍要求升级前先停止。
+    """
+    recovered: list[dict[str, Any]] = []
+    store = SubmissionStore(hub_dir)
+    with board._tx():
+        runtime = board.list_runtime()
+        pending = [run for name in reviewers for run in board.running_review_runs(name)]
+        for run in pending:
+            pids = {run.get("owner_pid"), run.get("process_pid")}
+            if not any(pids):
+                pids.add(runtime.get(run["reviewer"], {}).get("pid"))
+            alive = sorted(pid for pid in pids if pid and _pid_alive(pid))
+            if alive:
+                raise BoardError(
+                    f"启动自查：{run['reviewer']} 的验收 R{run['id']} 仍有关联进程存活（pid {alive}）。"
+                    "请先停止旧会话，再重新启动；没有撤销领取或派发重复验收。"
+                )
+        for run in pending:
+            board.abandon_run(run["id"], "启动自查：上次运行未结束，未发现存活的已记录关联进程")
+            recovered.append(run)
+    for run in recovered:
+        store.write_review_index(run["reviewer"], board.get_submission(run["submission_id"]),
+                                 board.get_run(run["id"]), None)
+        run_settings_path(hub_dir, run["reviewer"], run["id"]).unlink(missing_ok=True)
+    if recovered:
+        board.post_message(
+            "supervisor", "启动自查已恢复中断的验收：" + ", ".join(f"R{r['id']}（S{r['submission_id']}）" for r in recovered)
+            + "。有效提交重新排队，已取消或被替代的版本不再派发。", recipient=HUMAN,
+        )
+    return [run["id"] for run in recovered]
+
+
 class Supervisor:
     def __init__(
         self,
@@ -212,6 +249,8 @@ class Supervisor:
                     self.command(slot, run), cwd=cwd, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                 )
+                if run is not None:
+                    self.board.set_run_process(run["run_id"], slot.proc.pid)
             except OSError as e:
                 log.write(f"# agent-hub: 启动失败：{e}\n".encode())
                 raise
@@ -390,6 +429,9 @@ class Supervisor:
                 pid = 0
             if pid and pid != os.getpid() and _pid_alive(pid):
                 raise BoardError(f"已经有守护进程在运行（pid {pid}）。用 agent-hub down 停止它")
+        reviewers = [slot.name for slot in self.slots.values() if slot.role == Role.REVIEWER]
+        restored = recover_review_runs(self.board, self.hub_dir, reviewers)
+        print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行。")
         pidfile.write_text(str(os.getpid()))
         try:
             for slot in self.slots.values():  # 清掉上一次守护进程留下的计数
@@ -436,3 +478,4 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
     return pid
+

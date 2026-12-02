@@ -276,6 +276,7 @@ class Board:
             "reviewer": "TEXT",
         },
         "reviews": {"run_id": "INTEGER"},
+        "review_runs": {"owner_pid": "INTEGER", "process_pid": "INTEGER"},
         "tasks": {
             "req_version": "INTEGER NOT NULL DEFAULT 1",
             "dev_open": "INTEGER NOT NULL DEFAULT 0",
@@ -412,7 +413,7 @@ class Board:
     @staticmethod
     def _run_dict(r: sqlite3.Row) -> dict[str, Any]:
         return {k: r[k] for k in ("id", "submission_id", "task_id", "reviewer", "status", "run_dir", "verdict",
-                                  "detail", "started_at", "finished_at")}
+                                  "detail", "started_at", "finished_at", "owner_pid", "process_pid")}
 
     def _submission_row(self, submission_id: int) -> sqlite3.Row:
         s = self._q1("SELECT * FROM submissions WHERE id=?", submission_id)
@@ -1154,6 +1155,8 @@ class Board:
             a = self._agent_row(reviewer)
             if a["role"] != Role.REVIEWER:
                 raise BoardError(f"{reviewer} 不是验收 agent")
+            if self._q1("SELECT 1 FROM review_runs WHERE reviewer=? AND status='running'", reviewer):
+                return None  # 同一个 reviewer 不能同时持有两个运行；遗留运行由启动自查恢复。
             sql = ("SELECT s.* FROM submissions s JOIN tasks t ON t.id=s.task_id "
                    "WHERE s.status=? AND (t.assignee IS NULL OR t.assignee!=?)")
             params: list[Any] = [SubmissionStatus.QUEUED, reviewer]
@@ -1169,8 +1172,9 @@ class Board:
             now = self._now()
             token = secrets.token_hex(16)
             cur = self.conn.execute(
-                "INSERT INTO review_runs (submission_id, task_id, reviewer, token, status, started_at) VALUES (?,?,?,?,?,?)",
-                (s["id"], s["task_id"], reviewer, token, "running", now),
+                "INSERT INTO review_runs (submission_id, task_id, reviewer, token, status, started_at, owner_pid) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (s["id"], s["task_id"], reviewer, token, "running", now, os.getpid()),
             )
             run_id = cur.lastrowid
             self._set_submission(s["id"], status=SubmissionStatus.REVIEWING, reviewer=reviewer)
@@ -1182,6 +1186,15 @@ class Board:
 
     def get_run(self, run_id: int) -> dict[str, Any]:
         return self._run_dict(self._run_row(run_id))
+
+    def running_review_runs(self, reviewer: str) -> list[dict[str, Any]]:
+        return [self._run_dict(r) for r in self._q(
+            "SELECT * FROM review_runs WHERE reviewer=? AND status='running' ORDER BY id", reviewer)]
+
+    def set_run_process(self, run_id: int, pid: int) -> None:
+        """在启动 reviewer 后记录子进程，防止父进程退出后把仍存活的会话当成遗留记录。"""
+        with self._tx():
+            self.conn.execute("UPDATE review_runs SET process_pid=? WHERE id=?", (pid, run_id))
 
     def set_run_dir(self, run_id: int, run_dir: str) -> None:
         with self._tx():
@@ -1553,3 +1566,4 @@ class Board:
         row = self._q1("SELECT value FROM meta WHERE key='human_last_msg_seen'")
         last = int(row["value"]) if row else 0
         return self._q1("SELECT COUNT(*) FROM messages WHERE recipient=? AND id>?", HUMAN, last)[0]
+

@@ -2,11 +2,19 @@
 
 一个**不挑 agent 的协作层**：任何支持 MCP 的 agent（Claude Code 等）接入后，就能按“主 agent 指派 → 执行 agent 完成 → 验收 agent 验收”的流程协作。任务、要求、验收标准、产出、验收记录都放在共享黑板（SQLite）上。
 
-设计见 [DESIGN.md](DESIGN.md)。提交和验收按[提交队列和固定版本验收方案](docs/submission-review-workflow.md)运行。
+设计见 [DESIGN.md](DESIGN.md)。提交和验收按[提交队列和固定版本验收方案](docs/submission-review-workflow.md)运行。版本变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
-需要 Python 3.11+。
+需要 Python 3.11+；使用 agent 安全配置时，Linux 还需要安装 `bubblewrap` 和 `socat`。
+
+安装发布版本（当前为 v0.1.0）：
+
+```bash
+pip install "git+https://github.com/nut256/multi-agent-system@v0.1.0"
+```
+
+从源码安装（开发用）：
 
 ```bash
 python3 -m venv ~/.venvs/agent-hub
@@ -181,6 +189,8 @@ agent-hub web
 ```
 
 然后在浏览器打开 http://127.0.0.1:8780/ 。
+
+> v0.1.0 沿用当前的看板页面，界面和交互会在后续版本优化。
 
 - **顶栏**：需要你处理的事项（待审批拆分、待确认交付、已升级的任务、新留言），点一下就跳过去。
 - **左栏**：所有目标和完成进度；可以新建目标。

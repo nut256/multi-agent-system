@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import GoalStatus, Role
 from .permissions import POLICY_FILE, load_policy, settings_path, start_command, write_agent_settings
@@ -488,6 +489,7 @@ def cmd_events(board: Board, args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agent-hub", description="多 agent 协作工作环境：人用的命令行工具")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--db", help="黑板数据库路径（默认向上查找 .agent-hub/board.db）")
     sub = p.add_subparsers(dest="cmd", required=True)
 

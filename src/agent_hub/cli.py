@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .acp_agents import CLAUDE_ID, describe, find, load_registry, read_launch, remove_launch, scan, uses_claude, write_launch
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import GoalStatus, Role
 from .permissions import POLICY_FILE, load_policy, settings_path, start_command, write_agent_settings
@@ -170,8 +171,75 @@ def cmd_add_agent(args: argparse.Namespace) -> None:
     types = [t for t in (args.types or "").split(",") if t.strip()]
     if role == Role.WORKER and not types:
         raise SystemExit("执行 agent 需要用 --types 指定任务类型")
-    write_agent_files(db.parent, args.name, role, types, args.description or "")
-    print(f"已生成 {args.name} 的配置。启动：agent-hub start {args.name}")
+    hub = db.parent
+    agent_id = args.agent or CLAUDE_ID
+    candidate = None
+    if agent_id != CLAUDE_ID:
+        registry = load_registry()
+        try:
+            candidate = find(registry, agent_id)
+        except KeyError:
+            raise SystemExit(f"ACP agent 清单里没有 {agent_id}。用 agent-hub agents scan --all 查看可用的 ID") from None
+        if not candidate.runnable:
+            raise SystemExit(f"{candidate.name} 现在无法启动：{candidate.problem}")
+        if not candidate.sandboxed and not args.allow_unsandboxed:
+            raise SystemExit(
+                f"{candidate.name} 没有 agent-hub 能配置的沙箱：agent-hub 无法限制它能写哪些文件、能否联网，"
+                "只会拒绝它请求授权的操作。确认要以无沙箱方式接入，请加上 --allow-unsandboxed"
+            )
+    write_agent_files(hub, args.name, role, types, args.description or "")
+    if candidate is None:
+        remove_launch(hub, args.name)  # 默认的 Claude Code，沿用守护进程的全局设置
+        print(f"已生成 {args.name} 的配置（Claude Code）。托管：agent-hub up；直接对话：agent-hub start {args.name}")
+        return
+    write_launch(hub, args.name, candidate)
+    print(f"已生成 {args.name} 的配置（{candidate.name}，{candidate.via}）。由 agent-hub up 托管。")
+    if not candidate.sandboxed:
+        print("注意：这个 agent 以无沙箱方式运行，agent-hub 只会拒绝它请求授权的操作。")
+    print(f"建议先确认它已登录：agent-hub agents scan --check")
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    """列出本机可接入的 ACP agent（issue #14 第 2 步）。"""
+    from .acp_runner import probe
+
+    registry = load_registry(refresh=args.refresh)
+    print(f"ACP agent 清单：{registry.source}，共 {len(registry.agents)} 个")
+    if registry.note:
+        print(f"  {registry.note}")
+    found = scan(registry, include_all=args.all)
+    connected: dict[str, list[str]] = {}
+    try:
+        hub = find_db(args.db).parent
+        for name, _ in configured_agents(hub):
+            launch = read_launch(hub, name)
+            connected.setdefault(launch["agent"] if launch else CLAUDE_ID, []).append(name)
+    except SystemExit:
+        pass  # 不在 agent-hub 项目里也可以扫描
+    if not found:
+        print("\n本机没有发现可接入的 agent。用 --all 查看清单里的全部 agent。")
+        return
+    print("\n本机可接入的 agent：" if not args.all else "\n清单里的全部 agent：")
+    for c in found:
+        if args.check and c.runnable and (c.found or args.all):
+            meta = {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False}}} if c.sandboxed else {}
+            env = dict(c.env)
+            if c.sandboxed:
+                env["CLAUDE_CODE_EXECUTABLE"] = c.installed or "claude"
+            c.check = probe(c.command, env, meta)
+        print(f"\n  {c.id}  {c.name}  v{c.version}")
+        print(f"    状态：{c.status()}{'（' + c.installed + '）' if c.installed else ''}")
+        if c.auth_hint:
+            print(f"    登录信息：{c.auth_hint}")
+        if c.check:
+            print(f"    检查结果：{c.check}")
+        print(f"    启动方式：{c.via}" if c.runnable else f"    无法启动：{c.problem}")
+        print(f"    沙箱：{'agent-hub 生成 Claude Code 的沙箱配置' if c.sandboxed else 'agent-hub 无法为它配置沙箱，接入需加 --allow-unsandboxed'}")
+        if c.id in connected:
+            print(f"    已接入：{', '.join(connected[c.id])}")
+    if not args.check:
+        print("\n这里的“已安装”“登录信息”只是本机线索；加 --check 会实际启动 agent 握手并新建一个会话（不发送任务），确认能否使用。")
+    print("接入示例：agent-hub add-agent be-2 --role worker --types backend --agent <ID>")
 
 
 def cmd_policy(args: argparse.Namespace) -> None:
@@ -197,16 +265,24 @@ def cmd_up(args: argparse.Namespace) -> None:
 
     hub = find_db(args.db).parent
     config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
-    if shutil.which(config.claude_cmd) is None:
+    sup = Supervisor(hub, args.names or None, config)
+    claude_slots = [s for s in sup.slots.values() if uses_claude(s.launch)]
+    if claude_slots and shutil.which(config.claude_cmd) is None:
         raise SystemExit(f"找不到 Claude Code（{config.claude_cmd}）。请先安装并登录，或用 AGENT_HUB_CLAUDE 指定路径")
-    if config.launcher == "acp" and shutil.which(config.acp_agent[0]) is None:
+    if claude_slots and config.launcher == "acp" and shutil.which(config.acp_agent[0]) is None:
         raise SystemExit(
             f"找不到 ACP agent 的启动命令 {config.acp_agent[0]}（默认通过 npx 运行 Claude Code 的 ACP 适配器，需要 Node.js）。"
             "请安装 Node.js，或用 AGENT_HUB_ACP_AGENT 指定适配器命令；"
             "也可以设置 AGENT_HUB_LAUNCHER=claude，改回直接运行 claude -p"
         )
-    sup = Supervisor(hub, args.names or None, config)
-    print(f"启动方式：{'ACP（' + ' '.join(config.acp_agent) + '）' if config.launcher == 'acp' else 'claude -p'}")
+    for s in sup.slots.values():
+        if not uses_claude(s.launch) and shutil.which(s.launch["command"][0]) is None:
+            raise SystemExit(f"{s.name} 的启动命令 {s.launch['command'][0]} 找不到。用 agent-hub agents scan 检查后重新 add-agent")
+    if claude_slots:
+        print(f"Claude Code 启动方式：{'ACP（' + ' '.join(config.acp_agent) + '）' if config.launcher == 'acp' else 'claude -p'}")
+    for s in sup.slots.values():
+        if not uses_claude(s.launch):
+            print(f"{s.name}：{describe(s.launch)}，{s.launch.get('via', ' '.join(s.launch['command']))}")
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: sup.stop())
     web = None
@@ -329,6 +405,9 @@ def cmd_start(args: argparse.Namespace) -> None:
     if not (hub / "mcp" / f"{args.name}.json").exists():
         raise SystemExit(f"没有名为 {args.name} 的 agent。可用：{', '.join(n for n, _ in configured_agents(hub)) or '无'}")
     role = dict(configured_agents(hub))[args.name]
+    launch = read_launch(hub, args.name)
+    if not uses_claude(launch):
+        raise SystemExit(f"{args.name} 使用 {describe(launch)}，只能由 agent-hub up 托管；agent-hub start 只用于直接和 Claude Code 对话")
     if role == Role.REVIEWER and not args.print:
         if shutil.which("claude") is None:
             raise SystemExit("找不到 claude 命令，请先安装 Claude Code")
@@ -472,8 +551,11 @@ def board_dir(board: Board) -> Path:
 
 
 def cmd_agents(board: Board, args: argparse.Namespace) -> None:
+    hub = Path(board.path).parent
     for a in board.list_agents():
-        print(f"  {a['name']:<14} {a['role']:<13} {','.join(a['types']) or '-':<18} {a['status']:<8} 最后活动 {a['last_seen']}")
+        agent = describe(read_launch(hub, a["name"])) if (hub / "mcp" / f"{a['name']}.json").exists() else "-"
+        print(f"  {a['name']:<14} {a['role']:<13} {','.join(a['types']) or '-':<18} {agent:<20} {a['status']:<8} "
+              f"最后活动 {a['last_seen']}")
 
 
 def cmd_msg(board: Board, args: argparse.Namespace) -> None:
@@ -511,6 +593,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--role", required=True, choices=[r.value for r in Role])
     s.add_argument("--types", help="任务类型，逗号分隔（执行 agent 必填）")
     s.add_argument("--description")
+    s.add_argument("--agent", help="用哪个 ACP agent（清单里的 ID，见 agent-hub agents scan；默认 Claude Code）")
+    s.add_argument("--allow-unsandboxed", action="store_true",
+                   help="确认以无沙箱方式接入没有 agent-hub 沙箱配置的 agent")
 
     s = sub.add_parser("start", help="在沙箱和权限白名单下启动一个 agent（Claude Code）")
     s.add_argument("name")
@@ -575,7 +660,12 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("id", type=int)
     x.add_argument("-m", "--message")
 
-    sub.add_parser("agents", help="查看已接入的 agent")
+    s = sub.add_parser("agents", help="查看已接入的 agent；agents scan 列出本机可接入的 agent")
+    asub = s.add_subparsers(dest="agents_cmd")
+    s = asub.add_parser("scan", help="列出本机可接入的 ACP agent（以 ACP 官方清单为候选）")
+    s.add_argument("--all", action="store_true", help="列出清单里的全部 agent，而不只是本机发现的")
+    s.add_argument("--refresh", action="store_true", help="重新获取 ACP agent 清单（默认缓存 24 小时）")
+    s.add_argument("--check", action="store_true", help="实际启动 agent 握手并新建会话，确认能否使用、是否已登录")
 
     m = sub.add_parser("msg", help="给 agent 留言")
     m.add_argument("text")
@@ -604,6 +694,8 @@ def main(argv: list[str] | None = None) -> None:
             return cmd_up(args)
         if args.cmd == "down":
             return cmd_down(args)
+        if args.cmd == "agents" and args.agents_cmd == "scan":
+            return cmd_scan(args)
         board = Board(find_db(args.db), BoardConfig.from_env())
         {
             "status": cmd_status, "goal": cmd_goal, "task": cmd_task,

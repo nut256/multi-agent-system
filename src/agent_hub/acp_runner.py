@@ -207,6 +207,44 @@ async def run(spec: dict[str, Any]) -> int:
         return STOP_EXIT.get(reason, EXIT_FAILED)
 
 
+async def _probe(command: list[str], env: dict[str, str], session_meta: dict[str, Any], cwd: str) -> str:
+    import acp
+    from acp.exceptions import RequestError
+    from acp.schema import ClientCapabilities, Implementation
+
+    from . import __version__
+
+    logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
+    logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
+    async with acp.spawn_agent_process(RunnerClient(), command[0], *command[1:], env={**os.environ, **env}, cwd=cwd,
+                                       transport_kwargs={"stderr": asyncio.subprocess.DEVNULL}) as (conn, _proc):
+        await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=ClientCapabilities(),
+                              client_info=Implementation(name="agent-hub", version=__version__))
+        try:
+            await conn.new_session(cwd=cwd, mcp_servers=[], **session_meta)
+        except RequestError as e:
+            if e.code == AUTH_REQUIRED_CODE:
+                return "未登录"
+            return f"新建会话失败：{e}"
+    return "可以使用"
+
+
+def probe(command: list[str], env: dict[str, str] | None = None, session_meta: dict[str, Any] | None = None,
+          cwd: str | None = None, timeout: float = 120) -> str:
+    """检查 agent 能否通过 ACP 启动、是否已登录：握手并新建一个会话，不发送任务（不产生模型调用）。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="agent-hub-probe-") as tmp:
+        try:
+            return asyncio.run(asyncio.wait_for(_probe(command, env or {}, session_meta or {}, cwd or tmp), timeout))
+        except asyncio.TimeoutError:
+            return f"超过 {int(timeout)} 秒没有响应"
+        except FileNotFoundError:
+            return f"找不到命令 {command[0]}"
+        except Exception as e:  # noqa: BLE001 — 探测失败的原因原样告诉用户
+            return f"启动失败：{type(e).__name__}: {e}"
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="agent-hub-acp-runner", description="通过 ACP 驱动 agent 运行一轮")
     p.add_argument("--spec", required=True, help="本轮的 JSON 配置")

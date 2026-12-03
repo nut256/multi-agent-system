@@ -7,6 +7,7 @@
 - **守护进程改为通过 ACP（Agent Client Protocol）驱动 agent**（#14 第 1 步）：每一轮由 `agent_hub.acp_runner` 作为 ACP 客户端，经 Claude Code 的官方适配器 `@agentclientprotocol/claude-agent-acp`（版本锁定）运行，取代直接运行 `claude -p`。沙箱和权限白名单不变；会话固定在 `default` 权限模式、不允许跳过权限确认，需要授权的操作一律拒绝。超时先通过 ACP 取消本轮。用量上限从 ACP 的用量信息里识别。
 - 新增环境变量 `AGENT_HUB_LAUNCHER`（`acp` / `claude`）和 `AGENT_HUB_ACP_AGENT`；设置 `AGENT_HUB_LAUNCHER=claude` 可退回原来的方式。
 - 新增依赖：Python 包 `agent-client-protocol`；默认启动方式需要 Node.js（`npx`）。
+- **本机扫描**（#14 第 2 步）：`agent-hub agents scan` 以 ACP 官方 agent 清单为候选，列出本机可接入的 agent 及其状态、启动方式、能否配置沙箱；`--check` 实际握手确认能否使用、是否已登录。`agent-hub add-agent --agent <ID>` 接入其他 ACP agent，每个 agent 的启动方式记在 `.agent-hub/launch/<名字>.json`。非 Claude Code 的 agent 没有 agent-hub 能配置的沙箱，接入时必须加 `--allow-unsandboxed`，接入后会持续提醒。
 - agent 未登录或本轮进行中登录失效时，守护进程把它标为“等待登录”：不计入连续失败次数，只通知一次，每 5 分钟重试，登录后自动继续。
 
 ### 验证说明

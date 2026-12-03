@@ -10,18 +10,25 @@
 .PARAMETER Distro
   使用哪个 WSL 发行版（默认使用 WSL 的默认发行版）。
 .PARAMETER Ref
-  安装 agent-hub 的哪个版本（git 标签或分支，默认 main）。
+  安装 agent-hub 的哪个版本（git 标签或分支）。默认：发布包里 VERSION 文件写的版本；从仓库直接运行时为 main。
 .PARAMETER NoShortcut
   不创建桌面快捷方式。
 #>
 param(
     [string]$Distro = '',
-    [string]$Ref = 'main',
+    [string]$Ref = '',
     [switch]$NoShortcut
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'AgentHub.Common.ps1')
+
+if (-not $Ref) {
+    # 发布包（agent-hub-windows-<版本>.zip）里带 VERSION 文件，安装对应的版本
+    $versionFile = Join-Path $PSScriptRoot 'VERSION'
+    if (Test-Path -LiteralPath $versionFile) { $Ref = (Get-Content -LiteralPath $versionFile -Raw).Trim() }
+    if (-not $Ref) { $Ref = 'main' }
+}
 
 function Confirm-Step([string]$Question) {
     $answer = Read-Host "$Question (Y/n)"
@@ -46,7 +53,7 @@ function New-Shortcut([string]$Path, [string]$Arguments, [string]$Description) {
 }
 
 try {
-    Write-Host '== agent-hub Windows 安装 =='
+    Write-Host "== agent-hub Windows 安装（版本 $Ref）=="
     Write-Host 'agent-hub 和 agent 运行在 WSL2 里（Claude Code 的沙箱只在 WSL2 里可用）。'
 
     # 1. WSL2

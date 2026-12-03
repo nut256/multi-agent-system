@@ -25,8 +25,8 @@ jobs:
         run: pip install -e ".[dev]"
       - name: 测试
         run: python -m pytest -q
-      - name: 检查 WSL 安装脚本的 bash 语法
-        run: bash -n windows/setup-wsl.sh
+      - name: 检查 bash 脚本语法
+        run: for f in windows/setup-wsl.sh scripts/build-release.sh; do bash -n "$f"; done
 
   windows:
     name: Windows（跨平台模块和 PowerShell 脚本）

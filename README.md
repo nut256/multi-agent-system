@@ -8,7 +8,12 @@
 
 在 Windows 上请看下文“在 Windows 上使用（WSL2）”。
 
-需要 Python 3.11+ 和已登录的 Claude Code；守护进程默认通过 ACP 驱动 agent，还需要 Node.js（用 `npx` 运行适配器）。使用 agent 安全配置时，Linux 还需要安装 `bubblewrap` 和 `socat`。
+安装 agent-hub 只需要 Python 3.11+。运行哪些 agent 决定其他依赖：
+
+- **Claude Code（默认的 agent）**：`agent-hub init` 生成的三个 agent 都是 Claude Code，需要安装并登录 Claude Code，以及 Node.js 22+（用 `npx` 运行 ACP 适配器）；Linux 上的沙箱还需要 `bubblewrap` 和 `socat`。
+- **只用其他 agent**：不需要 Claude 账号。用 `agent-hub init --no-agents` 初始化，再按“接入其他 agent”扫描并接入；这些 agent 目前没有 agent-hub 能配置的沙箱。
+
+`agent-hub doctor` 按项目里实际配置的 agent 检查：有 Claude Code agent 时才要求 Claude Code、Node.js 22+ 和沙箱工具，否则只提醒。
 
 安装发布版本（当前为 v0.2.0）。可以从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 wheel 安装：
 
@@ -40,10 +45,10 @@ agent 的沙箱依赖 Claude Code 的沙箱，而它只在 Linux、macOS 和 **W
 **安装**：从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 `agent-hub-windows-v<版本>.zip` 并解压，右键 `install.ps1` 选“使用 PowerShell 运行”（或在 PowerShell 里运行 `powershell -ExecutionPolicy Bypass -File install.ps1`）。安装包会在 WSL 里安装同一版本的 agent-hub；从克隆的仓库运行 `windows\install.ps1` 时安装 `main`，可以用 `-Ref <标签>` 指定版本。它会：
 
 1. 检查 WSL2：没有 WSL 时帮你运行 `wsl --install -d Ubuntu`（需要管理员权限和重启）；发行版是 WSL1 时帮你转换成 WSL2。
-2. 在 WSL 里安装依赖（git、Python、Node.js、bubblewrap、socat，用 apt，会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），没有 Claude Code 时询问是否用官方脚本安装，最后运行 `agent-hub doctor` 检查环境。
+2. 在 WSL 里安装依赖（git、Python、Node.js、bubblewrap、socat，用 apt，会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），没有 Claude Code 时询问是否用官方脚本安装（只用其他 agent 时可以跳过），最后运行 `agent-hub doctor` 检查环境。
 3. 在桌面创建快捷方式：**agent-hub**（启动上次的项目）、**agent-hub（选择项目）**、**停止 agent-hub**。
 
-装好后在 WSL 里运行一次 `claude`，执行 `/login` 登录。
+使用 Claude Code 时，装好后在 WSL 里运行一次 `claude`，执行 `/login` 登录。
 
 **使用**：双击桌面上的 agent-hub，第一次会让你选择项目文件夹（必须是 git 仓库）。它会在 WSL2 里启动守护进程和看板（单独的窗口，关闭窗口或双击“停止 agent-hub”即可停止），看板就绪后自动打开浏览器。同一个项目已经在运行时直接打开看板；端口被别的项目占用时自动换一个。
 

@@ -99,12 +99,12 @@ if ! node_ready; then
         install_node
         export PATH="$HOME/.local/bin:$PATH"
         hash -r
+        if ! node_ready; then
+            echo "Node.js 或 npx 仍不满足要求，安装未完成。"; exit 1
+        fi
     else
-        echo "请自行安装 Node.js 22 以上及 npx 后重新运行。"; exit 1
+        echo "跳过 Node.js。使用 Claude Code（默认的 agent）或以 npx 方式启动的 agent 时需要 Node.js 22 以上。"
     fi
-fi
-if ! node_ready; then
-    echo "Node.js 或 npx 仍不满足要求，安装未完成。"; exit 1
 fi
 
 say "安装 agent-hub（$REF）到 $VENV"
@@ -116,11 +116,12 @@ echo "已安装：$(agent-hub --version)"
 
 if ! command -v claude >/dev/null; then
     say "安装 Claude Code"
+    echo "Claude Code 是默认的 agent，也是目前唯一能由 agent-hub 配置沙箱的 agent；只接入其他 agent 时可以不装。"
     if ask "WSL 里还没有 Claude Code，现在用官方安装脚本安装吗？"; then
         curl -fsSL https://claude.ai/install.sh | bash
         export PATH="$HOME/.local/bin:$PATH"
     else
-        echo "请稍后在 WSL 里安装 Claude Code 并登录。"
+        echo "已跳过。以后要用 Claude Code 时，在 WSL 里安装并登录即可。"
     fi
 fi
 

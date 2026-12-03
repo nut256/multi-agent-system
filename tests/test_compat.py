@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -149,6 +150,67 @@ def test_doctor_reports_environment(tmp_path, capsys, monkeypatch):
     assert "✗ 平台" in out and "WSL1 没有沙箱" in out
 
 
+def fake_bin(tmp_path: Path, monkeypatch, **commands: str) -> None:
+    """PATH 里只放这些假命令（默认全套齐全；值为 None 的不放）。"""
+    bodies = {"node": "echo 22.4.0", "npx": "exit 0", "claude": "exit 0", "git": "exit 0", "bwrap": "exit 0",
+              "socat": "exit 0", **commands}
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    for name, body in bodies.items():
+        if body is None:
+            continue
+        exe = bin_dir / name
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+
+NO_CLAUDE = {"claude": None, "npx": None, "node": None, "bwrap": None, "socat": None}
+
+
+@pytest.mark.skipif(compat.IS_WINDOWS, reason="假的命令用 shell 脚本实现")
+def test_doctor_does_not_require_claude_before_agents_are_configured(tmp_path, monkeypatch, capsys):
+    """安装脚本在家目录里运行 doctor：还没有配置 agent，没装 Claude Code 只提醒，不算失败。"""
+    import agent_hub.cli as cli
+
+    fake_bin(tmp_path, monkeypatch, **NO_CLAUDE)
+    monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
+    cli.main(["doctor", str(tmp_path / "home")])
+    out = capsys.readouterr().out
+    assert "! Claude Code：没有找到" in out and "只接入其他 agent 时可以不装" in out
+    assert "! bubblewrap" in out and "环境检查通过" in out
+
+
+@pytest.mark.skipif(compat.IS_WINDOWS, reason="假的命令用 shell 脚本实现")
+def test_doctor_without_claude_for_non_claude_agents(tmp_path, monkeypatch, capsys):
+    """项目里的 agent 都不是 Claude Code（例如真机验证里的 DeepSeek Harness）：不需要 Claude Code，也不检查它的登录。"""
+    import agent_hub.acp_runner as runner
+    import agent_hub.cli as cli
+
+    proj = tmp_path / "proj"
+    cli.main(["init", str(proj)])
+    hub = proj / ".agent-hub"
+    for name, _ in cli.configured_agents(hub):
+        launch = hub / "launch" / f"{name}.json"
+        launch.parent.mkdir(exist_ok=True)
+        launch.write_text(json.dumps({"agent": "dsh", "name": "DSH", "command": ["dsh", "--profile", "acp"],
+                                      "env": {}, "profile": "generic", "sandbox": False}), encoding="utf-8")
+    fake_bin(tmp_path, monkeypatch, **NO_CLAUDE)
+    monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
+    monkeypatch.setattr(runner, "probe", lambda *a, **k: pytest.fail("不应该启动 Claude Code"))
+    capsys.readouterr()
+    cli.main(["doctor", str(proj), "--check"])
+    out = capsys.readouterr().out
+    assert "! Claude Code：没有找到（项目里的 agent 都不使用 Claude Code，不需要）" in out
+    assert "Claude Code 登录" not in out and "环境检查通过" in out
+
+    # 只要有一个 agent 改回 Claude Code，就必须安装
+    next(iter((hub / "launch").glob("*.json"))).unlink()
+    with pytest.raises(SystemExit, match="Claude Code"):
+        cli.main(["doctor", str(proj)])
+    assert "✗ Claude Code：没有找到（项目里有使用 Claude Code 的 agent）" in capsys.readouterr().out
+
+
 @pytest.mark.skipif(compat.IS_WINDOWS, reason="假的 node 命令用 shell 脚本实现")
 @pytest.mark.parametrize("version, ok", [("18.19.1", False), ("22.4.0", True), ("24.1.0", True)])
 def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
@@ -156,22 +218,17 @@ def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
     import agent_hub.acp_runner as runner
     import agent_hub.cli as cli
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for name, body in (("node", f"echo {version}"), ("npx", "exit 0"), ("claude", "exit 0"), ("git", "exit 0"),
-                       ("bwrap", "exit 0"), ("socat", "exit 0")):
-        exe = bin_dir / name
-        exe.write_text(f"#!/bin/sh\n{body}\n")
-        exe.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bin_dir))
+    proj = tmp_path / "proj"
+    cli.main(["init", str(proj)])  # 默认的 agent 使用 Claude Code
+    fake_bin(tmp_path, monkeypatch, node=f"echo {version}")
     monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
     probed = []
     monkeypatch.setattr(runner, "probe", lambda *a, **k: probed.append(a) or "可以使用")
     if ok:
-        cli.main(["doctor", str(tmp_path), "--check"])
+        cli.main(["doctor", str(proj), "--check"])
     else:
         with pytest.raises(SystemExit, match="Node.js 版本"):
-            cli.main(["doctor", str(tmp_path), "--check"])
+            cli.main(["doctor", str(proj), "--check"])
     out = capsys.readouterr().out
     assert f"{'✓' if ok else '✗'} Node.js 版本：{version}" in out
     assert bool(probed) == ok  # 版本不够时不启动适配器

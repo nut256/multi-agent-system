@@ -6,7 +6,7 @@
 
 ## 安装
 
-需要 Python 3.11+；使用 agent 安全配置时，Linux 还需要安装 `bubblewrap` 和 `socat`。
+需要 Python 3.11+ 和已登录的 Claude Code；守护进程默认通过 ACP 驱动 agent，还需要 Node.js（用 `npx` 运行适配器）。使用 agent 安全配置时，Linux 还需要安装 `bubblewrap` 和 `socat`。
 
 安装发布版本（当前为 v0.1.0）：
 
@@ -94,7 +94,7 @@ agent-hub goal accept 1
 
 | 规则 | 说明 |
 |---|---|
-| 有新事才拉起 | 出现新的待办或留言时，用 `claude -p` 拉起对应 agent 处理一轮，处理完退出。一轮之后还留着的事项（例如主 agent 在等人决定）不会反复触发 |
+| 有新事才拉起 | 出现新的待办或留言时，通过 ACP 拉起对应 agent 处理一轮（见下文“通过 ACP 驱动 agent”），处理完退出。一轮之后还留着的事项（例如主 agent 在等人决定）不会反复触发 |
 | 没做完会续跑 | 正常退出但手上还有做到一半的任务，最多续跑 2 轮；仍没做完就给人留言 |
 | 异常自动重启 | 启动失败、异常退出或单轮超时（默认 30 分钟）后按 10 秒、20 秒、40 秒……退避重试，最长 5 分钟；连续失败 5 次就暂停该 agent 并给人留言，其他 agent 继续工作 |
 | 用量上限 | 遇到 Claude 订阅的用量上限时不算失败，等到提示里的重置时间再拉起，只通知一次 |
@@ -110,6 +110,19 @@ agent-hub goal accept 1
 | `agent-hub logs <名字> [-n 3]` | 最近几轮的输出（保存在 `.agent-hub/logs/<名字>/`，每个 agent 保留 50 轮） |
 
 看板的 agent 栏也会显示进程状态和运行轮数。
+
+### 通过 ACP 驱动 agent
+
+守护进程用 [ACP（Agent Client Protocol）](https://agentclientprotocol.com) 和 agent 通信，不再直接运行 `claude -p`。每一轮由 `agent_hub.acp_runner` 作为 ACP 客户端完成：启动 agent → 新建会话（传入工作目录和 agent-hub 的 MCP 服务）→ 发送本轮提示词 → 按 agent 返回的结束原因判断成败。
+
+- Claude Code 通过官方适配器 `@agentclientprotocol/claude-agent-acp`（版本锁定）运行，默认命令是 `npx -y @agentclientprotocol/claude-agent-acp@<版本>`，第一次运行时 npx 会下载它。适配器调用本机的 `claude`，登录状态和直接运行时一样。
+- **安全配置不变**：agent-hub 生成的 settings 文件原样交给 Claude Code，沙箱和权限白名单照常生效。会话固定在 `default` 权限模式，不允许跳过权限确认；白名单里的工具和沙箱里的 Bash 自动放行，其余需要授权的操作由 agent-hub 一律拒绝，效果和 `dontAsk` 相同。agent-hub 不向 agent 提供终端和文件读写能力，命令都在 Claude Code 自己的沙箱里执行。
+- 超时或 `agent-hub down` 时，先通过 ACP 取消本轮，宽限期后再结束整组进程。
+- 日志（`agent-hub logs`）记录 agent 的回复、用到的工具、被拒绝的授权和本轮的结束原因。
+
+`agent-hub start` 和手动的 `agent-hub start reviewer` 是给人直接观察和对话用的，仍然直接启动 Claude Code。
+
+需要退回 v0.1.0 的方式时，设置 `AGENT_HUB_LAUNCHER=claude`。
 
 ## 提交队列和固定版本验收
 
@@ -236,6 +249,9 @@ python -m agent_hub.server --db /path/to/.agent-hub/board.db --name be-2 --role 
 | `AGENT_HUB_REQUIRE_DELIVERY_APPROVAL` | `true` | 全部完成后是否需要人确认交付 |
 | `AGENT_HUB_MAX_REJECTS` | `3` | 打回上限，达到后升级给主 agent |
 | `AGENT_HUB_HEARTBEAT_TIMEOUT` | `1800` | agent 多少秒没动静算离线，手上的任务会被收回 |
+| `AGENT_HUB_LAUNCHER` | `acp` | 守护进程启动 agent 的方式：`acp`（通过 ACP 适配器）或 `claude`（直接运行 `claude -p`） |
+| `AGENT_HUB_ACP_AGENT` | `npx -y @agentclientprotocol/claude-agent-acp@<版本>` | ACP agent 的启动命令（例如改用本地安装的适配器） |
+| `AGENT_HUB_CLAUDE` | `claude` | Claude Code 可执行文件 |
 
 ## 开发
 
@@ -254,6 +270,7 @@ src/agent_hub/
   workspace.py   任务工作区：代替 agent 执行 git 写操作（建 worktree、提交、同步、合并）
   permissions.py 为每个 agent 生成 Claude Code 安全配置（沙箱 + 权限白名单）
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
+  acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   submissions.py 固定版本：快照、提交清单、历史索引、验收运行目录、快照上限
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）

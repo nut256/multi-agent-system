@@ -1,5 +1,18 @@
 # 更新日志
 
+## 未发布
+
+### 变化
+
+- **守护进程改为通过 ACP（Agent Client Protocol）驱动 agent**（#14 第 1 步）：每一轮由 `agent_hub.acp_runner` 作为 ACP 客户端，经 Claude Code 的官方适配器 `@agentclientprotocol/claude-agent-acp`（版本锁定）运行，取代直接运行 `claude -p`。沙箱和权限白名单不变；会话固定在 `default` 权限模式、不允许跳过权限确认，需要授权的操作一律拒绝。超时先通过 ACP 取消本轮。用量上限从 ACP 的用量信息里识别。
+- 新增环境变量 `AGENT_HUB_LAUNCHER`（`acp` / `claude`）和 `AGENT_HUB_ACP_AGENT`；设置 `AGENT_HUB_LAUNCHER=claude` 可退回原来的方式。
+- 新增依赖：Python 包 `agent-client-protocol`；默认启动方式需要 Node.js（`npx`）。
+- agent 未登录或本轮进行中登录失效时，守护进程把它标为“等待登录”：不计入连续失败次数，只通知一次，每 5 分钟重试，登录后自动继续。
+
+### 验证说明
+
+- 发现 v0.1.0 发布前的实测把演示项目放在了 `/tmp/claude-<uid>/` 下，这个目录本身是 Claude Code 沙箱允许写入的临时目录，所以那次没有真正验证 worker 不能写项目根目录。这次的实测改在 `/var/tmp` 下进行。
+
 ## v0.1.0（2026-12-03）
 
 第一个可发布版本：接入支持 MCP 的 agent（目前以 Claude Code 为主）后，按“主 agent 拆分 → 执行 agent 开发 → 验收 agent 验收 → 主 agent 合并”的流程协作，人只需要提交目标、审批拆分、确认交付。

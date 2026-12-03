@@ -186,7 +186,7 @@ def cmd_policy(args: argparse.Namespace) -> None:
     print("正在运行的 agent 需要重启才会生效。")
 
 
-RUNTIME_ZH = {"idle": "等待工作", "running": "运行中", "backoff": "等待重试", "rate_limited": "用量上限", "failed": "已暂停", "stopped": "已停止"}
+RUNTIME_ZH = {"idle": "等待工作", "running": "运行中", "backoff": "等待重试", "rate_limited": "用量上限", "auth_required": "等待登录", "failed": "已暂停", "stopped": "已停止"}
 
 
 def cmd_up(args: argparse.Namespace) -> None:
@@ -197,7 +197,16 @@ def cmd_up(args: argparse.Namespace) -> None:
 
     hub = find_db(args.db).parent
     config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
+    if shutil.which(config.claude_cmd) is None:
+        raise SystemExit(f"找不到 Claude Code（{config.claude_cmd}）。请先安装并登录，或用 AGENT_HUB_CLAUDE 指定路径")
+    if config.launcher == "acp" and shutil.which(config.acp_agent[0]) is None:
+        raise SystemExit(
+            f"找不到 ACP agent 的启动命令 {config.acp_agent[0]}（默认通过 npx 运行 Claude Code 的 ACP 适配器，需要 Node.js）。"
+            "请安装 Node.js，或用 AGENT_HUB_ACP_AGENT 指定适配器命令；"
+            "也可以设置 AGENT_HUB_LAUNCHER=claude，改回直接运行 claude -p"
+        )
     sup = Supervisor(hub, args.names or None, config)
+    print(f"启动方式：{'ACP（' + ' '.join(config.acp_agent) + '）' if config.launcher == 'acp' else 'claude -p'}")
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: sup.stop())
     web = None

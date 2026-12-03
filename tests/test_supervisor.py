@@ -32,7 +32,7 @@ def hub(tmp_path, monkeypatch):
 
 def make(hub, names=None, **cfg) -> Supervisor:
     hub_dir, wrapper, _ = hub
-    return Supervisor(hub_dir, names, SupervisorConfig(claude_cmd=str(wrapper), **cfg))
+    return Supervisor(hub_dir, names, SupervisorConfig(launcher="claude", claude_cmd=str(wrapper), **cfg))
 
 
 def calls_for(calls: Path, name: str) -> int:

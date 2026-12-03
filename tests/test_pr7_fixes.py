@@ -173,7 +173,7 @@ def test_launch_oserror_is_a_per_agent_failure(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
     hub = tmp_path / ".agent-hub"
-    sup = Supervisor(hub, ["orchestrator", "worker"], SupervisorConfig(claude_cmd="true", max_failures=2, backoff_base=10))
+    sup = Supervisor(hub, ["orchestrator", "worker"], SupervisorConfig(launcher="claude", claude_cmd="true", max_failures=2, backoff_base=10))
     real_popen = subprocess.Popen
 
     def fake_popen(cmd, *a, **kw):
@@ -222,7 +222,7 @@ def test_supervisor_uses_current_types_from_board(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
     hub = tmp_path / ".agent-hub"
-    sup = Supervisor(hub, ["worker"], SupervisorConfig(claude_cmd="true"))
+    sup = Supervisor(hub, ["worker"], SupervisorConfig(launcher="claude", claude_cmd="true"))
     Board(hub / "board.db").set_agent_types("worker", ["backend", "frontend", "docs"])
     cmd = sup.command(sup.slots["worker"])
     args = json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["agent-hub"]["args"]
@@ -394,7 +394,7 @@ def test_supervisor_launches_worker_from_own_dir(tmp_path, monkeypatch):
     wrapper.chmod(0o755)
     calls = tmp_path / "calls.jsonl"
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(calls))
-    sup = Supervisor(hub, ["worker", "orchestrator"], SupervisorConfig(claude_cmd=str(wrapper)))
+    sup = Supervisor(hub, ["worker", "orchestrator"], SupervisorConfig(launcher="claude", claude_cmd=str(wrapper)))
     b = Board(hub / "board.db")
     gid = b.create_goal("x")["id"]
     b.create_task("orchestrator", gid, "t", "backend", "", ["ok"], assignee="worker")

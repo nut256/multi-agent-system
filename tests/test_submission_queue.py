@@ -454,7 +454,7 @@ def make_sup(sup_env, names, **cfg):
     from agent_hub.supervisor import Supervisor, SupervisorConfig
 
     (root, board, ws, store, clock), wrapper, _ = sup_env
-    return Supervisor(root / ".agent-hub", names, SupervisorConfig(claude_cmd=str(wrapper), **cfg))
+    return Supervisor(root / ".agent-hub", names, SupervisorConfig(launcher="claude", claude_cmd=str(wrapper), **cfg))
 
 
 def wait_procs(sup):
@@ -496,7 +496,7 @@ def test_launch_failure_returns_submission_to_queue(sup_env, monkeypatch):
     sid = publish(sup_env[0], tid, "v1\n")
     from agent_hub.supervisor import Supervisor, SupervisorConfig
 
-    sup = Supervisor(root / ".agent-hub", ["r"], SupervisorConfig(claude_cmd=str(root / "不存在的-claude")))
+    sup = Supervisor(root / ".agent-hub", ["r"], SupervisorConfig(launcher="claude", claude_cmd=str(root / "不存在的-claude")))
     sup.tick(0)
     assert board.get_submission(sid)["status"] == "queued"
     rt = board.list_runtime()["r"]

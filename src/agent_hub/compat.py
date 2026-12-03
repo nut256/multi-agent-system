@@ -1,0 +1,134 @@
+"""平台差异集中在这里：进程存活检查、进程组、结束进程树、停止请求，以及 WSL 检测（issue #13）。
+
+agent 的沙箱只在 Linux、macOS 和 WSL2 上可用，所以运行 agent 的命令（up / start）在原生 Windows 上会拒绝，
+改为在 WSL2 里运行；其余代码保持跨平台，至少不能在 Windows 上误伤进程。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+IS_WINDOWS = sys.platform == "win32"
+WSL_GUIDE = "README 的“在 Windows 上使用（WSL2）”一节"
+
+
+def pid_alive(pid: int) -> bool:
+    """进程是否存活。注意：Windows 上 os.kill(pid, 0) 会直接结束目标进程，不能用来检查。"""
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        return _windows_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION, STILL_ACTIVE = 0x1000, 259
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED：进程存在，只是没有权限查询
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def new_group_kwargs() -> dict[str, Any]:
+    """让子进程自成一组，之后能把它和它启动的所有进程一起结束。"""
+    if IS_WINDOWS:
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def request_stop(proc: subprocess.Popen[Any]) -> None:
+    """请求子进程自己收尾退出（POSIX：SIGTERM；Windows：CTRL_BREAK_EVENT，子进程需在新进程组里）。"""
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.CTRL_BREAK_EVENT if IS_WINDOWS else signal.SIGTERM)
+
+
+def terminate_group(proc: subprocess.Popen[Any]) -> None:
+    """请求整组进程退出（不等待）。"""
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        request_stop(proc)
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+def kill_tree(proc: subprocess.Popen[Any]) -> None:
+    """立即结束子进程及其启动的所有进程。"""
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def resolve_command(cmd: list[str]) -> list[str]:
+    """把命令名解析成完整路径。Windows 上 npx 实际是 npx.cmd，不经过 shell 直接启动时必须写出完整路径。"""
+    if not cmd:
+        return cmd
+    found = shutil.which(cmd[0])
+    return [found, *cmd[1:]] if found else list(cmd)
+
+
+# ---------------------------------------------------------------------- WSL
+
+def wsl_version(proc_version: Path = Path("/proc/version"), env: dict[str, str] | None = None) -> int | None:
+    """在 WSL 里返回 1 或 2，不在 WSL 里返回 None。"""
+    env = os.environ if env is None else env
+    try:
+        text = proc_version.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return None
+    if "microsoft" not in text:
+        return None
+    # WSL2 的内核版本里有 microsoft-standard-WSL2；WSL1 是 Microsoft（大写开头、没有 standard）
+    return 2 if "wsl2" in text or "microsoft-standard" in text or env.get("WSL_INTEROP") else 1
+
+
+def on_windows_drive(path: Path) -> bool:
+    """WSL 里的路径是否在 Windows 盘上（/mnt/c/...）。"""
+    parts = Path(path).resolve().parts
+    return len(parts) >= 3 and parts[1] == "mnt" and len(parts[2]) == 1 and parts[2].isalpha()
+
+
+def platform_problems(project: Path, proc_version: Path = Path("/proc/version")) -> tuple[str | None, list[str]]:
+    """运行 agent 之前检查平台。返回（不能运行的原因，提醒）。"""
+    if IS_WINDOWS:
+        return (f"agent 的沙箱在原生 Windows 上不可用，agent-hub 不会在没有沙箱的情况下运行 agent。"
+                f"请在 WSL2 里安装和运行 agent-hub（双击 Windows 快捷方式会自动这样做），见 {WSL_GUIDE}"), []
+    version = wsl_version(proc_version)
+    if version == 1:
+        return ("当前是 WSL1，Claude Code 的沙箱需要 WSL2。请运行 `wsl --set-version <发行版> 2` 升级后再试，"
+                f"见 {WSL_GUIDE}"), []
+    warnings = []
+    if version == 2 and on_windows_drive(project):
+        warnings.append(f"项目在 Windows 盘上（{project}）。WSL2 访问 Windows 盘较慢，agent 的文件操作和沙箱都会明显变慢；"
+                        "建议把项目放在 WSL 的 Linux 目录（例如 ~/code/）里。")
+    return None, warnings

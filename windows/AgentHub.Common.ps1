@@ -1,0 +1,114 @@
+﻿# agent-hub 的 Windows 脚本共用的函数（issue #13）。兼容 Windows PowerShell 5.1 和 PowerShell 7。
+# agent-hub 和 agent 都运行在 WSL2 里（Claude Code 的沙箱只在 WSL2 里可用），这里只负责在 Windows 一侧调用 WSL。
+
+Set-StrictMode -Version 2.0
+
+$script:AgentHubConfigDir = Join-Path $env:APPDATA 'agent-hub'
+$script:AgentHubConfigFile = Join-Path $script:AgentHubConfigDir 'config.json'
+$script:AgentHubInstallDir = Join-Path $env:LOCALAPPDATA 'agent-hub'
+
+function Get-AgentHubConfig {
+    $config = @{ distro = ''; lastProject = ''; port = 8780 }
+    if (Test-Path -LiteralPath $script:AgentHubConfigFile) {
+        $saved = Get-Content -LiteralPath $script:AgentHubConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($key in @('distro', 'lastProject', 'port')) {
+            if ($saved.PSObject.Properties.Name -contains $key -and $null -ne $saved.$key -and "$($saved.$key)" -ne '') {
+                $config[$key] = $saved.$key
+            }
+        }
+    }
+    return $config
+}
+
+function Save-AgentHubConfig([hashtable]$Config) {
+    New-Item -ItemType Directory -Force -Path $script:AgentHubConfigDir | Out-Null
+    $json = $Config | ConvertTo-Json
+    [System.IO.File]::WriteAllText($script:AgentHubConfigFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function ConvertTo-WslPath {
+    <#
+    把用户选的项目路径换成 WSL 里的路径。返回 @{ Path = Linux 路径; Distro = 路径里指定的发行版（没有则为空） }。
+    支持：Linux 路径（/home/...）、WSL 共享路径（\\wsl$\Ubuntu\... 或 \\wsl.localhost\Ubuntu\...）、
+    Windows 盘符路径（C:\... -> /mnt/c/...，假定 WSL 使用默认的 /mnt 挂载点）。
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $p = $Path.Trim().Trim('"')
+    if ($p.StartsWith('/')) {
+        return @{ Path = $p.TrimEnd('/'); Distro = '' }
+    }
+    if ($p -match '^\\\\(wsl\$|wsl\.localhost)\\([^\\]+)(\\.*)?$') {
+        $rest = $Matches[3]
+        if (-not $rest) { $rest = '\' }
+        $linux = ($rest -replace '\\', '/').TrimEnd('/')
+        if ($linux -eq '') { $linux = '/' }
+        return @{ Path = $linux; Distro = $Matches[2] }
+    }
+    if ($p -match '^([A-Za-z]):(\\.*)?$') {
+        $drive = $Matches[1].ToLower()
+        $rest = $Matches[2]
+        if (-not $rest) { $rest = '' }
+        $linux = ('/mnt/' + $drive + ($rest -replace '\\', '/')).TrimEnd('/')
+        return @{ Path = $linux; Distro = '' }
+    }
+    throw "无法识别的路径：$Path（请选择本地磁盘上的文件夹，或 \\wsl$\ 下的 WSL 文件夹）"
+}
+
+function Test-WindowsDrivePath([string]$LinuxPath) {
+    # WSL 访问 Windows 盘（/mnt/c/...）较慢，agent 的文件操作和沙箱都会明显变慢
+    return $LinuxPath -match '^/mnt/[a-zA-Z](/|$)'
+}
+
+function Invoke-Wsl {
+    <# 在 WSL 里运行命令并返回输出（按 UTF-8 解码）。 #>
+    param([string]$Distro, [string[]]$Arguments, [switch]$AllowFailure)
+    $argsList = @()
+    if ($Distro) { $argsList += @('-d', $Distro) }
+    $argsList += $Arguments
+    $previous = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $output = & wsl.exe @argsList 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        [Console]::OutputEncoding = $previous
+    }
+    $text = ($output | ForEach-Object { "$_" }) -join "`n"
+    if ($code -ne 0 -and -not $AllowFailure) {
+        throw "WSL 命令失败（退出码 $code）：wsl $($argsList -join ' ')`n$text"
+    }
+    return @{ Code = $code; Output = $text.Trim() }
+}
+
+function Test-WslInstalled {
+    return [bool](Get-Command wsl.exe -ErrorAction SilentlyContinue)
+}
+
+function Get-DefaultWslDistro {
+    $r = Invoke-Wsl -Distro '' -Arguments @('--', 'sh', '-c', 'printf %s "$WSL_DISTRO_NAME"') -AllowFailure
+    if ($r.Code -ne 0) { return '' }
+    return $r.Output
+}
+
+function Get-WslVersion([string]$Distro) {
+    <# 2：WSL2；1：WSL1；0：无法运行。 #>
+    $r = Invoke-Wsl -Distro $Distro -Arguments @('--', 'uname', '-r') -AllowFailure
+    if ($r.Code -ne 0) { return 0 }
+    if ($r.Output -match '(?i)microsoft-standard|wsl2') { return 2 }
+    return 1
+}
+
+function Test-DashboardUp([int]$Port) {
+    <# 看板是否在这个端口运行；在运行时返回它的数据库路径（用来判断是不是同一个项目），否则返回 $null。 #>
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri "http://127.0.0.1:$Port/api/overview"
+        $data = $resp.Content | ConvertFrom-Json
+        return [string]$data.db_path
+    } catch {
+        return $null
+    }
+}
+
+function Get-ProjectDbPath([string]$LinuxProject) {
+    return ($LinuxProject.TrimEnd('/') + '/.agent-hub/board.db')
+}

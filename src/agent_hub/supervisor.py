@@ -31,6 +31,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .acp_agents import CLAUDE_ACP_PACKAGE, read_launch, uses_claude
+from .compat import IS_WINDOWS, kill_tree, new_group_kwargs, pid_alive, request_stop, terminate_group
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import Role
 from .permissions import run_settings_path, settings_path, write_agent_settings, write_run_settings
@@ -38,6 +39,7 @@ from .submissions import SubmissionStore
 from .workspace import Workspace, worker_root
 
 PIDFILE = "supervisor.pid"
+STOPFILE = "supervisor.stop"  # agent-hub down 写入的停止请求：不依赖 POSIX 信号，Windows 上也能让守护进程正常收尾
 LOG_DIR = "logs"
 KEEP_LOGS = 50
 
@@ -165,14 +167,7 @@ def configured_names(hub_dir: Path) -> list[str]:
     return sorted(p.stem for p in (hub_dir / "mcp").glob("*.json"))
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+_pid_alive = pid_alive  # 跨平台：Windows 上不能用 os.kill(pid, 0) 检查（见 compat）
 
 
 def recover_review_runs(board: Board, hub_dir: Path, reviewers: list[str]) -> list[int]:
@@ -327,7 +322,7 @@ class Supervisor:
             try:
                 slot.proc = subprocess.Popen(
                     self.command(slot, run), cwd=cwd, stdin=subprocess.DEVNULL,
-                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                    stdout=log, stderr=subprocess.STDOUT, **new_group_kwargs(),
                 )
                 if run is not None:
                     self.board.set_run_process(run["run_id"], slot.proc.pid)
@@ -349,9 +344,9 @@ class Supervisor:
         try:
             if acp:
                 # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
-                slot.proc.send_signal(signal.SIGTERM)
+                request_stop(slot.proc)
             else:
-                os.killpg(slot.proc.pid, signal.SIGTERM)
+                terminate_group(slot.proc)
             slot.proc.wait(timeout=grace)
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
@@ -359,10 +354,7 @@ class Supervisor:
             if not acp:
                 return
         # ACP 运行器已结束或宽限期已到，再清理本轮进程组，避免遗留适配器或工具子进程。
-        try:
-            os.killpg(slot.proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_tree(slot.proc)
         slot.proc.wait()
 
     @staticmethod
@@ -545,11 +537,16 @@ class Supervisor:
             print(warning)
             self._notify_human(warning)
         pidfile.write_text(str(os.getpid()))
+        stopfile = self.hub_dir / STOPFILE
+        stopfile.unlink(missing_ok=True)  # 上一次留下的停止请求不算数
         try:
             for slot in self.slots.values():  # 清掉上一次守护进程留下的计数
                 self.board.set_runtime(slot.name, state="idle", pid=None, run_count=0, failures=0,
                                        detail="已托管，等待工作")
             while not self._stop.is_set():
+                if stopfile.exists():
+                    stopfile.unlink(missing_ok=True)
+                    break
                 self.tick()
                 self._stop.wait(self.config.poll_interval)
         finally:
@@ -577,7 +574,10 @@ class Supervisor:
 
 
 def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
-    """给正在运行的守护进程发 SIGTERM，等它退出。返回 pid；没有在运行则返回 None。"""
+    """请求正在运行的守护进程停止，等它退出。返回 pid；没有在运行则返回 None。
+
+    写入停止请求文件（各平台通用，守护进程每一轮检查）；POSIX 上再发 SIGTERM 让它立刻醒来。
+    """
     pidfile = hub_dir / PIDFILE
     if not pidfile.exists():
         return None
@@ -585,7 +585,9 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     if not pid or not _pid_alive(pid):
         pidfile.unlink(missing_ok=True)
         return None
-    os.kill(pid, signal.SIGTERM)
+    (hub_dir / STOPFILE).write_text(str(pid))
+    if not IS_WINDOWS:
+        os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)

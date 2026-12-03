@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import time
 from pathlib import Path
 
@@ -13,38 +12,27 @@ import pytest
 from agent_hub.board import Board, BoardError
 from agent_hub.cli import main as cli_main
 from agent_hub.supervisor import Supervisor, SupervisorConfig, stop_running
-
-FAKE = Path(__file__).with_name("fake_claude.py")
+from conftest import acp_calls, add_agents, mcp_arg
 
 
 @pytest.fixture
 def hub(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    wrapper = tmp_path / "claude-fake"
-    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {FAKE} \"$@\"\n", encoding="utf-8")
-    wrapper.chmod(0o755)
+    hub_dir = add_agents(tmp_path)
     calls = tmp_path / "calls.jsonl"
-    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(calls))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(calls))
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
-    return tmp_path / ".agent-hub", wrapper, calls
+    return hub_dir, None, calls
 
 
 def make(hub, names=None, **cfg) -> Supervisor:
-    hub_dir, wrapper, _ = hub
-    return Supervisor(hub_dir, names, SupervisorConfig(launcher="claude", claude_cmd=str(wrapper), **cfg))
+    return Supervisor(hub[0], names, SupervisorConfig(**cfg))
 
 
 def calls_for(calls: Path, name: str) -> int:
-    """假 claude 被以某个 agent 的身份调用了几次。"""
-    if not calls.exists():
-        return 0
-    count = 0
-    for line in calls.read_text().splitlines():
-        args = json.loads(line)["args"]
-        mcp = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["agent-hub"]["args"]
-        count += mcp[mcp.index("--name") + 1] == name
-    return count
+    """假 ACP agent 以某个 agent 的身份运行了几轮。"""
+    return sum(mcp_arg(r, "--name") == name for r in acp_calls(calls) if r.get("mcp"))
 
 
 def wait_done(sup: Supervisor, name: str, now: float, timeout: float = 10) -> None:
@@ -55,15 +43,15 @@ def wait_done(sup: Supervisor, name: str, now: float, timeout: float = 10) -> No
     sup.tick(now)
 
 
-def test_command_uses_cycle_mode_and_security_settings(hub):
+def test_command_runs_the_configured_agent_over_acp_in_cycle_mode(hub):
     sup = make(hub)
     cmd = sup.command(sup.slots["worker"])
-    assert cmd[1:3] == ["-p", cmd[2]] and "check_inbox" in cmd[2]
-    assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
-    assert cmd[cmd.index("--settings") + 1].endswith("claude/worker.json")
-    mcp = json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["agent-hub"]["args"]
-    assert mcp[-2:] == ["--mode", "cycle"]
-    assert "--strict-mcp-config" in cmd
+    assert cmd[1:3] == ["-m", "agent_hub.acp_runner"]  # 所有 agent 都经 ACP 运行
+    spec = json.loads(cmd[cmd.index("--spec") + 1])
+    assert spec["agent"]["command"] == sup.slots["worker"].launch["command"]
+    assert "check_inbox" in spec["prompt"] and spec["mcp"]["args"][-2:] == ["--mode", "cycle"]
+    assert spec["session_meta"] == {} and "require_mode" not in spec  # 通用 agent 没有任何专属配置
+    assert spec["cwd"].endswith("agents/worker")
 
 
 def test_launch_only_on_new_work(hub):
@@ -91,7 +79,7 @@ def test_launch_only_on_new_work(hub):
 
 def test_failure_backoff_and_pause(hub, monkeypatch):
     hub_dir, _, calls = hub
-    monkeypatch.setenv("FAKE_CLAUDE_EXIT", "3")
+    monkeypatch.setenv("FAKE_ACP_STOP", "refusal")  # 运行器以退出码 3 结束
     sup = make(hub, ["orchestrator"], backoff_base=10, max_failures=2)
     board = Board(hub_dir / "board.db")
     board.create_goal("x")
@@ -114,8 +102,9 @@ def test_failure_backoff_and_pause(hub, monkeypatch):
 
 def test_usage_limit_waits_for_reset_without_counting_failures(hub, monkeypatch):
     hub_dir, _, calls = hub
-    monkeypatch.setenv("FAKE_CLAUDE_EXIT", "1")
-    monkeypatch.setenv("FAKE_CLAUDE_OUTPUT", "You've hit your 5-hour limit · resets 2:30am (Asia/Tokyo)")
+    # agent 用公共键报告额度用完（任何 agent 都可以这样报告）
+    monkeypatch.setenv("FAKE_ACP_RATE_LIMIT", str(int(time.time()) + 3600))
+    monkeypatch.setenv("FAKE_ACP_LIMIT_KEY", "agent-hub/rateLimit")
     sup = make(hub, ["orchestrator"], max_failures=2)
     board = Board(hub_dir / "board.db")
     board.create_goal("x")
@@ -133,24 +122,32 @@ def test_usage_limit_waits_for_reset_without_counting_failures(hub, monkeypatch)
 
 
 def test_usage_limit_delay_parsing():
+    """结构化标记对所有 agent 有效；输出文字只由声明了的适配器识别。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
+    from agent_hub.adapters import GENERIC
+    from agent_hub.adapters.claude import ClaudeAdapter
     from agent_hub.supervisor import LIMIT_FALLBACK_S, usage_limit_delay
 
+    claude = ClaudeAdapter()
     tokyo = ZoneInfo("Asia/Tokyo")
     msg = "You've hit your 5-hour limit · resets 2:30am (Asia/Tokyo)"
-    assert usage_limit_delay(msg, datetime(2026, 12, 1, 0, 30, tzinfo=tokyo)) == 2 * 3600 + 60
-    assert usage_limit_delay(msg, datetime(2026, 12, 1, 3, 0, tzinfo=tokyo)) == (23 * 60 + 30) * 60 + 60  # 已过，算明天
+    assert usage_limit_delay(msg, datetime(2026, 12, 1, 0, 30, tzinfo=tokyo), adapter=claude) == 2 * 3600 + 60
+    assert usage_limit_delay(msg, datetime(2026, 12, 1, 3, 0, tzinfo=tokyo), adapter=claude) == (23 * 60 + 30) * 60 + 60
     assert usage_limit_delay("hit your weekly limit · resets 11pm (UTC)",
-                             datetime(2026, 12, 1, 22, 0, tzinfo=ZoneInfo("UTC"))) == 3600 + 60
-    assert usage_limit_delay("You've hit your limit") == LIMIT_FALLBACK_S
-    assert usage_limit_delay("Traceback: something broke") is None
+                             datetime(2026, 12, 1, 22, 0, tzinfo=ZoneInfo("UTC")), adapter=claude) == 3600 + 60
+    assert usage_limit_delay("You've hit your limit", adapter=claude) == LIMIT_FALLBACK_S
+    assert usage_limit_delay("Traceback: something broke", adapter=claude) is None
+    assert usage_limit_delay(msg, adapter=GENERIC) is None and usage_limit_delay(msg) is None
+    now = datetime(2026, 12, 1, tzinfo=ZoneInfo("UTC"))
+    assert usage_limit_delay(f"# agent-hub: usage-limit resets_at={int(now.timestamp()) + 600}", now) == 660
+    assert usage_limit_delay("# agent-hub: usage-limit resets_at=", adapter=GENERIC) == LIMIT_FALLBACK_S
 
 
 def test_timeout_kills_run(hub, monkeypatch):
     hub_dir, _, _ = hub
-    monkeypatch.setenv("FAKE_CLAUDE_SLEEP", "30")
+    monkeypatch.setenv("FAKE_ACP_SLEEP", "30")
     sup = make(hub, ["orchestrator"], run_timeout=5)
     board = Board(hub_dir / "board.db")
     board.create_goal("x")
@@ -189,12 +186,12 @@ def test_worker_submits_then_reviewer_wakes(hub, monkeypatch):
     board.create_task("orchestrator", g["id"], "t", "backend", "", ["ok"], assignee="worker")
     board.submit_plan(g["id"], "orchestrator")
     board.approve_plan(g["id"])
-    monkeypatch.setenv("FAKE_CLAUDE_ACTION", "submit_first")
+    monkeypatch.setenv("FAKE_ACP_ACTION", "submit_first")
     sup.tick(0)
+    monkeypatch.delenv("FAKE_ACP_ACTION")  # 只有这一轮 worker 带着动作启动
     assert sup.slots["reviewer"].proc is None and sup.slots["worker"].proc is not None
     wait_done(sup, "worker", 1)
-    monkeypatch.delenv("FAKE_CLAUDE_ACTION")
-    sup.tick(2)  # 任务已提交：reviewer 有新待办
+    sup.tick(2)  # 任务已提交：reviewer 领取并启动
     assert sup.slots["reviewer"].proc is not None
     wait_done(sup, "reviewer", 3)
     assert calls_for(calls, "reviewer") == 1
@@ -239,3 +236,13 @@ def test_run_forever_writes_pidfile_and_stops_cleanly(hub):
     assert not pidfile.exists()
     assert Board(hub_dir / "board.db").list_runtime()["worker"]["state"] == "stopped"
     assert stop_running(hub_dir) is None  # 没有在运行的守护进程
+
+
+def test_no_agents_means_an_idle_supervisor(tmp_path, monkeypatch):
+    """新项目没有接入任何 agent：守护进程不假定默认 agent，空转即可。"""
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+    sup = Supervisor(tmp_path / ".agent-hub")
+    assert sup.slots == {}
+    sup.tick(0)
+    sup.board.close()

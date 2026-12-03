@@ -17,6 +17,7 @@ from agent_hub.board import Board, BoardError
 from agent_hub.permissions import abs_rule, build_settings, load_policy
 from agent_hub.server import build_server
 from agent_hub.workspace import Workspace, WorkspaceError, worker_root
+from conftest import acp_calls, add_agents
 from test_server import data
 
 
@@ -172,13 +173,13 @@ def test_launch_oserror_is_a_per_agent_failure(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    hub = tmp_path / ".agent-hub"
-    sup = Supervisor(hub, ["orchestrator", "worker"], SupervisorConfig(launcher="claude", claude_cmd="true", max_failures=2, backoff_base=10))
+    hub = add_agents(tmp_path)
+    sup = Supervisor(hub, ["orchestrator", "worker"], SupervisorConfig(max_failures=2, backoff_base=10))
     real_popen = subprocess.Popen
 
     def fake_popen(cmd, *a, **kw):
-        if '"orchestrator"' in cmd[cmd.index("--mcp-config") + 1]:
-            raise FileNotFoundError(2, "No such file or directory", "claude")
+        if '"orchestrator"' in cmd[-1]:  # ACP 运行器的 spec 里带着实例名
+            raise FileNotFoundError(2, "No such file or directory", "agent")
         return real_popen(cmd, *a, **kw)
 
     monkeypatch.setattr("agent_hub.supervisor.subprocess.Popen", fake_popen)
@@ -221,11 +222,11 @@ def test_supervisor_uses_current_types_from_board(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    hub = tmp_path / ".agent-hub"
-    sup = Supervisor(hub, ["worker"], SupervisorConfig(launcher="claude", claude_cmd="true"))
+    hub = add_agents(tmp_path)
+    sup = Supervisor(hub, ["worker"], SupervisorConfig())
     Board(hub / "board.db").set_agent_types("worker", ["backend", "frontend", "docs"])
     cmd = sup.command(sup.slots["worker"])
-    args = json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["agent-hub"]["args"]
+    args = json.loads(cmd[cmd.index("--spec") + 1])["mcp"]["args"]
     assert args[args.index("--types") + 1] == "backend,frontend,docs"
 
 
@@ -380,21 +381,16 @@ def test_reassigned_task_workspace_moves_via_mcp(repo):
 
 
 def test_supervisor_launches_worker_from_own_dir(tmp_path, monkeypatch):
-    import sys
-
     from agent_hub.cli import main as cli_main
     from agent_hub.supervisor import Supervisor, SupervisorConfig
 
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    hub = tmp_path / ".agent-hub"
-    fake = Path(__file__).with_name("fake_claude.py")
-    wrapper = tmp_path / "claude-fake"
-    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake} \"$@\"\n", encoding="utf-8")
-    wrapper.chmod(0o755)
+    hub = add_agents(tmp_path)
     calls = tmp_path / "calls.jsonl"
-    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(calls))
-    sup = Supervisor(hub, ["worker", "orchestrator"], SupervisorConfig(launcher="claude", claude_cmd=str(wrapper)))
+    monkeypatch.setenv("FAKE_ACP_LOG", str(calls))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
+    sup = Supervisor(hub, ["worker", "orchestrator"], SupervisorConfig())
     b = Board(hub / "board.db")
     gid = b.create_goal("x")["id"]
     b.create_task("orchestrator", gid, "t", "backend", "", ["ok"], assignee="worker")
@@ -403,9 +399,10 @@ def test_supervisor_launches_worker_from_own_dir(tmp_path, monkeypatch):
     sup.tick(0)
     for s in sup.slots.values():
         if s.proc:
-            s.proc.wait(5)
-    cwds = [json.loads(l)["cwd"] for l in calls.read_text().splitlines()]
-    assert str(worker_root(tmp_path, "worker")) in cwds
+            s.proc.wait(30)
+    records = acp_calls(calls)
+    assert str(worker_root(tmp_path, "worker")) in [r["process_cwd"] for r in records]  # 进程和会话都从自己的目录开始
+    assert str(worker_root(tmp_path, "worker")) in [r["cwd"] for r in records]
 
 
 # ======================================================================

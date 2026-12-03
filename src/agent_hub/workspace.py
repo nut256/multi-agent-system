@@ -1,6 +1,6 @@
 """任务工作区：由 agent-hub 代替 agent 执行 git 写操作。
 
-agent 运行在 Claude Code 的沙箱里，沙箱会把 .git 设为只读（worktree 的元数据目录
+agent 运行在沙箱里，沙箱会把 .git 设为只读（worktree 的元数据目录
 .git/worktrees 无法放开），所以 agent 不能自己 commit 或 merge。MCP 服务运行在沙箱外，
 由它负责：为任务建 worktree、提交改动、把主分支同步进任务分支、把任务分支合并回主分支。
 
@@ -20,7 +20,7 @@ from .board import BoardError
 def set_tree_writable(root: Path, writable: bool) -> None:
     """打开或去掉目录树里所有文件和目录的写权限（符号链接不动）。
 
-    代码快照导出后设为只读：Claude agent 有沙箱限制写入，但 generic（无沙箱）agent 没有，
+    代码快照导出后设为只读：有沙箱的 agent 由沙箱限制写入，无沙箱运行的 agent 没有，
     只读权限至少能防止误写快照（真机验证里快照是 0644/0775，任何 agent 都能改）。
     """
     import os
@@ -226,7 +226,6 @@ class Workspace:
         先导出到临时目录再改名，中途失败不会留下半成品。
         """
         import io
-        import shutil
         import tarfile
 
         if not self._commit_exists(sha):

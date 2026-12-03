@@ -20,7 +20,7 @@ from agent_hub.server import build_server
 from agent_hub.submissions import SubmissionStore
 from agent_hub.supervisor import recover_review_runs
 from agent_hub.workspace import Workspace
-from conftest import FakeClock
+from conftest import FakeClock, acp_calls, add_agents, mcp_arg
 from test_server import data
 
 
@@ -437,31 +437,28 @@ def sup_env(env, monkeypatch, tmp_path):
 
     root, board, ws, store, clock = env
     monkeypatch.chdir(root)
-    cli_main(["init", "--no-agents"])
-    for name, role, types in (("boss", "orchestrator", ""), ("w", "worker", "backend"), ("r", "reviewer", ""),
-                              ("r2", "reviewer", "")):
-        args = ["add-agent", name, "--role", role] + (["--types", types] if types else [])
-        cli_main(args)
-    fake = Path(__file__).with_name("fake_claude.py")
-    wrapper = tmp_path / "claude-fake"
-    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {fake} \"$@\"\n", encoding="utf-8")
-    wrapper.chmod(0o755)
+    monkeypatch.setenv("AGENT_HUB_CLAUDE", sys.executable)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
+    cli_main(["init"])
+    # 用 Claude Code 适配器的实例：验证按每次验收运行生成的 agent 专属配置（启动命令是假的 ACP agent）
+    add_agents(root, (("boss", "orchestrator", ""), ("w", "worker", "backend"), ("r", "reviewer", ""),
+                      ("r2", "reviewer", "")), agent="claude-acp")
     calls = tmp_path / "calls.jsonl"
-    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(calls))
-    return env, wrapper, calls
+    monkeypatch.setenv("FAKE_ACP_LOG", str(calls))
+    return env, None, calls
 
 
 def make_sup(sup_env, names, **cfg):
     from agent_hub.supervisor import Supervisor, SupervisorConfig
 
-    (root, board, ws, store, clock), wrapper, _ = sup_env
-    return Supervisor(root / ".agent-hub", names, SupervisorConfig(launcher="claude", claude_cmd=str(wrapper), **cfg))
+    (root, board, ws, store, clock), _, _ = sup_env
+    return Supervisor(root / ".agent-hub", names, SupervisorConfig(**cfg))
 
 
 def wait_procs(sup):
     for s in sup.slots.values():
         if s.proc is not None:
-            s.proc.wait(10)
+            s.proc.wait(30)
 
 
 def test_supervisor_claims_before_launch_with_exact_paths(sup_env):
@@ -479,12 +476,11 @@ def test_supervisor_claims_before_launch_with_exact_paths(sup_env):
     fs = settings["sandbox"]["filesystem"]
     assert fs["allowWrite"] == [str(run_dir)] and not any("*" in p for p in fs["allowWrite"] + fs["denyWrite"])
     wait_procs(sup)
-    call = json.loads(calls.read_text().splitlines()[-1])
-    assert call["cwd"] == str(run_dir)
-    mcp_args = json.loads(call["args"][call["args"].index("--mcp-config") + 1])["mcpServers"]["agent-hub"]["args"]
-    assert mcp_args[mcp_args.index("--run-id") + 1] == str(run["run_id"])
-    assert call["args"][call["args"].index("--settings") + 1] == str(settings_file)
-    sup.tick(1)  # 假 claude 没提交结果就退出：撤销领取，退回队列
+    call = acp_calls(calls)[-1]
+    assert call["cwd"] == str(run_dir) and call["process_cwd"] == str(run_dir)
+    assert mcp_arg(call, "--run-id") == str(run["run_id"])
+    assert call["meta"]["claudeCode"]["options"]["settings"] == str(settings_file)
+    sup.tick(1)  # 假 agent 没提交结果就结束：撤销领取，退回队列
     assert board.get_submission(sid)["status"] == "queued"
     assert board.get_run(run["run_id"])["status"] == "abandoned"
     assert not settings_file.exists()  # 本次运行的配置已清理
@@ -495,9 +491,11 @@ def test_launch_failure_returns_submission_to_queue(sup_env, monkeypatch):
     (root, board, ws, store, clock), wrapper, calls = sup_env
     tid = new_task(board)
     sid = publish(sup_env[0], tid, "v1\n")
-    from agent_hub.supervisor import Supervisor, SupervisorConfig
+    def fail(*a, **k):
+        raise FileNotFoundError(2, "No such file or directory", "agent")
 
-    sup = Supervisor(root / ".agent-hub", ["r"], SupervisorConfig(launcher="claude", claude_cmd=str(root / "不存在的-claude")))
+    monkeypatch.setattr("agent_hub.supervisor.subprocess.Popen", fail)
+    sup = make_sup(sup_env, ["r"])
     sup.tick(0)
     assert board.get_submission(sid)["status"] == "queued"
     rt = board.list_runtime()["r"]

@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent_hub import compat
+from conftest import add_agents
 from agent_hub.compat import (kill_tree, new_group_kwargs, on_windows_drive, pid_alive, platform_problems, resolve_command,
                               wsl_version)
 
@@ -110,8 +111,8 @@ def test_stop_file_stops_supervisor(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    hub = tmp_path / ".agent-hub"
-    sup = Supervisor(hub, None, SupervisorConfig(launcher="claude", claude_cmd="claude", poll_interval=0.1))
+    hub = add_agents(tmp_path)
+    sup = Supervisor(hub, None, SupervisorConfig(poll_interval=0.1))
     (hub / STOPFILE).write_text("old")  # 上一次留下的停止请求不算数
     th = threading.Thread(target=sup.run_forever, daemon=True)
     th.start()
@@ -127,11 +128,14 @@ def test_stop_file_stops_supervisor(tmp_path, monkeypatch):
 
 
 def test_up_and_start_refuse_without_sandbox(tmp_path, monkeypatch):
+    """需要沙箱的实例（这里是 Claude Code 适配器的实例）在没有沙箱的平台上拒绝运行。"""
     import agent_hub.cli as cli
 
     monkeypatch.chdir(tmp_path)
     cli.main(["init"])
-    monkeypatch.setattr(cli, "platform_problems", lambda project: ("原生 Windows 上没有沙箱", []))
+    add_agents(tmp_path, agent="claude-acp")
+    monkeypatch.setattr(cli, "platform_problems",
+                        lambda project, **kw: (None, []) if kw.get("require_sandbox") is False else ("原生 Windows 上没有沙箱", []))
     with pytest.raises(SystemExit, match="没有沙箱"):
         cli.main(["up"])
     with pytest.raises(SystemExit, match="没有沙箱"):
@@ -166,35 +170,36 @@ def fake_bin(tmp_path: Path, monkeypatch, **commands: str) -> None:
 
 
 NO_CLAUDE = {"claude": None, "npx": None, "node": None, "bwrap": None, "socat": None}
+CLAUDE_ADAPTER = "npx -y @agentclientprotocol/claude-agent-acp@0.114.0"
 
 
 @pytest.mark.skipif(compat.IS_WINDOWS, reason="假的命令用 shell 脚本实现")
-def test_doctor_does_not_require_claude_before_agents_are_configured(tmp_path, monkeypatch, capsys):
-    """安装脚本在家目录里运行 doctor：还没有配置 agent，没装 Claude Code 只提醒，不算失败。"""
+def test_doctor_before_any_agent_is_connected(tmp_path, monkeypatch, capsys):
+    """安装脚本在家目录里运行 doctor：没有接入任何 agent，不检查任何具体 agent，也不要求沙箱依赖。"""
     import agent_hub.cli as cli
 
     fake_bin(tmp_path, monkeypatch, **NO_CLAUDE)
     monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
-    cli.main(["doctor", str(tmp_path / "home")])
+    cli.main(["doctor", str(tmp_path / "home"), "--check"])
     out = capsys.readouterr().out
-    assert "! Claude Code：没有找到" in out and "只接入其他 agent 时可以不装" in out
-    assert "! bubblewrap" in out and "环境检查通过" in out
+    assert "还没有接入 agent" in out and "agents scan --check" in out and "环境检查通过" in out
+    assert "Claude" not in out and "Node.js" not in out and "bubblewrap" not in out
 
 
 @pytest.mark.skipif(compat.IS_WINDOWS, reason="假的命令用 shell 脚本实现")
-def test_doctor_without_claude_for_non_claude_agents(tmp_path, monkeypatch, capsys):
-    """项目里的 agent 都不是 Claude Code（例如真机验证里的 DeepSeek Harness）：不需要 Claude Code，也不检查它的登录。"""
+def test_doctor_checks_what_each_connected_agent_needs(tmp_path, monkeypatch, capsys):
+    """只检查项目里实际接入的 agent：通用 agent 只看启动命令和登录；需要额外条件的由适配器声明。"""
     import agent_hub.acp_runner as runner
     import agent_hub.cli as cli
 
     proj = tmp_path / "proj"
     cli.main(["init", str(proj)])
-    hub = proj / ".agent-hub"
-    for name, _ in cli.configured_agents(hub):
-        launch = hub / "launch" / f"{name}.json"
-        launch.parent.mkdir(exist_ok=True)
-        launch.write_text(json.dumps({"agent": "dsh", "name": "DSH", "command": ["dsh", "--profile", "acp"],
-                                      "env": {}, "profile": "generic", "sandbox": False}), encoding="utf-8")
+    add_agents(proj, agents=(("lead", "orchestrator", ""), ("dev", "worker", "backend")))
+    for name in ("lead", "dev"):  # 换成一个本机命令（例如真机验证里的 DeepSeek Harness）
+        path = proj / ".agent-hub" / "launch" / f"{name}.json"
+        launch = json.loads(path.read_text(encoding="utf-8"))
+        launch.update(agent="dsh", name="DSH", command=["dsh", "--profile", "acp"])
+        path.write_text(json.dumps(launch), encoding="utf-8")
     fake_bin(tmp_path, monkeypatch, dsh="exit 0", **NO_CLAUDE)
     monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     probed = []
@@ -202,28 +207,34 @@ def test_doctor_without_claude_for_non_claude_agents(tmp_path, monkeypatch, caps
     capsys.readouterr()
     cli.main(["doctor", str(proj), "--check"])
     out = capsys.readouterr().out
-    assert "! Claude Code：没有找到（项目里的 agent 都不使用 Claude Code，不需要）" in out
-    assert "Claude Code 登录" not in out and "环境检查通过" in out
-    assert len(probed) == 3 and all(args[0][0] == "dsh" and args[2] == {} for args in probed)
+    assert "✓ lead 启动命令" in out and "✓ dev 登录：可以使用" in out and "环境检查通过" in out
+    assert "Claude" not in out and "bubblewrap" not in out  # 不要求任何其他 agent 的东西
+    assert len(probed) == 2 and all(args[0][0] == "dsh" and args[2] == {} for args in probed)
 
-    # 只要有一个 agent 改回 Claude Code，就必须安装
-    next(iter((hub / "launch").glob("*.json"))).unlink()
-    with pytest.raises(SystemExit, match="Claude Code"):
+    # 接入一个需要 Claude Code 的实例：只有它的条件被检查
+    monkeypatch.setenv("AGENT_HUB_CLAUDE", "claude")
+    cli.main(["--db", str(proj / ".agent-hub" / "board.db"), "add-agent", "qa", "--role", "reviewer",
+              "--agent", "claude-acp", "--command", CLAUDE_ADAPTER])
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match="qa 启动命令"):
         cli.main(["doctor", str(proj)])
-    assert "✗ Claude Code：没有找到（项目里有使用 Claude Code 的 agent）" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "✗ qa Claude Code：没有找到 claude" in out and "✗ bubblewrap" in out  # 它需要的沙箱依赖也要检查
 
 
 @pytest.mark.skipif(compat.IS_WINDOWS, reason="假的 node 命令用 shell 脚本实现")
 @pytest.mark.parametrize("version, ok", [("18.19.1", False), ("22.4.0", True), ("24.1.0", True)])
 def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
-    """Claude Code 的 ACP 适配器要求 Node.js 22 以上（#25）；旧版本时也不去确认登录。"""
+    """Claude Code 的 ACP 适配器要求 Node.js 22 以上（#25），由它的适配器声明；版本不够时不去确认登录。"""
     import agent_hub.acp_runner as runner
     import agent_hub.cli as cli
 
     proj = tmp_path / "proj"
-    cli.main(["init", str(proj)])  # 默认的 agent 使用 Claude Code
+    cli.main(["init", str(proj)])
+    cli.main(["--db", str(proj / ".agent-hub" / "board.db"), "add-agent", "lead", "--role", "orchestrator",
+              "--agent", "claude-acp", "--command", CLAUDE_ADAPTER])
     fake_bin(tmp_path, monkeypatch, node=f"echo {version}")
-    monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
+    monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     probed = []
     monkeypatch.setattr(runner, "probe", lambda *a, **k: probed.append(a) or "可以使用")
     if ok:
@@ -232,5 +243,5 @@ def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
         with pytest.raises(SystemExit, match="Node.js 版本"):
             cli.main(["doctor", str(proj), "--check"])
     out = capsys.readouterr().out
-    assert f"{'✓' if ok else '✗'} Node.js 版本：{version}" in out
+    assert f"{'✓' if ok else '✗'} lead Node.js 版本：{version}" in out
     assert bool(probed) == ok  # 版本不够时不启动适配器

@@ -50,7 +50,7 @@ install_node() (
 if ! grep -qi microsoft /proc/version 2>/dev/null; then
     echo "提示：当前不是 WSL，这个脚本主要给 WSL2 使用，也可以在普通 Linux 上安装。"
 elif ! uname -r | grep -qiE 'microsoft-standard|wsl2'; then
-    echo "当前是 WSL1，Claude Code 的沙箱需要 WSL2。请在 Windows 的 PowerShell 里运行：wsl --set-version <发行版> 2"
+    echo "当前是 WSL1，agent 的沙箱需要 WSL2。请在 Windows 的 PowerShell 里运行：wsl --set-version <发行版> 2"
     exit 1
 fi
 
@@ -67,9 +67,11 @@ need=()
 command -v git >/dev/null || need+=(git)
 command -v python3 >/dev/null || need+=(python3)
 python3 -c 'import venv, ensurepip' 2>/dev/null || need+=(python3-venv)
-if ask "是否安装 Claude Code 的沙箱依赖（只用其他 agent 可以跳过）？"; then
-    command -v bwrap >/dev/null || need+=(bubblewrap)
-    command -v socat >/dev/null || need+=(socat)
+if ! command -v bwrap >/dev/null || ! command -v socat >/dev/null; then
+    if ask "安装 agent 沙箱需要的 bubblewrap 和 socat 吗（不需要沙箱的 agent 可以跳过）？"; then
+        command -v bwrap >/dev/null || need+=(bubblewrap)
+        command -v socat >/dev/null || need+=(socat)
+    fi
 fi
 if ! node_ready; then
     command -v curl >/dev/null || need+=(curl)
@@ -94,7 +96,7 @@ if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)';
     echo "需要 Python 3.11 以上（当前 $(python3 --version)）。建议使用 Ubuntu 24.04 或更新的发行版。"; exit 1
 fi
 
-say "检查 Node.js（Claude ACP 适配器需要 22 以上）"
+say "检查 Node.js（以 npx 方式启动的 agent 需要 22 以上）"
 if ! node_ready; then
     echo "当前 Node.js：$(node --version 2>/dev/null || echo 未安装)，npx：$(command -v npx || echo 未安装)"
     if ask "现在从 nodejs.org 下载并校验 Node.js 22，安装到用户目录吗？"; then
@@ -105,7 +107,7 @@ if ! node_ready; then
             echo "Node.js 或 npx 仍不满足要求，安装未完成。"; exit 1
         fi
     else
-        echo "跳过 Node.js。使用 Claude Code（默认的 agent）或以 npx 方式启动的 agent 时需要 Node.js 22 以上。"
+        echo "跳过 Node.js。以 npx 方式启动的 agent（例如一些 ACP 适配器）需要 Node.js 22 以上。"
     fi
 fi
 
@@ -116,21 +118,10 @@ python3 -m venv "$VENV"
 ln -sf "$VENV/bin/agent-hub" "$HOME/.local/bin/agent-hub"
 echo "已安装：$(agent-hub --version)"
 
-if ! command -v claude >/dev/null; then
-    say "安装 Claude Code"
-    echo "Claude Code 是默认的 agent，也是目前唯一能由 agent-hub 配置沙箱的 agent；只接入其他 agent 时可以不装。"
-    if ask "WSL 里还没有 Claude Code，现在用官方安装脚本安装吗？"; then
-        curl -fsSL https://claude.ai/install.sh | bash
-        export PATH="$HOME/.local/bin:$PATH"
-    else
-        echo "已跳过。以后要用 Claude Code 时，在 WSL 里安装并登录即可。"
-    fi
-fi
-
 say "环境检查"
 cd "$HOME"
 agent-hub doctor || true
-if command -v claude >/dev/null; then
-    echo
-    echo "如果还没有登录 Claude Code，请在 WSL 里运行 claude，然后执行 /login。"
-fi
+echo
+echo "agent-hub 不预装任何 agent。在 WSL 里安装并登录你要用的 agent 后，到项目目录运行："
+echo "  agent-hub agents scan --check   # 查看本机可接入的 agent 和登录状态"
+echo "  agent-hub add-agent <名字> --role <角色> --agent <ID>"

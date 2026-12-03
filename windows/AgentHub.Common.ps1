@@ -1,5 +1,5 @@
 ﻿# agent-hub 的 Windows 脚本共用的函数（issue #13）。兼容 Windows PowerShell 5.1 和 PowerShell 7。
-# agent-hub 和 agent 都运行在 WSL2 里（Claude Code 的沙箱只在 WSL2 里可用），这里只负责在 Windows 一侧调用 WSL。
+# agent-hub 和 agent 都运行在 WSL2 里（agent 的沙箱只在 WSL2 里可用），这里只负责在 Windows 一侧调用 WSL。
 
 Set-StrictMode -Version 2.0
 

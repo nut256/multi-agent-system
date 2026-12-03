@@ -1,11 +1,12 @@
-"""agent 安全配置的生成。"""
+"""Claude Code 适配器使用的安全配置（settings 文件）。issue #30 第 2 步换成统一沙箱后会改写。"""
 
 from __future__ import annotations
 
 import json
 
 from agent_hub.cli import main as cli_main
-from agent_hub.permissions import abs_rule, build_settings, load_policy, start_command
+from agent_hub.permissions import abs_rule, build_settings, load_policy
+from conftest import FAKE_ACP_COMMAND, add_agents
 
 
 def rules(settings):
@@ -81,33 +82,24 @@ def test_policy_customization(tmp_path):
     assert "sandbox" not in build_settings("worker", tmp_path, hub, load_policy(hub))
 
 
-def test_start_command_order(tmp_path):
-    cmd = start_command(tmp_path / ".agent-hub", "worker", "开始")
-    assert cmd[:2] == ["claude", "开始"]  # 提示词必须在 --mcp-config 前面
-    assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
-    assert "--strict-mcp-config" in cmd
-    assert cmd[cmd.index("--settings") + 1].endswith("claude/worker.json")
-
-
-def test_cli_init_policy_apply_and_start(tmp_path, capsys, monkeypatch):
+def test_policy_apply_only_touches_agents_whose_adapter_uses_it(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
     hub = tmp_path / ".agent-hub"
-    for name in ("orchestrator", "reviewer", "worker"):
-        assert (hub / "claude" / f"{name}.json").exists()
-        assert (hub / "mcp" / f"{name}.json").exists()
-    assert "agent-hub start worker" in capsys.readouterr().out
-
+    assert not (hub / "claude").exists()  # init 不接入任何 agent，也不生成任何 agent 专属配置
+    add_agents(tmp_path, agent="claude-acp")  # 三个 Claude Code 实例（启动命令换成假 agent）
+    add_agents(tmp_path, agents=(("other", "worker", "backend"),))  # 一个通用 agent
     policy = json.loads((hub / "policy.json").read_text(encoding="utf-8"))
     policy["roles"]["worker"]["allow"] = ["Bash(make *)"]
     (hub / "policy.json").write_text(json.dumps(policy), encoding="utf-8")
+    capsys.readouterr()
     cli_main(["policy", "apply"])
+    assert "3 个 agent" in capsys.readouterr().out
     worker = json.loads((hub / "claude" / "worker.json").read_text(encoding="utf-8"))
     assert "Bash(make *)" in worker["permissions"]["allow"]
+    assert not (hub / "claude" / "other.json").exists()
 
-    cli_main(["add-agent", "be-2", "--role", "worker", "--types", "backend"])
-    assert (hub / "claude" / "be-2.json").exists()
-    capsys.readouterr()
-    cli_main(["start", "be-2", "--print"])
-    out = capsys.readouterr().out
-    assert out.startswith("claude ") and "--permission-mode dontAsk" in out and "be-2.json" in out
+    # 实例改用其他 agent 时，清理原来的 agent 专属配置
+    cli_main(["add-agent", "worker", "--role", "worker", "--types", "backend", "--command", FAKE_ACP_COMMAND,
+              "--allow-unsandboxed"])
+    assert not (hub / "claude" / "worker.json").exists()

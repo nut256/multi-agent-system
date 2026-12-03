@@ -1,13 +1,12 @@
 """本机可接入的 ACP agent：读取 ACP 官方 agent 清单、检测本机状态、决定启动方式（issue #14 第 2 步）。
 
-- 候选清单：ACP 官方清单 registry.json，缓存在 ~/.cache/agent-hub/；联网失败时用缓存，
-  连缓存也没有时至少认得 Claude Code。
+- 候选清单：ACP 官方清单 registry.json，缓存在 ~/.cache/agent-hub/；联网失败时用缓存。
 - 检测（参考 vibe-kanban）：命令是否在 PATH 上、是否有登录或配置文件。这些只是线索，
   最终是否已登录以 ACP 握手为准（agent-hub agents scan --check）。
-- 启动方式：Claude Code 沿用 agent-hub 锁定版本的适配器和沙箱配置；原生支持 ACP 的 agent
-  优先用本机已安装的命令，没装时用清单里锁定版本的 npx / uvx 包；只有二进制下载的 agent
-  需要用户先自己安装（agent-hub 不替用户下载执行文件）。
-- 每个 agent 的启动方式记在 .agent-hub/launch/<名字>.json；没有这个文件的 agent 用默认的 Claude Code。
+- 启动方式：原生支持 ACP 的 agent 优先用本机已安装的命令，没装时用清单里锁定版本的 npx / uvx 包；
+  只有二进制下载的 agent 需要用户先自己安装（agent-hub 不替用户下载执行文件）。
+  需要特殊处理的 agent 由适配器决定启动方式（见 adapters/）。
+- 每个实例的启动方式记在 .agent-hub/launch/<名字>.json，每个实例都必须有；核心代码不假定任何默认 agent。
 """
 
 from __future__ import annotations
@@ -23,19 +22,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .adapters import adapter_for_id
+
 REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
-CLAUDE_ID = "claude-acp"
-# Claude Code 的 ACP 适配器：agent-hub 测过的锁定版本（可能比清单里的最新版本旧，升级前要实测）
-CLAUDE_ACP_VERSION = "0.114.0"
-CLAUDE_ACP_PACKAGE = f"@agentclientprotocol/claude-agent-acp@{CLAUDE_ACP_VERSION}"
 LAUNCH_DIR = "launch"
-PROFILE_CLAUDE = "claude"  # agent-hub 生成的 Claude Code 沙箱和权限配置会交给它
-PROFILE_GENERIC = "generic"  # 没有 agent-hub 能配置的沙箱
 
 # 常见 agent 的本机线索：命令名、登录或配置文件；native=True 表示清单里的 npx 包就是 agent 本身，
 # 本机装了同名命令时可以直接用它加上清单里的参数启动（适配器类条目不能这样做）
 KNOWN: dict[str, dict[str, Any]] = {
-    CLAUDE_ID: {"exe": ["claude"], "auth": ["~/.claude/.credentials.json", "~/.claude.json"], "native": False},
+    "claude-acp": {"exe": ["claude"], "auth": ["~/.claude/.credentials.json", "~/.claude.json"], "native": False},
     "codex-acp": {"exe": ["codex"], "auth": ["$CODEX_HOME/auth.json", "~/.codex/auth.json"], "native": False},
     "gemini": {"exe": ["gemini"], "auth": ["~/.gemini/oauth_creds.json", "~/.gemini/settings.json"], "native": True},
     "qwen-code": {"exe": ["qwen"], "auth": ["~/.qwen/oauth_creds.json", "~/.qwen/settings.json"], "native": True},
@@ -53,12 +48,6 @@ KNOWN: dict[str, dict[str, Any]] = {
 }
 HIDDEN = {"opencode-v2"}  # 清单里重复的旧 ID
 
-# 联网失败且没有缓存时的最小清单
-FALLBACK = {"version": "1.0.0", "agents": [{
-    "id": CLAUDE_ID, "name": "Claude Agent", "version": CLAUDE_ACP_VERSION,
-    "description": "ACP wrapper for Anthropic's Claude",
-    "distribution": {"npx": {"package": CLAUDE_ACP_PACKAGE}},
-}]}
 
 
 def platform_key() -> str:
@@ -114,7 +103,8 @@ def load_registry(refresh: bool = False, max_age: float = 24 * 3600, timeout: fl
     except (OSError, ValueError) as e:
         if cached is not None:
             return Registry(cached["agents"], f"缓存（{_mtime(cache)}）", f"联网获取失败，使用缓存：{e}")
-        return Registry(FALLBACK["agents"], "内置", f"联网获取失败，也没有缓存，只列出 Claude Code：{e}")
+        return Registry([], "无", f"联网获取失败，也没有缓存：{e}。可以用 AGENT_HUB_ACP_REGISTRY 指定本地清单，"
+                                  "或用 add-agent --command 直接接入")
 
 
 def _mtime(p: Path) -> str:
@@ -142,7 +132,6 @@ class Candidate:
     env: dict[str, str] = field(default_factory=dict)
     via: str = ""  # 启动方式说明
     problem: str = ""  # 无法启动的原因
-    profile: str = PROFILE_GENERIC
     check: str = ""  # --check 的结果
 
     @property
@@ -155,7 +144,8 @@ class Candidate:
 
     @property
     def sandboxed(self) -> bool:
-        return self.profile == PROFILE_CLAUDE
+        """agent-hub 能为它配置沙箱（目前只有自带沙箱、由适配器生成配置的 agent；第 2 步统一提供沙箱）。"""
+        return adapter_for_id(self.id).native_sandbox
 
     def status(self) -> str:
         if self.installed and self.auth_hint:
@@ -197,15 +187,7 @@ def detect(entry: dict[str, Any], which=shutil.which) -> Candidate:
             c.auth_hint = str(p)
             break
 
-    if aid == CLAUDE_ID:
-        c.profile = PROFILE_CLAUDE
-        if not c.installed:
-            c.problem = "需要先安装并登录 Claude Code（claude 命令）"
-        elif not which("npx"):
-            c.problem = "需要 Node.js（npx）来运行 Claude Code 的 ACP 适配器"
-        else:
-            c.command = ["npx", "-y", CLAUDE_ACP_PACKAGE]
-            c.via = f"npx {CLAUDE_ACP_PACKAGE}（agent-hub 锁定版本）"
+    if adapter_for_id(aid).resolve(entry, c, which):
         return c
 
     npx, uvx = dist.get("npx"), dist.get("uvx")
@@ -249,7 +231,11 @@ def find(registry: Registry, agent_id: str, which=shutil.which) -> Candidate:
     raise KeyError(agent_id)
 
 
-# ---------------------------------------------------------------------- 每个 agent 的启动方式
+# ---------------------------------------------------------------------- 每个实例的启动方式
+
+class LaunchMissing(Exception):
+    """实例没有启动配置。"""
+
 
 def launch_path(hub_dir: Path, name: str) -> Path:
     return hub_dir / LAUNCH_DIR / f"{name}.json"
@@ -259,16 +245,15 @@ def write_launch(hub_dir: Path, name: str, c: Candidate) -> Path:
     path = launch_path(hub_dir, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {"agent": c.id, "name": c.name, "version": c.version, "command": c.command, "env": c.env,
-            "profile": c.profile, "sandbox": c.sandboxed, "via": c.via}
+            "sandbox": c.sandboxed, "via": c.via}
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 
-def read_launch(hub_dir: Path, name: str) -> dict[str, Any] | None:
-    """读取 agent 的启动方式；没有文件时返回 None（使用默认的 Claude Code）。"""
+def read_launch(hub_dir: Path, name: str) -> dict[str, Any]:
     path = launch_path(hub_dir, name)
     if not path.exists():
-        return None
+        raise LaunchMissing(f"{name} 没有启动配置（{path}）。用 agent-hub add-agent {name} --agent <ID> 重新接入")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -276,13 +261,25 @@ def remove_launch(hub_dir: Path, name: str) -> None:
     launch_path(hub_dir, name).unlink(missing_ok=True)
 
 
-def uses_claude(launch: dict[str, Any] | None) -> bool:
-    return launch is None or launch.get("profile") == PROFILE_CLAUDE
+def migrate_legacy_launches(hub_dir: Path) -> list[str]:
+    """旧项目：没有启动配置的实例当时都是 Claude Code（以前的默认值），补写一份明确的配置。
+
+    只在这里认这个旧默认值；补写之后，核心代码只按启动配置运行。返回补写了配置的实例。
+    """
+    from .adapters.claude import legacy_launch
+
+    migrated = []
+    for cfg in sorted((hub_dir / "mcp").glob("*.json")):
+        path = launch_path(hub_dir, cfg.stem)
+        if path.exists():
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(legacy_launch(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        migrated.append(cfg.stem)
+    return migrated
 
 
-def describe(launch: dict[str, Any] | None) -> str:
-    if launch is None:
-        return "Claude Code"
+def describe(launch: dict[str, Any]) -> str:
     return f"{launch.get('name', launch.get('agent'))}{'' if launch.get('sandbox') else '（无沙箱）'}"
 
 

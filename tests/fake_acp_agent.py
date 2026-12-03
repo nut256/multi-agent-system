@@ -12,6 +12,7 @@ FAKE_ACP_CRASH        非空时 prompt 期间直接退出进程（模拟 agent �
 FAKE_ACP_LIMIT_ERROR  设置时 prompt 以结构化限额错误结束（errorKind=rate_limit）；非空值作为 rateLimit.resetsAt
 FAKE_ACP_OTHER_ERROR  非空时 prompt 以其他结构化错误结束
 FAKE_ACP_AUTH_MIDTURN 非空时 prompt 返回“需要登录”（本轮进行中登录失效）
+FAKE_ACP_OUTPUT       本轮回复的文字（默认“假 ACP agent 完成了这一轮”）
 """
 
 from __future__ import annotations
@@ -96,7 +97,7 @@ class FakeAgent:
             )
             self.record["permission_answer"] = answer.outcome.model_dump(mode="json", by_alias=True)
         await self.conn.session_update(session_id=session_id, update=AgentMessageChunk(
-            content=TextContentBlock(text="假 ACP agent 完成了这一轮")))
+            content=TextContentBlock(text=os.environ.get("FAKE_ACP_OUTPUT", "假 ACP agent 完成了这一轮"))))
         if "FAKE_ACP_LIMIT_ERROR" in os.environ:  # 以结构化错误结束本轮（额度在首条用量通知之前用完）
             data: dict[str, Any] = {"errorKind": "rate_limit"}
             if os.environ["FAKE_ACP_LIMIT_ERROR"]:

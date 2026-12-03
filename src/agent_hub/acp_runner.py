@@ -36,6 +36,8 @@ STOP_EXIT = {"end_turn": EXIT_OK, "cancelled": EXIT_CANCELLED,
 STOP_TEXT = {"max_tokens": "输出达到长度上限", "max_turn_requests": "达到单轮请求次数上限", "refusal": "agent 拒绝继续"}
 # 写进日志、供守护进程识别用量上限的标记（supervisor.usage_limit_delay 会读取）
 USAGE_LIMIT_MARK = "# agent-hub: usage-limit"
+# agent 未登录或登录失效的标记（supervisor 读取后等待登录，不计入失败次数）
+AUTH_REQUIRED_MARK = "# agent-hub: auth-required"
 AUTH_REQUIRED_CODE = -32000  # ACP 的 auth_required 错误码
 
 
@@ -120,6 +122,12 @@ def _report_limit(limit: dict[str, Any]) -> None:
     out(f"{USAGE_LIMIT_MARK} resets_at={int(resets) if isinstance(resets, (int, float)) else ''} {when}".rstrip())
 
 
+def _report_auth(error: Exception) -> int:
+    out(AUTH_REQUIRED_MARK)
+    out(f"# agent-hub: agent 未登录或登录已失效，请先在这台机器上登录该 agent：{error}")
+    return EXIT_AUTH
+
+
 async def run(spec: dict[str, Any]) -> int:
     import acp
     from acp.exceptions import RequestError
@@ -154,8 +162,7 @@ async def run(spec: dict[str, Any]) -> int:
             )
         except RequestError as e:
             if e.code == AUTH_REQUIRED_CODE:
-                out(f"# agent-hub: agent 未登录，请先在这台机器上登录该 agent：{e}")
-                return EXIT_AUTH
+                return _report_auth(e)
             raise
         required = spec.get("require_mode")
         if required and session.modes is not None and session.modes.current_mode_id != required:
@@ -180,6 +187,8 @@ async def run(spec: dict[str, Any]) -> int:
             response = prompt.result()
         except RequestError as e:
             client.flush_text()
+            if e.code == AUTH_REQUIRED_CODE:  # 本轮进行中登录失效
+                return _report_auth(e)
             # 限额在首条 usage_update 之前触发时，适配器把信息放在错误的 data 中。
             data = e.data if isinstance(e.data, dict) else {}
             limit = data.get("rateLimit")
@@ -215,4 +224,3 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
-

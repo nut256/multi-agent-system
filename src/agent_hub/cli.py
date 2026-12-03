@@ -186,7 +186,7 @@ def cmd_policy(args: argparse.Namespace) -> None:
     print("正在运行的 agent 需要重启才会生效。")
 
 
-RUNTIME_ZH = {"idle": "等待工作", "running": "运行中", "backoff": "等待重试", "rate_limited": "用量上限", "failed": "已暂停", "stopped": "已停止"}
+RUNTIME_ZH = {"idle": "等待工作", "running": "运行中", "backoff": "等待重试", "rate_limited": "用量上限", "auth_required": "等待登录", "failed": "已暂停", "stopped": "已停止"}
 
 
 def cmd_up(args: argparse.Namespace) -> None:

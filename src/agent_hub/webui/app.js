@@ -559,8 +559,8 @@ function renderAgents() {
   }
 }
 
-const RUNTIME_ZH = { idle: "等待工作", running: "运行中", backoff: "等待重试", rate_limited: "用量上限", failed: "已暂停", stopped: "已停止" };
-const RUNTIME_TAG = { idle: "", running: "good", backoff: "warn", rate_limited: "warn", failed: "bad", stopped: "" };
+const RUNTIME_ZH = { idle: "等待工作", running: "运行中", backoff: "等待重试", rate_limited: "用量上限", auth_required: "等待登录", failed: "已暂停", stopped: "已停止" };
+const RUNTIME_TAG = { idle: "", running: "good", backoff: "warn", rate_limited: "warn", auth_required: "warn", failed: "bad", stopped: "" };
 
 /** 守护进程托管状态（agent-hub up）。没被托管过的 agent 不显示。 */
 function runtimeLine(r) {

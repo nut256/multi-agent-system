@@ -48,6 +48,8 @@ LIMIT_FALLBACK_S = 1800  # 读不出重置时间时，等 30 分钟再试
 
 # ACP 运行器写进日志的用量上限标记（见 acp_runner.USAGE_LIMIT_MARK），resets_at 是 Unix 时间戳
 ACP_LIMIT_RE = re.compile(r"# agent-hub: usage-limit resets_at=(\d*)")
+AUTH_REQUIRED_MARK = "# agent-hub: auth-required"  # 与 acp_runner.AUTH_REQUIRED_MARK 一致
+AUTH_RETRY_S = 300  # 未登录时每 5 分钟重试一次
 
 
 def usage_limit_delay(text: str, now: datetime | None = None) -> float | None:
@@ -142,6 +144,7 @@ class Slot:
     run_count: int = 0
     last_exit_ok: bool = True
     limit_notified: bool = False
+    auth_notified: bool = False
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
 
 
@@ -366,10 +369,25 @@ class Supervisor:
         if ok:
             slot.failures = 0
             slot.limit_notified = False
+            slot.auth_notified = False
             slot.seen_keys |= slot.keys_at_start  # 这一轮看到的事项都算处理过了
             self.board.set_runtime(slot.name, state="idle", failures=0, detail="等待新的工作", **fields)
             return
-        delay = None if timed_out or launch_error else usage_limit_delay(self._log_tail(slot))
+        tail = "" if timed_out or launch_error else self._log_tail(slot)
+        if AUTH_REQUIRED_MARK in tail:
+            # 未登录或登录失效也不是 agent 的问题：不计入失败次数，定时再试，登录后自动继续
+            slot.next_allowed = now + AUTH_RETRY_S
+            self.board.set_runtime(slot.name, state="auth_required",
+                                   detail=f"agent 未登录或登录已失效，登录后会自动继续（每 {AUTH_RETRY_S // 60} 分钟重试）",
+                                   **fields)
+            if not slot.auth_notified:
+                slot.auth_notified = True
+                self._notify_human(
+                    f"{slot.name} 的 agent 未登录或登录已失效。请在运行 agent-hub 的机器上登录（例如运行 claude 后执行 /login），"
+                    f"守护进程每 {AUTH_RETRY_S // 60} 分钟重试一次，登录后会自动继续。日志：{slot.log_path}"
+                )
+            return
+        delay = usage_limit_delay(tail) if tail else None
         if delay is not None:
             # 用量上限不是 agent 的问题：不计入失败次数，等到重置时间再拉起
             slot.next_allowed = now + delay
@@ -547,5 +565,3 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
     return pid
-
-

@@ -9,6 +9,9 @@ FAKE_ACP_ASK          非空时先请求一次工具授权，并记下客户端�
 FAKE_ACP_AUTH         非空时 session/new 返回“需要登录”
 FAKE_ACP_RATE_LIMIT   非空时发出一条用量上限的 usage_update，值为重置时间（Unix 时间戳）
 FAKE_ACP_CRASH        非空时 prompt 期间直接退出进程（模拟 agent 崩溃）
+FAKE_ACP_LIMIT_ERROR  设置时 prompt 以结构化限额错误结束（errorKind=rate_limit）；非空值作为 rateLimit.resetsAt
+FAKE_ACP_OTHER_ERROR  非空时 prompt 以其他结构化错误结束
+FAKE_ACP_AUTH_MIDTURN 非空时 prompt 返回“需要登录”（本轮进行中登录失效）
 """
 
 from __future__ import annotations
@@ -92,6 +95,18 @@ class FakeAgent:
             self.record["permission_answer"] = answer.outcome.model_dump(mode="json", by_alias=True)
         await self.conn.session_update(session_id=session_id, update=AgentMessageChunk(
             content=TextContentBlock(text="假 ACP agent 完成了这一轮")))
+        if "FAKE_ACP_LIMIT_ERROR" in os.environ:  # 以结构化错误结束本轮（额度在首条用量通知之前用完）
+            data: dict[str, Any] = {"errorKind": "rate_limit"}
+            if os.environ["FAKE_ACP_LIMIT_ERROR"]:
+                data["rateLimit"] = {"status": "rejected", "resetsAt": int(os.environ["FAKE_ACP_LIMIT_ERROR"])}
+            self._write()
+            raise RequestError(-32603, "Internal error", data)
+        if os.environ.get("FAKE_ACP_OTHER_ERROR"):
+            self._write()
+            raise RequestError(-32603, "Internal error", {"errorKind": "server_error"})
+        if os.environ.get("FAKE_ACP_AUTH_MIDTURN"):  # 本轮进行中登录失效
+            self._write()
+            raise RequestError.auth_required()
         if os.environ.get("FAKE_ACP_RATE_LIMIT"):
             await self.conn.session_update(session_id=session_id, update=UsageUpdate(
                 used=1, size=10, field_meta={"_claude/rateLimit": {

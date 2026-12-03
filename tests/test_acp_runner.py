@@ -97,11 +97,35 @@ def test_runner_maps_abnormal_stop_reasons_to_failure(acp_env, monkeypatch, stop
     assert r.returncode == code and f"本轮结束（{stop}" in r.stdout
 
 
-def test_runner_reports_missing_login(acp_env, monkeypatch):
+@pytest.mark.parametrize("env", ["FAKE_ACP_AUTH", "FAKE_ACP_AUTH_MIDTURN"])
+def test_runner_reports_missing_login(acp_env, monkeypatch, env):
+    """新建会话时未登录，或本轮进行中登录失效，都标记为“需要登录”。"""
     tmp_path, _ = acp_env
-    monkeypatch.setenv("FAKE_ACP_AUTH", "1")
+    monkeypatch.setenv(env, "1")
     r = run_runner(spec(tmp_path))
-    assert r.returncode == 2 and "未登录" in r.stdout
+    assert r.returncode == 2 and "未登录" in r.stdout and "# agent-hub: auth-required" in r.stdout
+
+
+def test_runner_reads_usage_limit_from_structured_error(acp_env, monkeypatch):
+    """额度在首条用量通知之前用完时，适配器以错误结束本轮，限额信息在错误的 data 里（#18）。"""
+    tmp_path, _ = acp_env
+    resets = int(time.time()) + 3600
+    monkeypatch.setenv("FAKE_ACP_LIMIT_ERROR", str(resets))
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 1 and f"usage-limit resets_at={resets}" in r.stdout
+    assert 3600 <= usage_limit_delay(r.stdout) <= 3600 + 61
+    monkeypatch.setenv("FAKE_ACP_LIMIT_ERROR", "")  # 没有重置时间：按默认时间等待
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 1 and "usage-limit resets_at=" in r.stdout
+    assert usage_limit_delay(r.stdout) == 1800
+
+
+def test_runner_other_structured_errors_still_fail(acp_env, monkeypatch):
+    tmp_path, _ = acp_env
+    monkeypatch.setenv("FAKE_ACP_OTHER_ERROR", "1")
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 1 and "ACP 运行失败" in r.stdout
+    assert "usage-limit" not in r.stdout and usage_limit_delay(r.stdout) is None
 
 
 def test_runner_marks_usage_limit_for_supervisor(acp_env, monkeypatch):
@@ -232,10 +256,11 @@ def test_supervisor_acp_timeout_and_usage_limit(hub, monkeypatch):
     sup.tick(0)
     proc = sup.slots["orchestrator"].proc
     time.sleep(1.5)
-    sup.tick(10)  # 超时：先 SIGTERM（运行器取消本轮），宽限期后整组结束
+    sup.tick(10)  # 超时：先只通知运行器，由它发送 session/cancel，之后再清理整组进程（#17）
     assert proc.poll() is not None
     rt = board.list_runtime()["orchestrator"]
     assert rt["state"] == "backoff" and "超过 5 秒" in rt["detail"]
+    assert records(hub[1])[-1].get("cancel_received") is True  # agent 收到取消请求时仍然存活
 
     monkeypatch.delenv("FAKE_ACP_SLEEP")
     monkeypatch.setenv("FAKE_ACP_RATE_LIMIT", str(int(time.time()) + 7200))
@@ -247,3 +272,27 @@ def test_supervisor_acp_timeout_and_usage_limit(hub, monkeypatch):
     rt = board.list_runtime()["orchestrator"]
     assert rt["state"] == "rate_limited" and rt["failures"] == 1  # 用量上限不计入失败次数（沿用超时那次的 1）
     assert slot.next_allowed > 101 + 7000
+
+
+def test_supervisor_waits_for_login_without_counting_failures(hub, monkeypatch):
+    hub_dir, _ = hub
+    board = Board(hub_dir / "board.db")
+    board.create_goal("x")
+    monkeypatch.setenv("FAKE_ACP_AUTH_MIDTURN", "1")
+    sup = make(hub, ["orchestrator"], max_failures=2)
+    slot = sup.slots["orchestrator"]
+    for i in range(3):  # 远超 max_failures 次，也不会被暂停
+        slot.next_allowed = 0
+        board.post_message("human", f"第 {i} 次", recipient="orchestrator")
+        sup.tick(i * 1000)
+        wait_done(sup, "orchestrator", i * 1000 + 1)
+        rt = board.list_runtime()["orchestrator"]
+        assert rt["state"] == "auth_required" and rt["failures"] == 0 and not slot.paused
+        assert slot.next_allowed == i * 1000 + 1 + 300  # 每 5 分钟重试
+    notes = [m for m in board.human_messages() if "未登录或登录已失效" in m["content"]]
+    assert len(notes) == 1  # 只通知一次
+
+    monkeypatch.delenv("FAKE_ACP_AUTH_MIDTURN")  # 登录后：自动继续
+    sup.tick(5000)
+    wait_done(sup, "orchestrator", 5001)
+    assert board.list_runtime()["orchestrator"]["state"] == "idle" and not slot.auth_notified

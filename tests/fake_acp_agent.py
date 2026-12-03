@@ -56,10 +56,12 @@ class FakeAgent:
         self.record.update({
             "cwd": cwd, "process_cwd": os.getcwd(),
             "mcp": [s.model_dump(mode="json", by_alias=True) for s in mcp_servers or []],
-            "meta": kwargs.get("field_meta") or {k: v for k, v in kwargs.items()},
+            "meta": kwargs.get("field_meta") or {k: v for k, v in kwargs.items() if v is not None},
             "env_claude": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
         })
         modes = [SessionMode(id=m, name=m) for m in ("default", "acceptEdits", "plan", "auto")]
+        if os.environ.get("FAKE_ACP_MODE") == "none":
+            return NewSessionResponse(session_id="fake-session")
         return NewSessionResponse(session_id="fake-session", modes=SessionModeState(
             current_mode_id=os.environ.get("FAKE_ACP_MODE", "default"), available_modes=modes))
 
@@ -109,7 +111,7 @@ class FakeAgent:
             raise RequestError.auth_required()
         if os.environ.get("FAKE_ACP_RATE_LIMIT"):
             await self.conn.session_update(session_id=session_id, update=UsageUpdate(
-                used=1, size=10, field_meta={"_claude/rateLimit": {
+                used=1, size=10, field_meta={os.environ.get("FAKE_ACP_LIMIT_KEY", "_claude/rateLimit"): {
                     "status": "rejected", "resetsAt": int(os.environ["FAKE_ACP_RATE_LIMIT"])}}))
         sleep = float(os.environ.get("FAKE_ACP_SLEEP", "0"))
         if sleep:

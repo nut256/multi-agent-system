@@ -7,6 +7,13 @@
 - **Claude Code 不再是必需的**：`agent-hub doctor` 按项目里实际配置的 agent 检查，有 Claude Code agent 时才要求 Claude Code、Node.js 22+ 和沙箱工具（bubblewrap、socat）；项目里的 agent 都不是 Claude Code 时不检查 Claude Code 的登录；还没有配置 agent 时只提醒。以前没装 Claude Code 时 `doctor` 总是失败，即使只用其他 agent（真机验证里用 DeepSeek Harness 时就是这样）。
 - WSL 安装脚本里 Node.js 和 Claude Code 都可以跳过；README 说明只用其他 agent 时不需要 Claude 账号。
 
+- `init --agent` 可为三个初始角色选择其他 ACP agent；`init` / `add-agent --command` 可离线接入自定义 ACP 命令。保留旧项目的 Claude 默认值，重复初始化不清除已保存的选择。
+- 平台检查按实际启动实例的沙箱需求执行。纯 generic 项目不再继承 Claude 沙箱对原生 Windows 和 WSL1 的限制。
+- `start` 支持 generic ACP agent 的前台单轮运行；reviewer 复用统一的领取和回收路径。generic 实例不生成 Claude 权限文件，`policy apply` 只处理 Claude 实例。
+- `doctor` 检查实际命令（包括绝对路径和 uvx），`--check` 探测各实例自己的 ACP agent。Claude 直接 CLI 模式或自定义适配器不再无条件要求默认适配器的 Node.js 版本。
+- 限额处理支持公共 ACP 扩展键、可配置的厂商通知键和结构化错误；Claude 文本解析只用于 Claude 实例，提示不再把其他 agent 称为 Claude。
+- WSL 安装脚本的 Claude 沙箱依赖可以跳过。Windows CI 新增通用运行路径的回归测试。
+
 ## v0.2.0（2026-12-03）
 
 这一版接入了其他 agent，并支持 Windows。守护进程改为通过 ACP 驱动 agent；可以扫描本机的 ACP agent 并选择接入；多个主 agent 可以按分类分管目标；Windows 上通过 WSL2 运行，有安装脚本和桌面快捷方式。发布页提供 Linux（Python 包）和 Windows（安装包）两种下载。

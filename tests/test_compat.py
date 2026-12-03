@@ -142,7 +142,7 @@ def test_up_and_start_refuse_without_sandbox(tmp_path, monkeypatch):
 def test_doctor_reports_environment(tmp_path, capsys, monkeypatch):
     import agent_hub.cli as cli
 
-    monkeypatch.setattr(cli, "platform_problems", lambda project: ("WSL1 没有沙箱", []))
+    monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: ("WSL1 没有沙箱", []))
     capsys.readouterr()
     with pytest.raises(SystemExit, match="需要处理"):
         cli.main(["doctor", str(tmp_path)])
@@ -174,7 +174,7 @@ def test_doctor_does_not_require_claude_before_agents_are_configured(tmp_path, m
     import agent_hub.cli as cli
 
     fake_bin(tmp_path, monkeypatch, **NO_CLAUDE)
-    monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
+    monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     cli.main(["doctor", str(tmp_path / "home")])
     out = capsys.readouterr().out
     assert "! Claude Code：没有找到" in out and "只接入其他 agent 时可以不装" in out
@@ -195,14 +195,16 @@ def test_doctor_without_claude_for_non_claude_agents(tmp_path, monkeypatch, caps
         launch.parent.mkdir(exist_ok=True)
         launch.write_text(json.dumps({"agent": "dsh", "name": "DSH", "command": ["dsh", "--profile", "acp"],
                                       "env": {}, "profile": "generic", "sandbox": False}), encoding="utf-8")
-    fake_bin(tmp_path, monkeypatch, **NO_CLAUDE)
-    monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
-    monkeypatch.setattr(runner, "probe", lambda *a, **k: pytest.fail("不应该启动 Claude Code"))
+    fake_bin(tmp_path, monkeypatch, dsh="exit 0", **NO_CLAUDE)
+    monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
+    probed = []
+    monkeypatch.setattr(runner, "probe", lambda *a, **k: probed.append(a) or "可以使用")
     capsys.readouterr()
     cli.main(["doctor", str(proj), "--check"])
     out = capsys.readouterr().out
     assert "! Claude Code：没有找到（项目里的 agent 都不使用 Claude Code，不需要）" in out
     assert "Claude Code 登录" not in out and "环境检查通过" in out
+    assert len(probed) == 3 and all(args[0][0] == "dsh" and args[2] == {} for args in probed)
 
     # 只要有一个 agent 改回 Claude Code，就必须安装
     next(iter((hub / "launch").glob("*.json"))).unlink()

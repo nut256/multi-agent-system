@@ -161,10 +161,13 @@ def test_add_agent_rejects_unknown_or_unrunnable(project):
         cli_main(["add-agent", "x", "--role", "worker", "--types", "backend", "--agent", "goose", "--allow-unsandboxed"])
 
 
-def test_start_refuses_non_claude_agents(project):
+def test_start_supports_non_claude_agents(project, capsys):
     cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "gemini", "--allow-unsandboxed"])
-    with pytest.raises(SystemExit, match="只能由 agent-hub up 托管"):
-        cli_main(["start", "g1", "--print"])
+    capsys.readouterr()
+    cli_main(["start", "g1", "--print"])
+    out = capsys.readouterr().out
+    assert "agent_hub.acp_runner" in out and "gemini" in out
+    assert "claudeCode" not in out and "CLAUDE_CODE_EXECUTABLE" not in out
 
 
 def test_scan_command_reports_connected_and_check(project, capsys, monkeypatch):

@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import time
 import urllib.request
@@ -237,7 +238,7 @@ def scan(registry: Registry, include_all: bool = False, which=shutil.which) -> l
     out = [detect(e, which) for e in registry.agents if e.get("id") not in HIDDEN]
     if not include_all:
         out = [c for c in out if c.found]
-    out.sort(key=lambda c: (c.id != CLAUDE_ID, not c.installed, c.name.lower()))
+    out.sort(key=lambda c: (not c.installed, c.name.lower()))
     return out
 
 
@@ -283,3 +284,11 @@ def describe(launch: dict[str, Any] | None) -> str:
     if launch is None:
         return "Claude Code"
     return f"{launch.get('name', launch.get('agent'))}{'' if launch.get('sandbox') else '（无沙箱）'}"
+
+
+def split_command(value: str) -> list[str]:
+    """支持 shell 引号或 JSON 数组；Windows 绝对路径可用 JSON 避免反斜杠歧义。"""
+    command = json.loads(value) if value.lstrip().startswith("[") else shlex.split(value)
+    if not isinstance(command, list) or not command or any(not isinstance(x, str) or not x for x in command):
+        raise ValueError("启动命令必须是非空的字符串数组")
+    return command

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -595,3 +596,86 @@ def test_worker_submit_over_mcp_creates_fixed_version(env):
     assert index["sha"] == sub["sha"]
     commit_art = [a for a in board.get_task(tid)["artifacts"] if a["kind"] == "commit"]
     assert commit_art[-1]["value"] == sub["sha"]  # 产出里记的是完整 SHA
+
+
+# ----------------------------------------------------------------------
+# 真机验证发现的两个问题：快照可写、reviewer 没有留下原始输出
+# ----------------------------------------------------------------------
+
+@pytest.mark.skipif(sys.platform.startswith("win") or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="POSIX 权限；root 不受权限限制")
+def test_snapshot_is_read_only_but_work_copy_is_writable(env):
+    """generic（无沙箱）agent 不受沙箱限制，快照文件本身必须是只读的；验收副本要能写。"""
+    root, board, ws, store, clock = env
+    tid = new_task(board)
+    sid = publish(env, tid, "v1\n")
+    snap = Path(board.get_submission(sid)["snapshot_path"])
+    with pytest.raises(PermissionError):
+        (snap / "app.py").write_text("改快照\n", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        (snap / "new.py").write_text("新文件\n", encoding="utf-8")
+    assert not os.stat(snap).st_mode & 0o222 and not os.stat(snap / "app.py").st_mode & 0o222
+
+    run = store.prepare_run(ws, "r", board.claim_submission("r"))
+    (run["work"] / "app.py").write_text("测试改了文件\n", encoding="utf-8")
+    (run["work"] / ".pytest_cache").mkdir()
+    assert (snap / "app.py").read_text() == "v1\n"
+
+    sub = board.get_submission(sid)
+    ws.export_snapshot(sub["sha"], snap)  # 覆盖已有的只读快照
+    assert (snap / "app.py").read_text() == "v1\n" and not os.stat(snap / "app.py").st_mode & 0o222
+    from agent_hub.workspace import remove_tree
+
+    remove_tree(snap)  # 清理（prune）也能删掉只读快照
+    assert not snap.exists()
+    assert store.ensure_snapshot(ws, sub) == snap and (snap / "app.py").read_text() == "v1\n"
+
+
+def test_reviewer_must_save_raw_output_before_verdict(env):
+    root, board, ws, store, clock = env
+    tid = new_task(board)
+    sid = publish(env, tid, "v1\n")
+    claim = board.claim_submission("r")
+    paths = store.prepare_run(ws, "r", claim)
+    board.set_run_dir(claim["run_id"], str(paths["run_dir"]))
+
+    async def run():
+        async with Client(build_server(board, "r", "reviewer", workspace=ws,
+                                       review_run=(claim["run_id"], claim["token"]))) as c:
+            job = data(await c.call_tool("get_review_assignment", {}))
+            assert job["output_dir"] == str(paths["output"])
+            res = await c.call_tool("submit_review", {"verdict": "pass", "per_criterion": pc()})
+            assert res.is_error and "output_dir" in res.content[0].text and "pytest.txt" in res.content[0].text
+            (paths["output"] / "empty.txt").write_text("")  # 空文件不算证据
+            res = await c.call_tool("submit_review", {"verdict": "reject", "per_criterion": pc(passed=False),
+                                                      "comments": "不行"})
+            assert res.is_error
+            (paths["output"] / "logs").mkdir()
+            (paths["output"] / "logs" / "pytest.txt").write_text("1 passed\n", encoding="utf-8")
+            done = data(await c.call_tool("submit_review", {"verdict": "pass", "per_criterion": pc()}))
+            assert done["task_status"] == "done"
+
+    anyio.run(run)
+    assert board.get_submission(sid)["status"] == "passed"
+    index = json.loads((root / ".agent-hub" / "history" / "reviewers" / "r" / f"S{sid}" / f"R{claim['run_id']}.json")
+                       .read_text(encoding="utf-8"))
+    assert index["evidence_files"] == ["logs/pytest.txt"]
+
+
+def test_criteria_unclear_does_not_need_output_files(env):
+    """标准本身无法检查时可能没有可运行的东西，不要求证据文件。"""
+    root, board, ws, store, clock = env
+    tid = new_task(board)
+    publish(env, tid, "v1\n")
+    claim = board.claim_submission("r")
+    paths = store.prepare_run(ws, "r", claim)
+    board.set_run_dir(claim["run_id"], str(paths["run_dir"]))
+
+    async def run():
+        async with Client(build_server(board, "r", "reviewer", workspace=ws,
+                                       review_run=(claim["run_id"], claim["token"]))) as c:
+            res = await c.call_tool("submit_review", {"verdict": "criteria_unclear", "per_criterion": pc(passed=False),
+                                                      "comments": "“ok”无法检查"})
+            assert not res.is_error
+
+    anyio.run(run)

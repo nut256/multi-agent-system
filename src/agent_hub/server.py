@@ -375,6 +375,12 @@ def build_server(
             """
             run_id, token = bound_run()
             run = board.check_run(run_id, token, name)
+            if verdict != "criteria_unclear" and run["run_dir"] and not store.evidence_files(run["run_dir"]):
+                # 真机验证里 reviewer 只在 per_criterion 写了文字，output/ 是空的，事后没有原始输出可以核对
+                raise BoardError(
+                    f"output_dir（{Path(run['run_dir']) / 'output'}）里还没有证据文件。请把实际运行的命令输出原样保存进去，"
+                    "例如 `cd <work_dir> && python3 -m pytest > <output_dir>/pytest.txt 2>&1`，"
+                    "在 per_criterion 的 evidence 里写上对应的文件名，然后再提交结果")
             task = board.submit_review_run(name, run_id, token, verdict, per_criterion, comments)
             sub = board.get_submission(run["submission_id"])
             review = next((r for r in reversed(task["reviews"]) if r["run_id"] == run_id), None)

@@ -16,6 +16,49 @@ from typing import Any
 
 from .board import BoardError
 
+
+def set_tree_writable(root: Path, writable: bool) -> None:
+    """打开或去掉目录树里所有文件和目录的写权限（符号链接不动）。
+
+    代码快照导出后设为只读：Claude agent 有沙箱限制写入，但 generic（无沙箱）agent 没有，
+    只读权限至少能防止误写快照（真机验证里快照是 0644/0775，任何 agent 都能改）。
+    """
+    import os
+    import stat
+
+    if not root.is_dir():
+        return
+
+    def fix(p: str) -> None:
+        if os.path.islink(p):
+            return
+        mode = stat.S_IMODE(os.stat(p).st_mode)
+        os.chmod(p, (mode | stat.S_IWUSR) if writable else (mode & ~0o222))
+
+    if writable:  # 先打开目录（上层先），里面的文件才能改
+        for d, dirs, files in os.walk(root):
+            fix(d)
+            for f in files:
+                fix(os.path.join(d, f))
+    else:  # 先改文件，最后改目录（下层先）
+        for d, dirs, files in os.walk(root, topdown=False):
+            for f in files:
+                fix(os.path.join(d, f))
+            fix(d)
+
+
+def remove_tree(path: Path) -> None:
+    """删除目录树，只读的快照也能删（先恢复写权限）。不存在时什么都不做。"""
+    import shutil
+
+    if not path.exists() and not path.is_symlink():
+        return
+    try:
+        set_tree_writable(path, True)
+    except OSError:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+
 WORKTREES_DIR = ".worktrees"
 EXCLUDES = ("/.worktrees/", "/.agent-hub/")
 CONFLICT_MARKER = re.compile(r"^(<{7}|>{7})( |$)", re.MULTILINE)
@@ -193,18 +236,19 @@ class Workspace:
         if data.returncode != 0:
             raise WorkspaceError(f"git archive 失败：{data.stderr.decode(errors='replace').strip()}")
         tmp = dest.with_name(dest.name + ".tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
+        remove_tree(tmp)
         tmp.mkdir(parents=True)
         with tarfile.open(fileobj=io.BytesIO(data.stdout)) as tar:
             tar.extractall(tmp, filter="data")
-        shutil.rmtree(dest, ignore_errors=True)
+        remove_tree(dest)
         try:
             tmp.rename(dest)
         except OSError:  # sshfs 上新建目录里的重命名可能失败（实测）：改为直接导出到目标目录
-            shutil.rmtree(tmp, ignore_errors=True)
+            remove_tree(tmp)
             dest.mkdir(parents=True)
             with tarfile.open(fileobj=io.BytesIO(data.stdout)) as tar:
                 tar.extractall(dest, filter="data")
+        set_tree_writable(dest, False)
         return dest
 
     def _conflicts(self, path: Path) -> list[str]:

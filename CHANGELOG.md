@@ -13,6 +13,10 @@
 - 进程处理改为跨平台（`compat.py`）：存活检查不再使用 Windows 上会结束进程的 `os.kill(pid, 0)`；进程组、结束进程树、停止请求按平台实现；`agent-hub down` 改为写停止请求文件，不再依赖 POSIX 信号；启动命令先解析成完整路径（Windows 上的 `npx.cmd`）。
 - 新增 GitHub Actions：Linux 跑完整测试，Windows 跑跨平台模块测试和 PowerShell 脚本检查（5.1 和 7）。
 - **多个主 agent 分管**（#15）：目标增加分类和负责的主 agent；主 agent 用 `--types` 配置分管的分类（不配置为通用主 agent）。新目标按分类交给分管的主 agent（同类选最空闲的），没有对应分类时交给通用主 agent。待办、留言、升级和合并只交给负责人，主 agent 只能修改自己负责的目标；新增 `transfer_goal` 工具、`agent-hub goal new -c` 和 `agent-hub goal assign`，看板可选分类和改派。`agent-hub init` / `add-agent` 会在黑板上登记（离线）agent，让还没启动的主 agent 也能被分派。
+- 真机验证（DeepSeek Harness 以 generic 模式在 Ubuntu 上跑通完整流程）发现的问题：
+  - 代码快照导出后去掉写权限：没有沙箱的 generic agent 以前可以改动快照。验收副本 `work/` 仍可写，清理和重新导出会先恢复权限。
+  - 验收 agent 必须把实际运行的检查的原始输出存进 `output_dir`，否则 `pass` / `reject` 会被拒绝（`criteria_unclear` 不要求）；reviewer 索引新增 `evidence_files`。
+  - Windows 安装脚本：没装 WSL 时 Windows 自带的 `wsl.exe` 入口仍然存在，改为用 `wsl --status` 判断；修复 Windows PowerShell 5.1 下 wsl 的报错被当成异常、安装脚本直接退出的问题，以及 wsl 提示乱码。
 - agent 未登录或本轮进行中登录失效时，守护进程把它标为“等待登录”：不计入连续失败次数，只通知一次，每 5 分钟重试，登录后自动继续。
 
 ### 验证说明

@@ -226,12 +226,35 @@ agent-hub web
 | `agent-hub set-types worker backend,frontend,docs` | 修改执行 agent 的任务类型，立即生效，不用重启 |
 | `agent-hub goal new/list/show/approve/reject/accept/reopen/cancel` | 目标管理与审批 |
 | `agent-hub task list/show/cancel` | 查看任务详情（含提交、产出、逐条验收结果） |
-| `agent-hub agents` | 已接入的 agent |
+| `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
+| `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入其他 agent”） |
 | `agent-hub msg "..." --task 3` / `--to worker` | 给 agent 留言 |
 | `agent-hub events [-f]` | 事件流水 |
-| `agent-hub add-agent be-2 --role worker --types backend` | 增加一个 agent，生成它的 MCP 配置 |
+| `agent-hub add-agent be-2 --role worker --types backend [--agent <ID>]` | 增加一个 agent，生成它的 MCP 配置；`--agent` 指定用哪种 ACP agent（默认 Claude Code） |
 
 ## 接入其他 agent
+
+### 扫描本机，选择接入（ACP agent）
+
+```bash
+agent-hub agents scan
+```
+
+以 [ACP 官方 agent 清单](https://agentclientprotocol.com/registry) 为候选（缓存 24 小时，`--refresh` 重新获取；联网失败时用缓存），列出本机发现的 agent：是否已安装、有没有登录信息、用什么方式启动、agent-hub 能否为它配置沙箱、已经接入成哪些名字。`--all` 列出清单里的全部 agent。
+
+“已安装”“登录信息”只是本机线索。加 `--check` 会实际启动每个可启动的 agent，握手并新建一个会话（不发送任务），确认能否使用、是否已登录。
+
+选好后接入：
+
+```bash
+agent-hub add-agent be-2 --role worker --types backend --agent <ID>
+```
+
+- **启动方式**：Claude Code 用 agent-hub 锁定版本的适配器；原生支持 ACP 的 agent，本机已安装时直接用本机命令，没装时用清单里锁定版本的 `npx` / `uvx` 包；只有二进制下载的 agent，需要先自行安装（agent-hub 不替你下载执行文件）。启动方式记在 `.agent-hub/launch/<名字>.json`，没有这个文件的 agent 使用默认的 Claude Code。
+- **沙箱**：目前只有 Claude Code 有 agent-hub 能配置的沙箱。接入其他 agent 必须加 `--allow-unsandboxed` 明确同意：agent-hub 无法限制它能写哪些文件、能否联网，只会拒绝它请求授权的操作。接入后 `agent-hub agents` 会标出“无沙箱”，`agent-hub up` 启动时也会提醒并给你留言。
+- 非 Claude Code 的 agent 只能由 `agent-hub up` 托管，`agent-hub start` 只用于直接和 Claude Code 对话。
+
+### 直接接入 MCP 服务
 
 MCP 服务的启动命令（stdio）：
 
@@ -271,6 +294,7 @@ src/agent_hub/
   permissions.py 为每个 agent 生成 Claude Code 安全配置（沙箱 + 权限白名单）
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
+  acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式
   submissions.py 固定版本：快照、提交清单、历史索引、验收运行目录、快照上限
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）

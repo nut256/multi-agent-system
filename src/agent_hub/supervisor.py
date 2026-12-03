@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .acp_agents import CLAUDE_ACP_PACKAGE, read_launch, uses_claude
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import Role
 from .permissions import run_settings_path, settings_path, write_agent_settings, write_run_settings
@@ -95,8 +96,7 @@ REVIEW_PROMPT = (
 )
 
 
-# Claude Code 的 ACP 适配器（agentclientprotocol/claude-agent-acp）。版本锁定，升级前要在演示项目里实测。
-CLAUDE_ACP_PACKAGE = "@agentclientprotocol/claude-agent-acp@0.114.0"
+# Claude Code 的 ACP 适配器（agentclientprotocol/claude-agent-acp）。版本锁定（见 acp_agents），升级前要在演示项目里实测。
 DEFAULT_ACP_AGENT = ["npx", "-y", CLAUDE_ACP_PACKAGE]
 LAUNCHERS = ("acp", "claude")
 
@@ -145,6 +145,7 @@ class Slot:
     last_exit_ok: bool = True
     limit_notified: bool = False
     auth_notified: bool = False
+    launch: dict[str, Any] | None = None  # .agent-hub/launch/<名字>.json；None 表示默认的 Claude Code
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
 
 
@@ -234,12 +235,27 @@ class Supervisor:
                 raise BoardError(f"没有名为 {name} 的 agent")
             role, types, desc, cfg = read_agent_config(self.hub_dir, name)
             self.board.register_agent(name, role, types, desc)  # 还没启动过的 agent 也能被查询待办
-            self.slots[name] = Slot(name, role, cfg)
+            self.slots[name] = Slot(name, role, cfg, launch=read_launch(self.hub_dir, name))
         self.ws = Workspace(self.root)
         self.store = SubmissionStore(self.hub_dir)
         self._stop = threading.Event()
 
     # ------------------------------------------------------------------ 拉起与回收
+
+    def unsandboxed(self) -> list[str]:
+        """接入时明确同意以无沙箱方式运行的 agent。"""
+        return [s.name for s in self.slots.values() if not uses_claude(s.launch) and not s.launch.get("sandbox")]
+
+    def generic_command(self, launch: dict[str, Any], mcp: dict[str, Any], prompt: str, cwd: Path) -> list[str]:
+        """非 Claude Code 的 ACP agent：没有 agent-hub 能配置的沙箱，需要授权的操作仍由运行器一律拒绝。"""
+        spec = {
+            "agent": {"command": launch["command"], "env": launch.get("env", {})},
+            "cwd": str(cwd),
+            "prompt": prompt,
+            "mcp": {"name": "agent-hub", "command": mcp["command"], "args": mcp["args"], "env": mcp.get("env", {})},
+            "session_meta": {},
+        }
+        return [sys.executable, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec, ensure_ascii=False)]
 
     def acp_command(self, mcp: dict[str, Any], prompt: str, settings: Path, cwd: Path) -> list[str]:
         """通过 ACP 运行一轮的命令：agent_hub.acp_runner 作为客户端驱动 claude-agent-acp。
@@ -282,6 +298,8 @@ class Supervisor:
         else:
             args += ["--mode", "cycle"]
             prompt, settings = CYCLE_PROMPT, settings_path(self.hub_dir, slot.name)
+        if not uses_claude(slot.launch):
+            return self.generic_command(slot.launch, cfg["mcpServers"]["agent-hub"], prompt, cwd)
         if self.config.launcher == "acp":
             return self.acp_command(cfg["mcpServers"]["agent-hub"], prompt, settings, cwd)
         return [
@@ -326,7 +344,8 @@ class Supervisor:
     def _terminate(self, slot: Slot, grace: float = 10.0) -> None:
         if slot.proc is None or slot.proc.poll() is not None:
             return
-        acp = self.config.launcher == "acp"
+        # 非 Claude agent 始终走 ACP；全局 launcher 只决定 Claude Code 的启动方式。
+        acp = not uses_claude(slot.launch) or self.config.launcher == "acp"
         try:
             if acp:
                 # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
@@ -519,6 +538,12 @@ class Supervisor:
         reviewers = [slot.name for slot in self.slots.values() if slot.role == Role.REVIEWER]
         restored = recover_review_runs(self.board, self.hub_dir, reviewers)
         print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行。")
+        bare = self.unsandboxed()
+        if bare:
+            warning = (f"注意：{', '.join(bare)} 以无沙箱方式运行（接入时已明确同意）。agent-hub 无法限制它们能写哪些文件、"
+                       "能否联网，只会拒绝它们请求授权的操作。")
+            print(warning)
+            self._notify_human(warning)
         pidfile.write_text(str(os.getpid()))
         try:
             for slot in self.slots.values():  # 清掉上一次守护进程留下的计数

@@ -10,11 +10,19 @@
 
 需要 Python 3.11+ 和已登录的 Claude Code；守护进程默认通过 ACP 驱动 agent，还需要 Node.js（用 `npx` 运行适配器）。使用 agent 安全配置时，Linux 还需要安装 `bubblewrap` 和 `socat`。
 
-安装发布版本（当前为 v0.1.0）：
+安装发布版本（当前为 v0.2.0）。可以从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 wheel 安装：
 
 ```bash
-pip install "git+https://github.com/nut256/multi-agent-system@v0.1.0"
+pip install agent_hub-0.2.0-py3-none-any.whl
 ```
+
+或直接从 GitHub 安装：
+
+```bash
+pip install "git+https://github.com/nut256/multi-agent-system@v0.2.0"
+```
+
+在 Debian / Ubuntu 上也可以用 `windows/setup-wsl.sh` 一次装好依赖、Node.js、agent-hub 和 Claude Code：`bash windows/setup-wsl.sh v0.2.0`（它主要给 WSL2 用，普通 Linux 上同样可以运行）。
 
 从源码安装（开发用）：
 
@@ -29,7 +37,7 @@ python3 -m venv ~/.venvs/agent-hub
 
 agent 的沙箱依赖 Claude Code 的沙箱，而它只在 Linux、macOS 和 **WSL2** 上可用（原生 Windows 上没有沙箱，WSL1 也不行）。所以在 Windows 上，agent-hub 和 agent 都运行在 WSL2 里；在原生 Windows 上运行 `agent-hub up` / `agent-hub start` 会直接拒绝，不会在没有沙箱的情况下运行 agent。
 
-**安装**：下载或克隆这个仓库，右键 `windows\install.ps1` 选“使用 PowerShell 运行”（或在 PowerShell 里运行 `powershell -ExecutionPolicy Bypass -File windows\install.ps1`）。它会：
+**安装**：从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 `agent-hub-windows-v<版本>.zip` 并解压，右键 `install.ps1` 选“使用 PowerShell 运行”（或在 PowerShell 里运行 `powershell -ExecutionPolicy Bypass -File install.ps1`）。安装包会在 WSL 里安装同一版本的 agent-hub；从克隆的仓库运行 `windows\install.ps1` 时安装 `main`，可以用 `-Ref <标签>` 指定版本。它会：
 
 1. 检查 WSL2：没有 WSL 时帮你运行 `wsl --install -d Ubuntu`（需要管理员权限和重启）；发行版是 WSL1 时帮你转换成 WSL2。
 2. 在 WSL 里安装依赖（git、Python、Node.js、bubblewrap、socat，用 apt，会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），没有 Claude Code 时询问是否用官方脚本安装，最后运行 `agent-hub doctor` 检查环境。
@@ -169,10 +177,10 @@ agent-hub goal new "搜索页" -c frontend
 
 worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收的是这个版本，而不是 worker 还在变化的工作区：
 
-1. agent-hub 在沙箱外提交工作区，记下完整 SHA 和开发基线 SHA，用 `git archive` 导出只读快照（`.agent-hub/submissions/T<任务>/S<提交>/code/`，没有 `.git`），写提交清单，并保留引用 `refs/agent-hub-submission-<ID>` 防止提交被清理。
+1. agent-hub 在沙箱外提交工作区，记下完整 SHA 和开发基线 SHA，用 `git archive` 导出快照到 `.agent-hub/submissions/T<任务>/S<提交>/code/`（没有 `.git`；文件和目录去掉写权限，没有沙箱的 agent 也不会误写），写提交清单，并保留引用 `refs/agent-hub-submission-<ID>` 防止提交被清理。
 2. 准备好之后才在一个事务里发布：版本进入队列（`queued`），worker 本轮开发结束。
 3. **验收期间 worker 可以继续开发**：再 `start_task` 开启下一轮，发布的新版本排进队列。同一任务里还在排队的旧版本记为“已被替代”，只验收最新的；正在验收的旧版本照常完成，结论只留档，并以留言转给 worker。
-4. 守护进程先领取一个版本，再启动 reviewer。每次验收运行有自己的目录 `.worktrees/reviewers/<reviewer>/S<提交>/R<运行>/`：`work/` 是快照的副本（测试在这里跑），`output/` 放证据。reviewer 只能写这个目录，只能对绑定的这个版本提交结果。
+4. 守护进程先领取一个版本，再启动 reviewer。每次验收运行有自己的目录 `.worktrees/reviewers/<reviewer>/S<提交>/R<运行>/`：`work/` 是快照的副本（测试在这里跑），`output/` 放证据。reviewer 只能写这个目录，只能对绑定的这个版本提交结果。实际运行的检查要把原始输出保存到 `output/`，否则 `pass` / `reject` 会被拒绝（`criteria_unclear` 除外）；reviewer 的索引会记下这些证据文件。
 5. 主 agent 合并时要指定 `submission_id`：必须是任务最新的、已通过验收的版本，合并的是它确切的 SHA；worker 开着新的开发轮次时不能合并。
 
 要求或验收标准被修改后，任务的要求版本会加一；按旧要求验收的结果只留档，不能用来确认新要求。代码快照最多保留 50 份，超出时删除最旧且不受保护的（排队、验收中、已通过未合并的受保护），被删的可以按 SHA 重新生成。worker 和 reviewer 的逐次索引在 `.agent-hub/history/` 下。
@@ -244,7 +252,7 @@ agent-hub web
 
 然后在浏览器打开 http://127.0.0.1:8780/ 。
 
-> v0.1.0 沿用当前的看板页面，界面和交互会在后续版本优化。
+> 目前沿用最初的看板页面，界面和交互会在后续版本优化。
 
 - **顶栏**：需要你处理的事项（待审批拆分、待确认交付、已升级的任务、新留言），点一下就跳过去。
 - **左栏**：所有目标和完成进度；可以新建目标。
@@ -339,10 +347,21 @@ src/agent_hub/
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式
   compat.py      平台差异：进程存活检查、进程组、结束进程树、WSL 检测
-windows/         Windows 安装脚本、启动脚本和快捷方式（agent-hub 运行在 WSL2 里）
   submissions.py 固定版本：快照、提交清单、历史索引、验收运行目录、快照上限
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）
   prompts/       各角色的工作说明（作为 MCP instructions 下发）
 tests/           规则测试 + 通过 MCP 客户端的端到端测试
+windows/         Windows 安装脚本、启动脚本和快捷方式（agent-hub 运行在 WSL2 里）
+scripts/         发布脚本
 ```
+
+## 发布
+
+在要发布的提交上更新 `src/agent_hub/__init__.py` 的版本号和 CHANGELOG，打 tag 后运行：
+
+```bash
+bash scripts/build-release.sh ~/.venvs/agent-hub/bin/python
+```
+
+`dist/` 下生成 Linux 的 wheel 和 sdist、Windows 安装包 `agent-hub-windows-v<版本>.zip` 和 `SHA256SUMS.txt`，上传到 GitHub Release。

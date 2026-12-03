@@ -1,6 +1,8 @@
 # 更新日志
 
-## 未发布
+## v0.2.0（2026-12-03）
+
+这一版接入了其他 agent，并支持 Windows。守护进程改为通过 ACP 驱动 agent；可以扫描本机的 ACP agent 并选择接入；多个主 agent 可以按分类分管目标；Windows 上通过 WSL2 运行，有安装脚本和桌面快捷方式。发布页提供 Linux（Python 包）和 Windows（安装包）两种下载。
 
 ### 变化
 
@@ -11,6 +13,7 @@
 - **Windows 支持（WSL2）**（#13）：Claude Code 的沙箱只在 WSL2 里可用，agent-hub 和 agent 在 Windows 上运行在 WSL2 里。新增 `windows/install.ps1`（检查或安装 WSL2，在 WSL 里装好依赖、agent-hub 和 Claude Code，创建桌面快捷方式）和 `windows/agent-hub.ps1`（双击选择项目，在 WSL2 里启动守护进程和看板并打开浏览器；同一项目已在运行时直接打开，端口被占用时换端口；可停止）。项目可以放在 WSL 的 Linux 目录或 Windows 盘上（后者会提醒变慢）。
 - 原生 Windows 和 WSL1 上 `agent-hub up` / `start` 明确拒绝并提示改用 WSL2；新增 `agent-hub doctor` 检查环境。
 - 进程处理改为跨平台（`compat.py`）：存活检查不再使用 Windows 上会结束进程的 `os.kill(pid, 0)`；进程组、结束进程树、停止请求按平台实现；`agent-hub down` 改为写停止请求文件，不再依赖 POSIX 信号；启动命令先解析成完整路径（Windows 上的 `npx.cmd`）。
+- 新增发布脚本 `scripts/build-release.sh`：从 tag 生成 Linux 的 wheel / sdist 和 Windows 安装包（`agent-hub-windows-v<版本>.zip`，带 `VERSION` 文件，`install.ps1` 据此在 WSL 里安装同一版本）。
 - 新增 GitHub Actions：Linux 跑完整测试，Windows 跑跨平台模块测试和 PowerShell 脚本检查（5.1 和 7）。
 - **多个主 agent 分管**（#15）：目标增加分类和负责的主 agent；主 agent 用 `--types` 配置分管的分类（不配置为通用主 agent）。新目标按分类交给分管的主 agent（同类选最空闲的），没有对应分类时交给通用主 agent。待办、留言、升级和合并只交给负责人，主 agent 只能修改自己负责的目标；新增 `transfer_goal` 工具、`agent-hub goal new -c` 和 `agent-hub goal assign`，看板可选分类和改派。`agent-hub init` / `add-agent` 会在黑板上登记（离线）agent，让还没启动的主 agent 也能被分派。
 - 真机验证（DeepSeek Harness 以 generic 模式在 Ubuntu 上跑通完整流程）发现的问题：

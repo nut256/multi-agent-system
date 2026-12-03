@@ -253,3 +253,32 @@ def test_web_create_with_category_and_assign(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_add_agent_role_conflict_keeps_existing_config(tmp_path, monkeypatch):
+    """同名但角色不同：先校验再写文件，原有配置不被覆盖（#22）。"""
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+    hub = tmp_path / ".agent-hub"
+    files = [hub / "mcp" / "worker.json", hub / "claude" / "worker.json"]
+    before = [f.read_text() for f in files]
+    with pytest.raises(SystemExit, match="已登记为 worker"):
+        cli_main(["add-agent", "worker", "--role", "orchestrator"])
+    assert [f.read_text() for f in files] == before
+    assert Board(hub / "board.db").get_agent("worker")["role"] == "worker"
+
+
+def test_add_agent_rolls_back_registration_when_writing_fails(tmp_path, monkeypatch):
+    import agent_hub.cli as cli
+
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+
+    def fail(*args, **kwargs):
+        raise OSError("磁盘已满")
+
+    monkeypatch.setattr(cli, "write_agent_settings", fail)
+    with pytest.raises(OSError):
+        cli_main(["add-agent", "new-lead", "--role", "orchestrator", "--types", "frontend"])
+    with pytest.raises(BoardError, match="new-lead"):
+        Board(tmp_path / ".agent-hub" / "board.db").get_agent("new-lead")  # 登记已撤销

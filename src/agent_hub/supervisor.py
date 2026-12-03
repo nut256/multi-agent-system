@@ -590,4 +590,3 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
     return pid
-

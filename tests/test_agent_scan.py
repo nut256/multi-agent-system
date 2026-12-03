@@ -227,3 +227,34 @@ def test_check_never_probes_agents_not_found_locally(project, capsys, monkeypatc
     assert probed and all(cmd[0] != "npx" or cmd[-1].startswith("@agentclientprotocol/claude") for cmd in probed)
     assert not any("npx-agent@0.2.0" in cmd for cmd in probed)
     assert "本机没装的不会被下载和运行" in capsys.readouterr().out
+
+
+def test_registry_cache_is_kept_per_source(machine, monkeypatch):
+    """换了清单地址又连不上时，不能借用另一个地址的缓存。"""
+    a, b = "http://127.0.0.1:9/a.json", "http://127.0.0.1:9/b.json"
+    cache_a = acp_agents.cache_path(a)
+    assert cache_a != acp_agents.cache_path(b)
+    cache_a.parent.mkdir(parents=True, exist_ok=True)
+    cache_a.write_text(json.dumps({"version": "1.0.0", "agents": [
+        {"id": "only-in-a", "name": "A", "version": "1", "distribution": {}}]}))
+    monkeypatch.setenv("AGENT_HUB_ACP_REGISTRY", a)
+    assert [x["id"] for x in load_registry(timeout=2).agents] == ["only-in-a"]
+    monkeypatch.setenv("AGENT_HUB_ACP_REGISTRY", b)
+    r = load_registry(timeout=2)
+    assert r.source == "内置" and [x["id"] for x in r.agents] == ["claude-acp"]
+
+
+def test_non_claude_agent_gets_cancel_even_if_claude_launcher_is_global(project, monkeypatch):
+    """全局设为 claude 只影响 Claude Code；其他 ACP agent 超时时仍先收到 session/cancel。"""
+    hub, _ = project
+    cli_main(["add-agent", "fb", "--role", "orchestrator", "--agent", "fake-bin", "--allow-unsandboxed"])
+    log = hub.parent / "acp.jsonl"
+    monkeypatch.setenv("FAKE_ACP_LOG", str(log))
+    monkeypatch.setenv("FAKE_ACP_SLEEP", "30")
+    Board(hub / "board.db").create_goal("x")
+    sup = Supervisor(hub, ["fb"], SupervisorConfig(launcher="claude", claude_cmd="claude", run_timeout=5))
+    sup.tick(0)
+    time.sleep(2)  # 等会话建立、进入 prompt
+    sup.tick(10)
+    assert sup.slots["fb"].proc is None
+    assert json.loads(log.read_text().splitlines()[-1]).get("cancel_received") is True

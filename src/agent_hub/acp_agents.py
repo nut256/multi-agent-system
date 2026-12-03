@@ -283,4 +283,3 @@ def describe(launch: dict[str, Any] | None) -> str:
     if launch is None:
         return "Claude Code"
     return f"{launch.get('name', launch.get('agent'))}{'' if launch.get('sandbox') else '（无沙箱）'}"
-

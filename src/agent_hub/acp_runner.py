@@ -176,7 +176,19 @@ async def run(spec: dict[str, Any]) -> int:
                 client.flush_text()
                 return EXIT_CANCELLED
         stop.cancel()
-        response = prompt.result()
+        try:
+            response = prompt.result()
+        except RequestError as e:
+            client.flush_text()
+            # 限额在首条 usage_update 之前触发时，适配器把信息放在错误的 data 中。
+            data = e.data if isinstance(e.data, dict) else {}
+            limit = data.get("rateLimit")
+            if not isinstance(limit, dict):
+                limit = client.rate_limit
+            if data.get("errorKind") == "rate_limit" or _limit_hit(limit):
+                _report_limit(limit or {})
+                return EXIT_FAILED
+            raise
         client.flush_text()
         if _limit_hit(client.rate_limit):
             _report_limit(client.rate_limit)
@@ -203,3 +215,4 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+

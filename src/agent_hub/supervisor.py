@@ -323,15 +323,25 @@ class Supervisor:
     def _terminate(self, slot: Slot, grace: float = 10.0) -> None:
         if slot.proc is None or slot.proc.poll() is not None:
             return
+        acp = self.config.launcher == "acp"
         try:
-            os.killpg(slot.proc.pid, signal.SIGTERM)
+            if acp:
+                # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
+                slot.proc.send_signal(signal.SIGTERM)
+            else:
+                os.killpg(slot.proc.pid, signal.SIGTERM)
             slot.proc.wait(timeout=grace)
         except (ProcessLookupError, subprocess.TimeoutExpired):
-            try:
-                os.killpg(slot.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            slot.proc.wait()
+            pass
+        else:
+            if not acp:
+                return
+        # ACP 运行器已结束或宽限期已到，再清理本轮进程组，避免遗留适配器或工具子进程。
+        try:
+            os.killpg(slot.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        slot.proc.wait()
 
     @staticmethod
     def _log_tail(slot: Slot, size: int = 4096) -> str:
@@ -537,4 +547,5 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
     return pid
+
 

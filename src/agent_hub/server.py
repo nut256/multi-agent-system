@@ -136,9 +136,21 @@ def build_server(
     if role == Role.ORCHESTRATOR:
 
         @tool
-        def list_goals(status: str | None = None) -> dict[str, Any]:
-            """列出目标。status 可选：open / plan_review / active / awaiting_acceptance / accepted / cancelled。"""
-            return {"goals": board.list_goals(status)}
+        def list_goals(status: str | None = None, mine_only: bool = False) -> dict[str, Any]:
+            """列出目标（含分类 category 和负责的主 agent owner）。
+
+            status 可选：open / plan_review / active / awaiting_acceptance / accepted / cancelled。
+            mine_only=True 只列出由你负责的目标。
+            """
+            return {"goals": board.list_goals(status, owner=name if mine_only else None)}
+
+        @tool
+        def transfer_goal(goal_id: int, to: str, reason: str) -> dict[str, Any]:
+            """把你负责的目标转交给另一个主 agent（用 list_agents(role="orchestrator") 查看各主 agent 分管的分类）。
+
+            目标明显不属于你分管的分类时使用。reason 写清楚为什么转交、已经做了什么，接手的主 agent 会收到留言。
+            """
+            return board.reassign_goal(goal_id, name, owner=to, reason=reason)
 
         @tool
         def list_agents(role: str | None = None, type: str | None = None) -> dict[str, Any]:
@@ -216,7 +228,7 @@ def build_server(
             合并的是这个版本确切的提交 SHA。合并成功后任务标记为已合并，依赖它的任务随之解锁。
             有冲突时自动撤销合并，把任务退回执行 agent 处理冲突（不计入打回次数）。
             """
-            with board.merging_task(task_id, submission_id) as t:
+            with board.merging_task(task_id, submission_id, name) as t:
                 sha = t["submission"]["sha"]
                 result = ws().merge(task_id, t["title"], name, sha=sha)
                 if result["merged"]:
@@ -230,7 +242,7 @@ def build_server(
         @tool
         def mark_merged(task_id: int) -> dict[str, Any]:
             """校验 Git 后标记已由人手动合并的任务。正常情况请用 merge_task。"""
-            with board.merging_task(task_id):
+            with board.merging_task(task_id, actor=name):
                 t = board.get_task(task_id)
                 latest = next((s for s in t["submissions"] if s["id"] == t["latest_submission_id"]), None)
                 commit = (latest or {}).get("sha") or next(

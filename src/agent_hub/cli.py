@@ -130,8 +130,11 @@ START_PROMPT = "Start working according to your agent-hub role. Communicate in C
 
 
 def write_agent_files(hub: Path, name: str, role: Role, types: list[str], description: str = "") -> tuple[Path, Path]:
-    """生成一个 agent 的 MCP 配置和安全配置。"""
-    return write_mcp_config(hub, name, role, types, description), write_agent_settings(hub, name, role)
+    """生成一个 agent 的 MCP 配置和安全配置，并在黑板上登记（离线），让新目标能按分类分派给还没启动的主 agent。"""
+    paths = write_mcp_config(hub, name, role, types, description), write_agent_settings(hub, name, role)
+    if (hub / DB_NAME).exists():
+        Board(hub / DB_NAME).register_agent(name, role, types, description, online=False)
+    return paths
 
 
 def configured_agents(hub: Path) -> list[tuple[str, Role]]:
@@ -465,15 +468,21 @@ def cmd_status(board: Board, args: argparse.Namespace) -> None:
 def cmd_goal(board: Board, args: argparse.Namespace) -> None:
     a = args.goal_cmd
     if a == "new":
-        g = board.create_goal(args.title, args.description or "")
-        print(f"已创建目标 G{g['id']}：{g['title']}。主 agent 会来拆分任务。")
+        g = board.create_goal(args.title, args.description or "", category=args.category)
+        who = f"由 {g['owner']} 负责拆分" if g["owner"] else "主 agent 会来拆分任务"
+        print(f"已创建目标 G{g['id']}：{g['title']}{'（分类：' + g['category'] + '）' if g['category'] else ''}。{who}。")
     elif a == "list":
-        for g in board.list_goals(args.status):
+        for g in board.list_goals(args.status, owner=args.owner):
             counts = "，".join(f"{STATUS_ZH.get(k, k)} {v}" for k, v in g["task_counts"].items())
-            print(f"  G{g['id']:<4} {zh(g['status']):<34} {g['title']}  {counts}")
+            who = f"[{g['category'] or '-'} / {g['owner'] or '未分派'}]"
+            print(f"  G{g['id']:<4} {zh(g['status']):<34} {who:<24} {g['title']}  {counts}")
+    elif a == "assign":
+        g = board.reassign_goal(args.id, HUMAN, owner=args.to, category=args.category, reason=args.message or "")
+        print(f"G{g['id']} 现在由 {g['owner']} 负责{'（分类：' + g['category'] + '）' if g['category'] else ''}。")
     elif a == "show":
         g = board.get_goal(args.id)
         print(f"G{g['id']}  {g['title']}   状态：{zh(g['status'])}")
+        print(f"  分类：{g['category'] or '-'}   负责的主 agent：{g['owner'] or '未分派'}")
         if g["description"]:
             print("  " + g["description"].replace("\n", "\n  "))
         print("\n任务：")
@@ -519,8 +528,9 @@ def cmd_task(board: Board, args: argparse.Namespace) -> None:
 
 
 def cmd_set_types(board: Board, args: argparse.Namespace) -> None:
-    a = board.set_agent_types(args.name, args.types.split(","))
-    print(f"{a['name']} 的任务类型已改为：{', '.join(a['types'])}（立即生效，无需重启）")
+    a = board.set_agent_types(args.name, [] if args.types.strip() == "-" else args.types.split(","))
+    what = "分管的分类" if a["role"] == Role.ORCHESTRATOR else "任务类型"
+    print(f"{a['name']} 的{what}已改为：{', '.join(a['types']) or '通用（不分管特定分类）'}（立即生效，无需重启）")
     cfg = board_dir(board) / "mcp" / f"{a['name']}.json"
     if cfg.exists():
         write_mcp_config(board_dir(board), a["name"], Role(a["role"]), a["types"], a["description"])
@@ -593,7 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("add-agent", help="增加一个 agent，生成它的 MCP 配置和安全配置")
     s.add_argument("name")
     s.add_argument("--role", required=True, choices=[r.value for r in Role])
-    s.add_argument("--types", help="任务类型，逗号分隔（执行 agent 必填）")
+    s.add_argument("--types", help="执行 agent：任务类型，逗号分隔（必填）；主 agent：分管的分类，不填表示通用主 agent")
     s.add_argument("--description")
     s.add_argument("--agent", help="用哪个 ACP agent（清单里的 ID，见 agent-hub agents scan；默认 Claude Code）")
     s.add_argument("--allow-unsandboxed", action="store_true",
@@ -631,17 +641,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--port", type=int, default=8780)
     s.add_argument("--allow-remote", action="store_true", help="允许监听非本机地址（看板没有登录功能，慎用）")
 
-    s = sub.add_parser("set-types", help="修改执行 agent 的任务类型（立即生效）")
+    s = sub.add_parser("set-types", help="修改执行 agent 的任务类型，或主 agent 分管的分类（立即生效）")
     s.add_argument("name")
-    s.add_argument("types", help="逗号分隔，如 backend,frontend,docs")
+    s.add_argument("types", help="逗号分隔，如 backend,frontend,docs；主 agent 用 - 表示通用（不分管特定分类）")
 
     g = sub.add_parser("goal", help="目标：新建、查看、审批、交付")
     gs = g.add_subparsers(dest="goal_cmd", required=True)
     x = gs.add_parser("new", help="提交一个新目标")
     x.add_argument("title")
     x.add_argument("-d", "--description")
+    x.add_argument("-c", "--category", help="分类，交给分管这个分类的主 agent（不填交给通用主 agent）")
     x = gs.add_parser("list")
     x.add_argument("--status")
+    x.add_argument("--owner", help="只看某个主 agent 负责的目标")
+    x = gs.add_parser("assign", help="改派目标：指定负责的主 agent，或改分类后按规则重新分派")
+    x.add_argument("id", type=int)
+    who = x.add_mutually_exclusive_group(required=True)
+    who.add_argument("--to", help="新的负责人（主 agent 名字）")
+    who.add_argument("--category", help="新的分类，按规则重新分派")
+    x.add_argument("-m", "--message", help="原因，会留言给接手的主 agent")
     x = gs.add_parser("show")
     x.add_argument("id", type=int)
     x.add_argument("-v", "--verbose", action="store_true", help="同时显示每个任务的验收标准")

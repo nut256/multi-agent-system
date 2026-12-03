@@ -1,0 +1,116 @@
+"""测试用的假 ACP agent：记录会话参数，按环境变量决定这一轮怎么结束、对黑板做什么。
+
+FAKE_ACP_LOG          记录调用的文件（每次一行 JSON：cwd、MCP 服务、_meta、切换过的模式、授权结果）
+FAKE_ACP_ACTION       对黑板的动作：submit_first（执行 agent 开始并提交第一个任务）
+FAKE_ACP_STOP         结束原因（默认 end_turn）
+FAKE_ACP_SLEEP        prompt 期间等待的秒数（可被 session/cancel 打断）
+FAKE_ACP_MODE         新会话的初始权限模式（默认 default）
+FAKE_ACP_ASK          非空时先请求一次工具授权，并记下客户端的回答
+FAKE_ACP_AUTH         非空时 session/new 返回“需要登录”
+FAKE_ACP_RATE_LIMIT   非空时发出一条用量上限的 usage_update，值为重置时间（Unix 时间戳）
+FAKE_ACP_CRASH        非空时 prompt 期间直接退出进程（模拟 agent 崩溃）
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from typing import Any
+
+import acp
+from acp.exceptions import RequestError
+from acp.schema import (AgentCapabilities, AgentMessageChunk, InitializeResponse, NewSessionResponse, PermissionOption,
+                        PromptResponse, SessionMode, SessionModeState, TextContentBlock, ToolCallUpdate, UsageUpdate)
+
+LOG = os.environ.get("FAKE_ACP_LOG")
+
+
+class FakeAgent:
+    def __init__(self) -> None:
+        self.conn: Any = None
+        self.record: dict[str, Any] = {}
+        self.cancelled = asyncio.Event()
+
+    def on_connect(self, conn: Any) -> None:
+        self.conn = conn
+
+    def _write(self) -> None:
+        if LOG:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(self.record, ensure_ascii=False) + "\n")
+
+    async def initialize(self, protocol_version: int, client_capabilities: Any = None, client_info: Any = None,
+                         **kwargs: Any) -> InitializeResponse:
+        self.record["client_capabilities"] = client_capabilities.model_dump(mode="json", by_alias=True) \
+            if client_capabilities else None
+        return InitializeResponse(protocol_version=protocol_version, agent_capabilities=AgentCapabilities())
+
+    async def new_session(self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any) -> NewSessionResponse:
+        if os.environ.get("FAKE_ACP_AUTH"):
+            raise RequestError.auth_required()
+        self.record.update({
+            "cwd": cwd, "process_cwd": os.getcwd(),
+            "mcp": [s.model_dump(mode="json", by_alias=True) for s in mcp_servers or []],
+            "meta": kwargs.get("field_meta") or {k: v for k, v in kwargs.items()},
+            "env_claude": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
+        })
+        modes = [SessionMode(id=m, name=m) for m in ("default", "acceptEdits", "plan", "auto")]
+        return NewSessionResponse(session_id="fake-session", modes=SessionModeState(
+            current_mode_id=os.environ.get("FAKE_ACP_MODE", "default"), available_modes=modes))
+
+    async def set_session_mode(self, session_id: str, mode_id: str, **kwargs: Any) -> None:
+        self.record["set_mode"] = mode_id
+
+    async def cancel(self, session_id: str, **kwargs: Any) -> None:
+        self.record["cancel_received"] = True
+        self.cancelled.set()
+
+    async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
+        self.record["prompt"] = prompt[0].text
+        if os.environ.get("FAKE_ACP_CRASH"):
+            self._write()
+            os._exit(9)
+        if os.environ.get("FAKE_ACP_ACTION") == "submit_first":
+            args = self.record["mcp"][0]["args"]
+            db, name = args[args.index("--db") + 1], args[args.index("--name") + 1]
+            from agent_hub.board import Board
+
+            board = Board(db)
+            task = board.inbox(name)["my_tasks"][0]
+            if task["status"] != "in_progress":
+                board.start_task(name, task["id"])
+            board.submit_task(name, task["id"], "假 ACP agent 提交")
+        if os.environ.get("FAKE_ACP_ASK"):
+            answer = await self.conn.request_permission(
+                session_id=session_id,
+                tool_call=ToolCallUpdate(tool_call_id="t1", title="rm -rf /", status="pending"),
+                options=[PermissionOption(option_id="yes", name="允许", kind="allow_once"),
+                         PermissionOption(option_id="no", name="拒绝", kind="reject_once")],
+            )
+            self.record["permission_answer"] = answer.outcome.model_dump(mode="json", by_alias=True)
+        await self.conn.session_update(session_id=session_id, update=AgentMessageChunk(
+            content=TextContentBlock(text="假 ACP agent 完成了这一轮")))
+        if os.environ.get("FAKE_ACP_RATE_LIMIT"):
+            await self.conn.session_update(session_id=session_id, update=UsageUpdate(
+                used=1, size=10, field_meta={"_claude/rateLimit": {
+                    "status": "rejected", "resetsAt": int(os.environ["FAKE_ACP_RATE_LIMIT"])}}))
+        sleep = float(os.environ.get("FAKE_ACP_SLEEP", "0"))
+        if sleep:
+            try:
+                await asyncio.wait_for(self.cancelled.wait(), timeout=sleep)
+            except asyncio.TimeoutError:
+                pass
+        self._write()
+        if self.cancelled.is_set():
+            return PromptResponse(stop_reason="cancelled")
+        return PromptResponse(stop_reason=os.environ.get("FAKE_ACP_STOP", "end_turn"))
+
+
+def main() -> None:
+    asyncio.run(acp.run_agent(FakeAgent()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

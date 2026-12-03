@@ -17,8 +17,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -43,8 +46,18 @@ RESET_RE = re.compile(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(?:\(([^)]+)
 LIMIT_FALLBACK_S = 1800  # 读不出重置时间时，等 30 分钟再试
 
 
+# ACP 运行器写进日志的用量上限标记（见 acp_runner.USAGE_LIMIT_MARK），resets_at 是 Unix 时间戳
+ACP_LIMIT_RE = re.compile(r"# agent-hub: usage-limit resets_at=(\d*)")
+
+
 def usage_limit_delay(text: str, now: datetime | None = None) -> float | None:
     """如果输出里是“用量已达上限”，返回距离重置还要等多少秒（多留 1 分钟）；否则返回 None。"""
+    acp = ACP_LIMIT_RE.search(text)
+    if acp:
+        if not acp.group(1):
+            return LIMIT_FALLBACK_S
+        current = (now or datetime.now().astimezone()).timestamp()
+        return max(int(acp.group(1)) - current, 0) + 60
     if not LIMIT_RE.search(text):
         return None
     m = RESET_RE.search(text)
@@ -80,6 +93,17 @@ REVIEW_PROMPT = (
 )
 
 
+# Claude Code 的 ACP 适配器（agentclientprotocol/claude-agent-acp）。版本锁定，升级前要在演示项目里实测。
+CLAUDE_ACP_PACKAGE = "@agentclientprotocol/claude-agent-acp@0.114.0"
+DEFAULT_ACP_AGENT = ["npx", "-y", CLAUDE_ACP_PACKAGE]
+LAUNCHERS = ("acp", "claude")
+
+
+def _env_acp_agent() -> list[str]:
+    value = os.environ.get("AGENT_HUB_ACP_AGENT", "").strip()
+    return shlex.split(value) if value else list(DEFAULT_ACP_AGENT)
+
+
 @dataclass
 class SupervisorConfig:
     poll_interval: float = 3.0
@@ -89,6 +113,13 @@ class SupervisorConfig:
     backoff_max: float = 300.0
     max_failures: int = 5
     claude_cmd: str = field(default_factory=lambda: os.environ.get("AGENT_HUB_CLAUDE", "claude"))
+    # acp：通过 ACP 适配器驱动 agent（默认）；claude：直接运行 `claude -p`（v0.1.0 的方式，作为退路保留）
+    launcher: str = field(default_factory=lambda: os.environ.get("AGENT_HUB_LAUNCHER", "acp"))
+    acp_agent: list[str] = field(default_factory=_env_acp_agent)
+
+    def __post_init__(self) -> None:
+        if self.launcher not in LAUNCHERS:
+            raise BoardError(f"AGENT_HUB_LAUNCHER 只能是 {' / '.join(LAUNCHERS)}，收到：{self.launcher}")
 
 
 @dataclass
@@ -207,7 +238,34 @@ class Supervisor:
 
     # ------------------------------------------------------------------ 拉起与回收
 
+    def acp_command(self, mcp: dict[str, Any], prompt: str, settings: Path, cwd: Path) -> list[str]:
+        """通过 ACP 运行一轮的命令：agent_hub.acp_runner 作为客户端驱动 claude-agent-acp。
+
+        安全配置原样交给 Claude Code：settings 文件里的沙箱和权限白名单照常生效。
+        不允许跳过权限确认；会话固定在 default 模式，需要授权的操作由运行器一律拒绝，效果等同 dontAsk。
+        """
+        claude = shutil.which(self.config.claude_cmd) or self.config.claude_cmd
+        spec = {
+            "agent": {"command": self.config.acp_agent, "env": {"CLAUDE_CODE_EXECUTABLE": claude}},
+            "cwd": str(cwd),
+            "prompt": prompt,
+            "mcp": {"name": "agent-hub", "command": mcp["command"], "args": mcp["args"], "env": mcp.get("env", {})},
+            "session_meta": {"claudeCode": {"options": {
+                "settings": str(settings),
+                "allowDangerouslySkipPermissions": False,
+                "extraArgs": {"strict-mcp-config": None},
+            }}},
+            "require_mode": "default",
+        }
+        return [sys.executable, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec, ensure_ascii=False)]
+
+    def agent_cwd(self, slot: Slot, run: dict[str, Any] | None = None) -> Path:
+        if run is not None:
+            return Path(run["run_dir"])  # 运行目录在领取后、启动前已经建好
+        return worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
+
     def command(self, slot: Slot, run: dict[str, Any] | None = None) -> list[str]:
+        cwd = self.agent_cwd(slot, run)
         cfg = json.loads(json.dumps(slot.mcp_config))
         args = cfg["mcpServers"]["agent-hub"]["args"]
         types = self.board.get_agent(slot.name)["types"]
@@ -221,6 +279,8 @@ class Supervisor:
         else:
             args += ["--mode", "cycle"]
             prompt, settings = CYCLE_PROMPT, settings_path(self.hub_dir, slot.name)
+        if self.config.launcher == "acp":
+            return self.acp_command(cfg["mcpServers"]["agent-hub"], prompt, settings, cwd)
         return [
             self.config.claude_cmd, "-p", prompt,
             "--settings", str(settings),
@@ -236,10 +296,8 @@ class Supervisor:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         slot.log_path = log_dir / f"{stamp}-{slot.run_count:04d}.log"
         log_dir.mkdir(parents=True, exist_ok=True)
-        if run is not None:
-            cwd = Path(run["run_dir"])  # 运行目录在领取后、启动前已经建好
-        else:
-            cwd = worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
+        cwd = self.agent_cwd(slot, run)
+        if run is None:
             cwd.mkdir(parents=True, exist_ok=True)
             write_agent_settings(self.hub_dir, slot.name, slot.role)
         with slot.log_path.open("wb") as log:

@@ -1,0 +1,249 @@
+"""ACP 启动方式（issue #14 第 1 步）：运行器的协议行为，以及守护进程通过 ACP 托管 agent。"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_hub.board import Board
+from agent_hub.cli import main as cli_main
+from agent_hub.supervisor import Supervisor, SupervisorConfig, usage_limit_delay
+
+FAKE = Path(__file__).with_name("fake_acp_agent.py")
+SRC = str(Path(__file__).resolve().parents[1] / "src")
+
+
+@pytest.fixture
+def acp_env(tmp_path, monkeypatch):
+    log = tmp_path / "acp.jsonl"
+    monkeypatch.setenv("FAKE_ACP_LOG", str(log))
+    monkeypatch.setenv("PYTHONPATH", SRC)
+    for key in [k for k in os.environ if k.startswith("FAKE_ACP_") and k != "FAKE_ACP_LOG"]:
+        monkeypatch.delenv(key)
+    return tmp_path, log
+
+
+def records(log: Path) -> list[dict]:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def spec(tmp_path: Path, **extra) -> dict:
+    return {
+        "agent": {"command": [sys.executable, str(FAKE)], "env": {"CLAUDE_CODE_EXECUTABLE": "/opt/claude"}},
+        "cwd": str(tmp_path),
+        "prompt": "处理一轮",
+        "mcp": {"name": "agent-hub", "command": sys.executable, "args": ["-m", "agent_hub.server", "--db", "x.db"]},
+        "session_meta": {"claudeCode": {"options": {"settings": "/s.json", "allowDangerouslySkipPermissions": False}}},
+        "require_mode": "default",
+        **extra,
+    }
+
+
+def run_runner(s: dict, timeout: float = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-m", "agent_hub.acp_runner", "--spec", json.dumps(s)],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+# ----------------------------------------------------------------------
+# 运行器
+# ----------------------------------------------------------------------
+
+def test_runner_passes_session_setup_and_logs_the_turn(acp_env):
+    tmp_path, log = acp_env
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "假 ACP agent 完成了这一轮" in r.stdout and "本轮结束（end_turn）" in r.stdout
+    rec = records(log)[-1]
+    assert rec["cwd"] == str(tmp_path) and rec["process_cwd"] == str(tmp_path)
+    assert rec["mcp"][0]["name"] == "agent-hub" and rec["mcp"][0]["args"][-1] == "x.db"
+    assert rec["meta"]["claudeCode"]["options"] == {"settings": "/s.json", "allowDangerouslySkipPermissions": False}
+    assert rec["env_claude"] == "/opt/claude"
+    caps = rec["client_capabilities"]  # 不提供终端和文件能力：agent 用自己的工具，Bash 留在它自己的沙箱里
+    assert caps["terminal"] is False
+    assert caps["fs"]["readTextFile"] is False and caps["fs"]["writeTextFile"] is False
+    assert "set_mode" not in rec
+
+
+def test_runner_forces_required_permission_mode(acp_env, monkeypatch):
+    tmp_path, log = acp_env
+    monkeypatch.setenv("FAKE_ACP_MODE", "auto")
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 0 and records(log)[-1]["set_mode"] == "default"
+    assert "权限模式 auto → default" in r.stdout
+
+
+def test_runner_rejects_every_permission_request(acp_env, monkeypatch):
+    tmp_path, log = acp_env
+    monkeypatch.setenv("FAKE_ACP_ASK", "1")
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 0
+    answer = records(log)[-1]["permission_answer"]
+    assert answer["outcome"] == "selected" and answer["optionId"] == "no"  # 选“拒绝”，不是“允许”
+    assert "[拒绝授权] rm -rf /" in r.stdout
+
+
+@pytest.mark.parametrize("stop, code", [("refusal", 3), ("max_tokens", 3), ("max_turn_requests", 3)])
+def test_runner_maps_abnormal_stop_reasons_to_failure(acp_env, monkeypatch, stop, code):
+    tmp_path, _ = acp_env
+    monkeypatch.setenv("FAKE_ACP_STOP", stop)
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == code and f"本轮结束（{stop}" in r.stdout
+
+
+def test_runner_reports_missing_login(acp_env, monkeypatch):
+    tmp_path, _ = acp_env
+    monkeypatch.setenv("FAKE_ACP_AUTH", "1")
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 2 and "未登录" in r.stdout
+
+
+def test_runner_marks_usage_limit_for_supervisor(acp_env, monkeypatch):
+    tmp_path, _ = acp_env
+    resets = int(time.time()) + 3600
+    monkeypatch.setenv("FAKE_ACP_RATE_LIMIT", str(resets))
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 1 and f"usage-limit resets_at={resets}" in r.stdout
+    delay = usage_limit_delay(r.stdout)
+    assert delay is not None and 3600 <= delay <= 3600 + 61
+
+
+def test_runner_cancels_turn_on_sigterm(acp_env, monkeypatch):
+    tmp_path, log = acp_env
+    monkeypatch.setenv("FAKE_ACP_SLEEP", "30")
+    proc = subprocess.Popen([sys.executable, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec(tmp_path))],
+                            stdout=subprocess.PIPE, text=True)
+    time.sleep(2)  # 等会话建立、进入 prompt
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=15)
+    assert proc.returncode == 130 and "取消本轮" in out
+    assert records(log)[-1]["cancel_received"] is True
+
+
+def test_runner_fails_cleanly_when_agent_crashes_or_is_missing(acp_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("FAKE_ACP_CRASH", "1")
+    r = run_runner(spec(tmp_path))
+    assert r.returncode == 1 and "ACP 运行失败" in r.stdout
+    r = run_runner(spec(tmp_path, agent={"command": [str(tmp_path / "没有这个命令")], "env": {}}))
+    assert r.returncode == 1 and "找不到 ACP agent 的启动命令" in r.stdout
+
+
+# ----------------------------------------------------------------------
+# 守护进程
+# ----------------------------------------------------------------------
+
+@pytest.fixture
+def hub(acp_env, monkeypatch):
+    tmp_path, log = acp_env
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+    return tmp_path / ".agent-hub", log
+
+
+def make(hub, names=None, **cfg) -> Supervisor:
+    hub_dir, _ = hub
+    return Supervisor(hub_dir, names, SupervisorConfig(launcher="acp", acp_agent=[sys.executable, str(FAKE)],
+                                                       claude_cmd="true", **cfg))
+
+
+def wait_done(sup: Supervisor, name: str, now: float, timeout: float = 20) -> None:
+    slot = sup.slots[name]
+    end = time.monotonic() + timeout
+    while slot.proc is not None and slot.proc.poll() is None and time.monotonic() < end:
+        time.sleep(0.05)
+    sup.tick(now)
+
+
+def new_task(board: Board) -> int:
+    g = board.create_goal("x")
+    t = board.create_task("orchestrator", g["id"], "t", "backend", "", ["ok"], assignee="worker")
+    board.submit_plan(g["id"], "orchestrator")
+    board.approve_plan(g["id"])
+    return t["id"]
+
+
+def test_default_launcher_is_acp_with_pinned_claude_adapter(monkeypatch):
+    monkeypatch.delenv("AGENT_HUB_LAUNCHER", raising=False)
+    monkeypatch.delenv("AGENT_HUB_ACP_AGENT", raising=False)
+    cfg = SupervisorConfig()
+    assert cfg.launcher == "acp"
+    assert cfg.acp_agent[:2] == ["npx", "-y"] and cfg.acp_agent[2].startswith("@agentclientprotocol/claude-agent-acp@0.")
+    monkeypatch.setenv("AGENT_HUB_ACP_AGENT", "/opt/bin/my-agent --acp")
+    assert SupervisorConfig().acp_agent == ["/opt/bin/my-agent", "--acp"]
+    monkeypatch.setenv("AGENT_HUB_LAUNCHER", "bogus")
+    with pytest.raises(Exception, match="AGENT_HUB_LAUNCHER"):
+        SupervisorConfig()
+
+
+def test_acp_command_carries_security_settings(hub):
+    hub_dir, _ = hub
+    sup = make(hub)
+    cmd = sup.command(sup.slots["worker"])
+    assert cmd[1:3] == ["-m", "agent_hub.acp_runner"]
+    s = json.loads(cmd[cmd.index("--spec") + 1])
+    assert s["cwd"].endswith(".worktrees/agents/worker") and "check_inbox" in s["prompt"]
+    assert s["mcp"]["args"][-2:] == ["--mode", "cycle"]
+    opts = s["session_meta"]["claudeCode"]["options"]
+    assert opts["settings"].endswith("claude/worker.json")
+    assert opts["allowDangerouslySkipPermissions"] is False and "strict-mcp-config" in opts["extraArgs"]
+    assert s["require_mode"] == "default"
+    orch = json.loads(sup.command(sup.slots["orchestrator"])[-1])
+    assert orch["cwd"] == str(hub_dir.parent.resolve())
+
+
+def test_supervisor_runs_worker_then_reviewer_over_acp(hub, monkeypatch):
+    hub_dir, log = hub
+    sup = make(hub, ["worker", "reviewer"])
+    board = Board(hub_dir / "board.db")
+    new_task(board)
+    monkeypatch.setenv("FAKE_ACP_ACTION", "submit_first")
+    sup.tick(0)
+    sup.slots["worker"].proc.wait(timeout=20)
+    monkeypatch.delenv("FAKE_ACP_ACTION")  # 只让 worker 提交；reviewer 在下一次 tick 才启动
+    sup.tick(1)  # 回收 worker；版本已发布：守护进程先领取，再通过 ACP 启动 reviewer
+    assert board.list_runtime()["worker"]["state"] == "idle"
+    run = sup.slots["reviewer"].run
+    assert run is not None
+    wait_done(sup, "reviewer", 3)
+    rev = [r for r in records(log) if r["mcp"][0]["args"][r["mcp"][0]["args"].index("--name") + 1] == "reviewer"][-1]
+    args = rev["mcp"][0]["args"]
+    assert args[args.index("--mode") + 1] == "review" and args[args.index("--run-id") + 1] == str(run["run_id"])
+    assert rev["cwd"] == run["run_dir"]  # 会话在本次验收运行的目录里
+    assert f"runs" in rev["meta"]["claudeCode"]["options"]["settings"]  # 按运行单独生成的配置
+    # 没有提交验收结果就结束：撤销领取，版本退回队列
+    assert board.get_run(run["run_id"])["status"] == "abandoned"
+    assert board.get_submission(run["submission"]["id"])["status"] == "queued"
+    log_text = Path(board.list_runtime()["worker"]["last_log"]).read_text()
+    assert "假 ACP agent 完成了这一轮" in log_text  # agent 的过程写进日志，agent-hub logs 照常可用
+
+
+def test_supervisor_acp_timeout_and_usage_limit(hub, monkeypatch):
+    hub_dir, _ = hub
+    board = Board(hub_dir / "board.db")
+    board.create_goal("x")
+    monkeypatch.setenv("FAKE_ACP_SLEEP", "30")
+    sup = make(hub, ["orchestrator"], run_timeout=5)
+    sup.tick(0)
+    proc = sup.slots["orchestrator"].proc
+    time.sleep(1.5)
+    sup.tick(10)  # 超时：先 SIGTERM（运行器取消本轮），宽限期后整组结束
+    assert proc.poll() is not None
+    rt = board.list_runtime()["orchestrator"]
+    assert rt["state"] == "backoff" and "超过 5 秒" in rt["detail"]
+
+    monkeypatch.delenv("FAKE_ACP_SLEEP")
+    monkeypatch.setenv("FAKE_ACP_RATE_LIMIT", str(int(time.time()) + 7200))
+    slot = sup.slots["orchestrator"]
+    slot.next_allowed = 0
+    board.post_message("human", "再看看", recipient="orchestrator")
+    sup.tick(100)
+    wait_done(sup, "orchestrator", 101)
+    rt = board.list_runtime()["orchestrator"]
+    assert rt["state"] == "rate_limited" and rt["failures"] == 1  # 用量上限不计入失败次数（沿用超时那次的 1）
+    assert slot.next_allowed > 101 + 7000

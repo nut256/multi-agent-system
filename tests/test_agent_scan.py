@@ -215,3 +215,15 @@ def test_supervisor_runs_non_claude_agent_with_its_own_command(project, monkeypa
     rec = json.loads(log.read_text().splitlines()[-1])
     assert rec["cwd"].endswith(".worktrees/agents/fb") and rec["mcp"][0]["name"] == "agent-hub"
     assert board.list_runtime()["fb"]["state"] == "idle"
+
+
+def test_check_never_probes_agents_not_found_locally(project, capsys, monkeypatch):
+    """--all --check 不会去下载并运行本机没装的 npx 包。"""
+    import agent_hub.acp_runner as runner
+
+    probed: list[list[str]] = []
+    monkeypatch.setattr(runner, "probe", lambda cmd, *a, **k: probed.append(cmd) or "可以使用")
+    cli_main(["agents", "scan", "--all", "--check"])
+    assert probed and all(cmd[0] != "npx" or cmd[-1].startswith("@agentclientprotocol/claude") for cmd in probed)
+    assert not any("npx-agent@0.2.0" in cmd for cmd in probed)
+    assert "本机没装的不会被下载和运行" in capsys.readouterr().out

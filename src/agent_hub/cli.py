@@ -221,7 +221,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
         return
     print("\n本机可接入的 agent：" if not args.all else "\n清单里的全部 agent：")
     for c in found:
-        if args.check and c.runnable and (c.found or args.all):
+        if args.check and c.runnable and c.found:  # 只探测本机发现的：没装的 npx 包会被下载并运行
             meta = {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False}}} if c.sandboxed else {}
             env = dict(c.env)
             if c.sandboxed:
@@ -237,6 +237,8 @@ def cmd_scan(args: argparse.Namespace) -> None:
         print(f"    沙箱：{'agent-hub 生成 Claude Code 的沙箱配置' if c.sandboxed else 'agent-hub 无法为它配置沙箱，接入需加 --allow-unsandboxed'}")
         if c.id in connected:
             print(f"    已接入：{', '.join(connected[c.id])}")
+    if args.check and args.all:
+        print("\n--check 只探测本机发现的 agent；本机没装的不会被下载和运行。")
     if not args.check:
         print("\n这里的“已安装”“登录信息”只是本机线索；加 --check 会实际启动 agent 握手并新建一个会话（不发送任务），确认能否使用。")
     print("接入示例：agent-hub add-agent be-2 --role worker --types backend --agent <ID>")

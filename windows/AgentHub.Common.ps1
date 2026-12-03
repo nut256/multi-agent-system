@@ -98,6 +98,20 @@ function Get-WslVersion([string]$Distro) {
     return 1
 }
 
+function Test-PortInUse([int]$Port) {
+    # API 不存在不代表端口空闲；普通 HTTP 服务和非 HTTP 服务都需要跳过。
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $connect = $client.ConnectAsync('127.0.0.1', $Port)
+        if (-not $connect.Wait(1000)) { return $true } # 超时也不当作空闲
+        return $client.Connected
+    } catch {
+        return $false
+    } finally {
+        $client.Close()
+    }
+}
+
 function Test-DashboardUp([int]$Port) {
     <# 看板是否在这个端口运行；在运行时返回它的数据库路径（用来判断是不是同一个项目），否则返回 $null。 #>
     try {
@@ -112,3 +126,4 @@ function Test-DashboardUp([int]$Port) {
 function Get-ProjectDbPath([string]$LinuxProject) {
     return ($LinuxProject.TrimEnd('/') + '/.agent-hub/board.db')
 }
+

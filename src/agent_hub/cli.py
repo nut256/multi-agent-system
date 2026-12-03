@@ -426,6 +426,8 @@ def check_platform(project: Path) -> None:
 
 def cmd_doctor(args: argparse.Namespace) -> None:
     """检查运行 agent-hub 需要的环境（Windows 安装脚本也会在 WSL2 里调用它）。"""
+    import subprocess
+
     from .acp_agents import CLAUDE_ACP_PACKAGE
     from .compat import IS_WINDOWS, wsl_version
 
@@ -449,11 +451,23 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     for exe, what, need in (("git", "Git", True), ("claude", "Claude Code", True), ("npx", "Node.js（npx）", True)):
         path = shutil.which(exe)
         line(bool(path) if need else None, what, path or "没有找到")
+    node_ok = False
+    node_version = "没有找到 node"
+    node = shutil.which("node")
+    if node:
+        try:
+            result = subprocess.run([node, "-p", "process.versions.node"], check=True,
+                                    capture_output=True, text=True, timeout=10)
+            node_version = result.stdout.strip()
+            node_ok = int(node_version.split(".", 1)[0]) >= 22
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            node_version = f"无法检查：{e}"
+    line(node_ok, "Node.js 版本", node_version + "（Claude ACP 适配器需要 22 以上）")
     if not IS_WINDOWS and sys.platform.startswith("linux"):
         for exe, what in (("bwrap", "bubblewrap（沙箱）"), ("socat", "socat（沙箱网络）")):
             path = shutil.which(exe)
             line(bool(path), what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat）")
-    if args.check and shutil.which("claude") and shutil.which("npx"):
+    if args.check and node_ok and shutil.which("claude") and shutil.which("npx"):
         from .acp_runner import probe
 
         result = probe(["npx", "-y", CLAUDE_ACP_PACKAGE], {"CLAUDE_CODE_EXECUTABLE": shutil.which("claude") or "claude"},
@@ -798,3 +812,4 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+

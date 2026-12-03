@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -68,9 +69,13 @@ def platform_key() -> str:
     return f"{system}-{arch}"
 
 
-def cache_path() -> Path:
+def cache_path(source: str | None = None) -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "agent-hub" / "acp-registry.json"
+    source = source if source is not None else os.environ.get("AGENT_HUB_ACP_REGISTRY", REGISTRY_URL)
+    # 按完整来源地址隔离缓存，切换地址及离线回退时都不能借用其他来源的清单。
+    # 旧的 acp-registry.json 没有来源信息，无法安全归属，因此不复用。
+    key = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    return Path(base) / "agent-hub" / f"acp-registry-{key}.json"
 
 
 @dataclass
@@ -86,7 +91,7 @@ def load_registry(refresh: bool = False, max_age: float = 24 * 3600, timeout: fl
     if not src.startswith(("http://", "https://")):
         data = json.loads(Path(src).read_text(encoding="utf-8"))
         return Registry(data["agents"], f"本地文件 {src}")
-    cache = cache_path()
+    cache = cache_path(src)
     cached = None
     if cache.exists():
         try:
@@ -278,3 +283,4 @@ def describe(launch: dict[str, Any] | None) -> str:
     if launch is None:
         return "Claude Code"
     return f"{launch.get('name', launch.get('agent'))}{'' if launch.get('sandbox') else '（无沙箱）'}"
+

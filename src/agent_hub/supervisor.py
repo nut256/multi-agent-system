@@ -344,7 +344,8 @@ class Supervisor:
     def _terminate(self, slot: Slot, grace: float = 10.0) -> None:
         if slot.proc is None or slot.proc.poll() is not None:
             return
-        acp = self.config.launcher == "acp"
+        # 非 Claude agent 始终走 ACP；全局 launcher 只决定 Claude Code 的启动方式。
+        acp = not uses_claude(slot.launch) or self.config.launcher == "acp"
         try:
             if acp:
                 # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
@@ -589,3 +590,4 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
     return pid
+

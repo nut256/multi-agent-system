@@ -27,6 +27,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -61,10 +62,11 @@ class RunnerClient:
     白名单里的工具和沙箱里的 Bash 由 agent 自己放行；剩下需要授权的一律拒绝，效果等同 dontAsk。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, rate_limit_meta_key: str | None = None) -> None:
         self._text: list[str] = []
         self.tool_titles: dict[str, str] = {}
         self.rate_limit: dict[str, Any] | None = None
+        self.rate_limit_meta_key = rate_limit_meta_key
 
     def flush_text(self) -> None:
         if self._text:
@@ -103,9 +105,11 @@ class RunnerClient:
                 out(f"[{'工具失败' if update.status == 'failed' else '工具'}] {title}")
         elif kind == "usage_update":
             meta = getattr(update, "field_meta", None) or {}
-            limit = meta.get("_claude/rateLimit")
+            limit = meta.get("agent-hub/rateLimit")
+            if not isinstance(limit, dict) and self.rate_limit_meta_key:
+                limit = meta.get(self.rate_limit_meta_key)
             if isinstance(limit, dict):
-                self.rate_limit = limit
+                self.rate_limit = _normalize_limit(limit)
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         pass
@@ -116,6 +120,17 @@ class RunnerClient:
 
 def _limit_hit(limit: dict[str, Any] | None) -> bool:
     return bool(limit) and limit.get("status") not in (None, "allowed", "allowed_warning")
+
+
+def _normalize_limit(limit: dict[str, Any]) -> dict[str, Any]:
+    """公共限额格式允许绝对重置时间或 retryAfter 秒；厂商扩展由启动配置指定。"""
+    result = dict(limit)
+    resets = result.get("resetsAt", result.get("resets_at"))
+    retry = result.get("retryAfter", result.get("retry_after"))
+    if resets is None and isinstance(retry, (int, float)):
+        resets = time.time() + max(retry, 0)
+    result["resetsAt"] = resets
+    return result
 
 
 def _report_limit(limit: dict[str, Any]) -> None:
@@ -149,7 +164,11 @@ async def run(spec: dict[str, Any]) -> int:
 
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
-    client = RunnerClient()
+    # 兼容旧的 Claude spec；其他 agent 不读取 Claude 的扩展字段。
+    meta_key = spec.get("rate_limit_meta_key")
+    if meta_key is None and "claudeCode" in spec.get("session_meta", {}):
+        meta_key = "_claude/rateLimit"
+    client = RunnerClient(meta_key)
     agent = spec["agent"]
     env = {**os.environ, **agent.get("env", {})}
     mcp = spec["mcp"]
@@ -176,6 +195,9 @@ async def run(spec: dict[str, Any]) -> int:
                 return _report_auth(e)
             raise
         required = spec.get("require_mode")
+        if required and session.modes is None:
+            out(f"# agent-hub: agent 没有声明权限模式，无法确认必需的模式 {required}")
+            return EXIT_FAILED
         if required and session.modes is not None and session.modes.current_mode_id != required:
             await conn.set_session_mode(session_id=session.session_id, mode_id=required)
             out(f"# agent-hub: 权限模式 {session.modes.current_mode_id} → {required}")
@@ -202,11 +224,11 @@ async def run(spec: dict[str, Any]) -> int:
                 return _report_auth(e)
             # 限额在首条 usage_update 之前触发时，适配器把信息放在错误的 data 中。
             data = e.data if isinstance(e.data, dict) else {}
-            limit = data.get("rateLimit")
+            limit = data.get("rateLimit", data.get("rate_limit"))
             if not isinstance(limit, dict):
                 limit = client.rate_limit
-            if data.get("errorKind") == "rate_limit" or _limit_hit(limit):
-                _report_limit(limit or {})
+            if e.code == 429 or data.get("errorKind") == "rate_limit" or _limit_hit(limit):
+                _report_limit(_normalize_limit(limit or data))
                 return EXIT_FAILED
             raise
         client.flush_text()

@@ -6,14 +6,14 @@
 
 ## 安装
 
-在 Windows 上请看下文“在 Windows 上使用（WSL2）”。
+Windows 的安装包和桌面快捷方式使用 WSL2。只使用支持原生 Windows 的 ACP agent 时，也可以直接用 Python 安装并运行命令行。
 
 安装 agent-hub 只需要 Python 3.11+。运行哪些 agent 决定其他依赖：
 
 - **Claude Code（默认的 agent）**：`agent-hub init` 生成的三个 agent 都是 Claude Code，需要安装并登录 Claude Code，以及 Node.js 22+（用 `npx` 运行 ACP 适配器）；Linux 上的沙箱还需要 `bubblewrap` 和 `socat`。
 - **只用其他 agent**：不需要 Claude 账号。用 `agent-hub init --no-agents` 初始化，再按“接入其他 agent”扫描并接入；这些 agent 目前没有 agent-hub 能配置的沙箱。
 
-`agent-hub doctor` 按项目里实际配置的 agent 检查：有 Claude Code agent 时才要求 Claude Code、Node.js 22+ 和沙箱工具，否则只提醒。
+`agent-hub doctor` 检查项目里每个实例的实际启动命令，包括绝对路径和 uvx 等启动器。只有 Claude 的默认 ACP 适配器要求 Node.js 22+；只有启用 Claude 沙箱时要求沙箱依赖。`--check` 会按各实例自己的命令和会话参数握手确认登录。
 
 安装发布版本（当前为 v0.2.0）。可以从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 wheel 安装：
 
@@ -40,12 +40,12 @@ python3 -m venv ~/.venvs/agent-hub
 
 ## 在 Windows 上使用（WSL2）
 
-agent 的沙箱依赖 Claude Code 的沙箱，而它只在 Linux、macOS 和 **WSL2** 上可用（原生 Windows 上没有沙箱，WSL1 也不行）。所以在 Windows 上，agent-hub 和 agent 都运行在 WSL2 里；在原生 Windows 上运行 `agent-hub up` / `agent-hub start` 会直接拒绝，不会在没有沙箱的情况下运行 agent。
+Claude Code 的沙箱只在 Linux、macOS 和 WSL2 上可用。`up` 只检查本次选中实例的沙箱需求，`start` 只检查要启动的实例；需要 Claude 沙箱时，原生 Windows 和 WSL1 会被拒绝。以 `--allow-unsandboxed` 接入的其他 ACP agent 可以在其自身支持的平台运行。下面的安装包和快捷方式专门使用 WSL2。
 
 **安装**：从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 `agent-hub-windows-v<版本>.zip` 并解压，右键 `install.ps1` 选“使用 PowerShell 运行”（或在 PowerShell 里运行 `powershell -ExecutionPolicy Bypass -File install.ps1`）。安装包会在 WSL 里安装同一版本的 agent-hub；从克隆的仓库运行 `windows\install.ps1` 时安装 `main`，可以用 `-Ref <标签>` 指定版本。它会：
 
 1. 检查 WSL2：没有 WSL 时帮你运行 `wsl --install -d Ubuntu`（需要管理员权限和重启）；发行版是 WSL1 时帮你转换成 WSL2。
-2. 在 WSL 里安装依赖（git、Python、Node.js、bubblewrap、socat，用 apt，会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），没有 Claude Code 时询问是否用官方脚本安装（只用其他 agent 时可以跳过），最后运行 `agent-hub doctor` 检查环境。
+2. 在 WSL 里安装 git、Python，并按选择安装 Node.js 和 Claude 沙箱依赖（bubblewrap、socat；用 apt 时会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），没有 Claude Code 时询问是否用官方脚本安装（只用其他 agent 时可以跳过），最后运行 `agent-hub doctor` 检查环境。
 3. 在桌面创建快捷方式：**agent-hub**（启动上次的项目）、**agent-hub（选择项目）**、**停止 agent-hub**。
 
 使用 Claude Code 时，装好后在 WSL 里运行一次 `claude`，执行 `/login` 登录。
@@ -82,7 +82,7 @@ agent-hub init
 agent-hub up --web
 ```
 
-守护进程会托管所有 agent，`--web` 同时启动网页看板（http://127.0.0.1:8780/）。agent 不会一直开着：**某个 agent 有新的待办时，守护进程才拉起它处理一轮**，处理完就退出，所以没有工作时不消耗 token。每个 agent 都在沙箱和权限白名单下运行（见下文“agent 安全配置”）。
+守护进程会托管所有 agent，`--web` 同时启动网页看板（http://127.0.0.1:8780/）。agent 不会一直开着：**某个 agent 有新的待办时，守护进程才拉起它处理一轮**，处理完就退出，所以没有工作时不消耗 token。Claude 实例使用沙箱和权限白名单，其他 ACP agent 按接入时同意的无沙箱方式运行。
 
 也可以不用守护进程，手动在 3 个终端里分别启动长期运行的 agent，方便直接观察和对话：
 
@@ -133,7 +133,7 @@ agent-hub goal accept 1
 | 有新事才拉起 | 出现新的待办或留言时，通过 ACP 拉起对应 agent 处理一轮（见下文“通过 ACP 驱动 agent”），处理完退出。一轮之后还留着的事项（例如主 agent 在等人决定）不会反复触发 |
 | 没做完会续跑 | 正常退出但手上还有做到一半的任务，最多续跑 2 轮；仍没做完就给人留言 |
 | 异常自动重启 | 启动失败、异常退出或单轮超时（默认 30 分钟）后按 10 秒、20 秒、40 秒……退避重试，最长 5 分钟；连续失败 5 次就暂停该 agent 并给人留言，其他 agent 继续工作 |
-| 用量上限 | 遇到 Claude 订阅的用量上限时不算失败，等到提示里的重置时间再拉起，只通知一次 |
+| 用量上限 | ACP 返回可识别的限额信息时不算失败，等到重置时间再拉起，只通知一次；Claude 的旧 CLI 提示仍兼容 |
 | 保持在线 | 托管期间 agent 一直算在线，空闲时不会被判离线、收回任务 |
 | reviewer 先领取再启动 | 有等待验收的版本时，守护进程先替 reviewer 领取一个版本、建好本次运行目录、生成只包含这个目录的配置，再启动会话；会话结束没有结果就撤销领取，版本退回队列。多个 reviewer 空闲时按入队顺序各领一条 |
 
@@ -156,7 +156,7 @@ agent-hub goal accept 1
 - 超时或 `agent-hub down` 时，先通过 ACP 取消本轮，宽限期后再结束整组进程。
 - 日志（`agent-hub logs`）记录 agent 的回复、用到的工具、被拒绝的授权和本轮的结束原因。
 
-`agent-hub start` 和手动的 `agent-hub start reviewer` 是给人直接观察和对话用的，仍然直接启动 Claude Code。
+`agent-hub start <名字>` 在前台运行该实例。Claude Code 保留直接对话界面；其他 ACP agent 处理当前一轮待办后退出，可以用 `--prompt` 指定本轮提示。reviewer 在前台循环领取，每次会话只处理一个固定提交，所有 agent 都使用同一条领取和回收路径。
 
 需要退回 v0.1.0 的方式时，设置 `AGENT_HUB_LAUNCHER=claude`。
 
@@ -185,14 +185,14 @@ worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收
 1. agent-hub 在沙箱外提交工作区，记下完整 SHA 和开发基线 SHA，用 `git archive` 导出快照到 `.agent-hub/submissions/T<任务>/S<提交>/code/`（没有 `.git`；文件和目录去掉写权限，没有沙箱的 agent 也不会误写），写提交清单，并保留引用 `refs/agent-hub-submission-<ID>` 防止提交被清理。
 2. 准备好之后才在一个事务里发布：版本进入队列（`queued`），worker 本轮开发结束。
 3. **验收期间 worker 可以继续开发**：再 `start_task` 开启下一轮，发布的新版本排进队列。同一任务里还在排队的旧版本记为“已被替代”，只验收最新的；正在验收的旧版本照常完成，结论只留档，并以留言转给 worker。
-4. 守护进程先领取一个版本，再启动 reviewer。每次验收运行有自己的目录 `.worktrees/reviewers/<reviewer>/S<提交>/R<运行>/`：`work/` 是快照的副本（测试在这里跑），`output/` 放证据。reviewer 只能写这个目录，只能对绑定的这个版本提交结果。实际运行的检查要把原始输出保存到 `output/`，否则 `pass` / `reject` 会被拒绝（`criteria_unclear` 除外）；reviewer 的索引会记下这些证据文件。
+4. 守护进程先领取一个版本，再启动 reviewer。每次验收运行有自己的目录 `.worktrees/reviewers/<reviewer>/S<提交>/R<运行>/`：`work/` 是快照的副本（测试在这里跑），`output/` 放证据。Claude 沙箱限制 reviewer 只能写这个目录；所有 reviewer 的黑板工具都只允许对绑定的这个版本提交结果。实际运行的检查要把原始输出保存到 `output/`，否则 `pass` / `reject` 会被拒绝（`criteria_unclear` 除外）；reviewer 的索引会记下这些证据文件。
 5. 主 agent 合并时要指定 `submission_id`：必须是任务最新的、已通过验收的版本，合并的是它确切的 SHA；worker 开着新的开发轮次时不能合并。
 
 要求或验收标准被修改后，任务的要求版本会加一；按旧要求验收的结果只留档，不能用来确认新要求。代码快照最多保留 50 份，超出时删除最旧且不受保护的（排队、验收中、已通过未合并的受保护），被删的可以按 SHA 重新生成。worker 和 reviewer 的逐次索引在 `.agent-hub/history/` 下。
 
 ## agent 安全配置
 
-`agent-hub start` 用 Claude Code 的两层机制限制 agent：
+Claude 适配器为 `start` 和 `up` 生成下面两层配置。其他 ACP agent 不生成或套用这些配置，`policy apply` 也只更新 Claude 实例。agent-hub 仍拒绝所有 ACP 授权请求，但这不能替代操作系统沙箱：
 
 **1. 沙箱（系统级，Linux 上用 bubblewrap）**：所有 Bash 命令
 - 执行 agent 从 `.worktrees/agents/<名字>/` 启动，只能写自己的目录及其下的任务工作区；项目根目录、其他 agent 的目录和黑板目录 `.agent-hub/` 不可写
@@ -238,7 +238,7 @@ worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收
 
 从旧版本升级时，先停止已有 agent 和守护进程，再运行 `agent-hub policy apply` 并重新启动。启动命令会重新生成安全配置；已有任务工作区在下一次 `prepare_workspace` 时迁入其执行 agent 的目录。改派任务时也会迁移对应的工作区。修改 worker 类型以黑板记录为准，重新接入或启动新一轮不会覆盖看板、`set-types` 保存的类型。
 
-以上写入边界适用于默认沙箱策略和 `agent-hub start` / `up` 启动方式。自行扩大策略权限或关闭沙箱会改变隔离范围。这次路径调整尚未在真实 Linux Claude 沙箱中验证。
+以上写入边界适用于 Claude 实例的默认沙箱策略和 `agent-hub start` / `up` 启动方式。自行扩大策略权限或关闭沙箱会改变隔离范围。这次路径调整尚未在真实 Linux Claude 沙箱中验证。
 
 **注意事项**（实测得出）：
 - Linux 需要安装 `bubblewrap` 和 `socat`
@@ -273,7 +273,7 @@ agent-hub web
 
 | 命令 | 作用 |
 |---|---|
-| `agent-hub start <名字> [--print]` | 在沙箱和权限白名单下启动 agent（`--print` 只打印命令） |
+| `agent-hub start <名字> [--print]` | 按实例配置在前台启动；`--print` 只打印命令 |
 | `agent-hub policy show` / `apply` | 查看安全策略 / 按策略重新生成各 agent 的安全配置 |
 | `agent-hub web [--port 8780]` | 启动网页看板 |
 | `agent-hub status [--all]` | 需要你处理的事项、新留言（看过即标为已读，`--all` 连已读一起显示）、agent 状态、进度 |
@@ -281,7 +281,7 @@ agent-hub web
 | `agent-hub goal new/list/show/approve/reject/accept/reopen/cancel` | 目标管理与审批（`goal new -c <分类>` 指定分类） |
 | `agent-hub goal assign 3 --to fe-lead` / `--category frontend` | 改派目标：指定负责的主 agent，或改分类后按规则重新分派 |
 | `agent-hub task list/show/cancel` | 查看任务详情（含提交、产出、逐条验收结果） |
-| `agent-hub doctor [--check]` | 检查环境：平台（原生 Windows / WSL1 会提示改用 WSL2）、Git、Claude Code、Node.js、沙箱依赖；`--check` 实际确认 Claude Code 已登录 |
+| `agent-hub doctor [--check]` | 按实例检查平台、实际启动命令和依赖；`--check` 按各自的 ACP 命令确认登录 |
 | `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
 | `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入其他 agent”） |
 | `agent-hub msg "..." --task 3` / `--to worker` | 给 agent 留言 |
@@ -308,7 +308,28 @@ agent-hub add-agent be-2 --role worker --types backend --agent <ID>
 
 - **启动方式**：Claude Code 用 agent-hub 锁定版本的适配器；原生支持 ACP 的 agent，本机已安装时直接用本机命令，没装时用清单里锁定版本的 `npx` / `uvx` 包；只有二进制下载的 agent，需要先自行安装（agent-hub 不替你下载执行文件）。启动方式记在 `.agent-hub/launch/<名字>.json`，没有这个文件的 agent 使用默认的 Claude Code。
 - **沙箱**：目前只有 Claude Code 有 agent-hub 能配置的沙箱。接入其他 agent 必须加 `--allow-unsandboxed` 明确同意：agent-hub 无法限制它能写哪些文件、能否联网，只会拒绝它请求授权的操作。接入后 `agent-hub agents` 会标出“无沙箱”，`agent-hub up` 启动时也会提醒并给你留言。
-- 非 Claude Code 的 agent 只能由 `agent-hub up` 托管，`agent-hub start` 只用于直接和 Claude Code 对话。
+- 所有 ACP agent 都可以用 `up` 托管或用 `start` 在前台运行。Claude 专属的 `claudeCode.options`、工具权限和 `default` 模式不会传给其他 agent。
+
+### 初始化时选择 agent，或离线接入自定义命令
+
+初始化三个角色时可以直接指定同一种 ACP agent：
+
+```bash
+agent-hub init --agent <ID> --allow-unsandboxed
+```
+
+没有列入清单的 agent 可以直接指定 ACP 命令，无需联网或修改清单：
+
+```bash
+agent-hub init --agent my-agent --command 'my-agent --acp' --allow-unsandboxed
+agent-hub add-agent be-2 --role worker --types backend --agent my-agent --command 'my-agent --acp' --allow-unsandboxed
+```
+
+`--command` 也接受 JSON 字符串数组，适合包含空格和反斜杠的 Windows 路径。启动方式会保存到 `.agent-hub/launch/<名字>.json`。重复运行 `init` 不会清除已有实例的 agent 选择；显式指定 `--agent` 会更新初始三个实例。为兼容现有项目，不带选择参数的新 `init` 和缺少 launch 文件的旧实例仍默认使用 Claude Code。
+
+自定义 launch 文件可增加 `session_meta`、`require_mode`、`rate_limit_meta_key`，分别指定会话扩展、必需的 ACP 权限模式和厂商限额通知的 `_meta` 键。agent 没有声明所要求的权限模式时，本轮不会发送任务。generic 实例不会使用 Claude 的权限文件；即使手动写入 `sandbox: true`，agent-hub 也不会把它当作已配置沙箱。
+
+限额通知可使用公共键 `_meta["agent-hub/rateLimit"]`，值为 `{"status":"rejected","resetsAt":<Unix秒>}`，也支持 `retryAfter` 秒。结构化错误支持 `errorKind: "rate_limit"`、`rateLimit`，以及 429 错误码。其他无法识别的厂商格式按普通失败退避；可以用 `rate_limit_meta_key` 接入该 agent 的通知。只有 Claude 兼容路径解析旧 CLI 的英文限额提示。
 
 ### 直接接入 MCP 服务
 
@@ -328,8 +349,8 @@ python -m agent_hub.server --db /path/to/.agent-hub/board.db --name be-2 --role 
 | `AGENT_HUB_REQUIRE_DELIVERY_APPROVAL` | `true` | 全部完成后是否需要人确认交付 |
 | `AGENT_HUB_MAX_REJECTS` | `3` | 打回上限，达到后升级给主 agent |
 | `AGENT_HUB_HEARTBEAT_TIMEOUT` | `1800` | agent 多少秒没动静算离线，手上的任务会被收回 |
-| `AGENT_HUB_LAUNCHER` | `acp` | 守护进程启动 agent 的方式：`acp`（通过 ACP 适配器）或 `claude`（直接运行 `claude -p`） |
-| `AGENT_HUB_ACP_AGENT` | `npx -y @agentclientprotocol/claude-agent-acp@<版本>` | ACP agent 的启动命令（例如改用本地安装的适配器） |
+| `AGENT_HUB_LAUNCHER` | `acp` | Claude 实例的托管方式：`acp` 或直接运行 `claude -p`；其他实例始终使用自己的 ACP 命令 |
+| `AGENT_HUB_ACP_AGENT` | `npx -y @agentclientprotocol/claude-agent-acp@<版本>` | Claude ACP 适配器的启动命令（支持 JSON 数组）。切换到其他 agent 请用 `--agent` / `--command`，此变量保留 Claude 会话配置 |
 | `AGENT_HUB_CLAUDE` | `claude` | Claude Code 可执行文件 |
 
 ## 开发
@@ -347,7 +368,8 @@ src/agent_hub/
   server.py      MCP 服务，按角色暴露工具
   cli.py         人用的命令行工具
   workspace.py   任务工作区：代替 agent 执行 git 写操作（建 worktree、提交、同步、合并）
-  permissions.py 为每个 agent 生成 Claude Code 安全配置（沙箱 + 权限白名单）
+  permissions.py 为 Claude 实例生成安全配置（沙箱 + 权限白名单）
+  runtime.py     按实例配置处理启动命令、会话参数和权限配置
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式

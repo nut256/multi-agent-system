@@ -67,8 +67,10 @@ need=()
 command -v git >/dev/null || need+=(git)
 command -v python3 >/dev/null || need+=(python3)
 python3 -c 'import venv, ensurepip' 2>/dev/null || need+=(python3-venv)
-command -v bwrap >/dev/null || need+=(bubblewrap)
-command -v socat >/dev/null || need+=(socat)
+if ask "是否安装 Claude Code 的沙箱依赖（只用其他 agent 可以跳过）？"; then
+    command -v bwrap >/dev/null || need+=(bubblewrap)
+    command -v socat >/dev/null || need+=(socat)
+fi
 if ! node_ready; then
     command -v curl >/dev/null || need+=(curl)
     command -v tar >/dev/null || need+=(tar)

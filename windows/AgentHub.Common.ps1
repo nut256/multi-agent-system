@@ -99,14 +99,29 @@ function Get-WslVersion([string]$Distro) {
 }
 
 function Test-PortInUse([int]$Port) {
-    # API 不存在不代表端口空闲；普通 HTTP 服务和非 HTTP 服务都需要跳过。
+    # 端口是否被任何程序占用（不只是 agent-hub 的看板；#26）。
+    # 先尝试在 127.0.0.1 上独占绑定（只绑定不监听，不会触发防火墙提示）：绑定失败就是被占用。
+    # 不能只靠连接超时判断：Windows 连接已关闭的本机端口时会重试约 2 秒才返回“拒绝连接”。
+    $socket = New-Object System.Net.Sockets.Socket(
+        [System.Net.Sockets.AddressFamily]::InterNetwork,
+        [System.Net.Sockets.SocketType]::Stream,
+        [System.Net.Sockets.ProtocolType]::Tcp)
+    try {
+        $socket.ExclusiveAddressUse = $true
+        $socket.Bind((New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, $Port)))
+    } catch {
+        return $true
+    } finally {
+        $socket.Close()
+    }
+    # 能绑定 127.0.0.1 时，仍可能有程序监听在其他地址（例如 0.0.0.0）：再连一次，连得上就算占用
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $connect = $client.ConnectAsync('127.0.0.1', $Port)
-        if (-not $connect.Wait(1000)) { return $true } # 超时也不当作空闲
+        if (-not $connect.Wait(3000)) { return $true }  # 3 秒还没有结果：保守地当作占用
         return $client.Connected
     } catch {
-        return $false
+        return $false  # 拒绝连接：空闲
     } finally {
         $client.Close()
     }

@@ -41,7 +41,12 @@ $busyPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
 Check '被占用的端口' (Test-PortInUse $busyPort) $true
 Check '不是 agent-hub 的服务没有看板数据' ($null -eq (Test-DashboardUp $busyPort)) $true
 $listener.Stop()
-Check '释放后的端口' (Test-PortInUse $busyPort) $false
+Check '释放后的端口（Windows 连接已关闭的端口会重试约 2 秒）' (Test-PortInUse $busyPort) $false
+$anyListener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, 0)
+$anyListener.Start()
+$anyPort = ([System.Net.IPEndPoint]$anyListener.LocalEndpoint).Port
+Check '监听在 0.0.0.0 上的端口' (Test-PortInUse $anyPort) $true
+$anyListener.Stop()
 
 # 启动窗口的命令（#24）：路径只作为数据，脚本能解析，数据能原样还原
 $nasty = '/home/me/a&b "c" ''d'' $(rm -rf ~)/项目'

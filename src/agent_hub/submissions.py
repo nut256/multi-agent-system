@@ -9,7 +9,8 @@
         work/    快照的副本，测试在这里运行
         output/  验收证据和输出
 
-.agent-hub/ 对所有 agent 都不可写，所以快照、清单和索引对 agent 只读。
+.agent-hub/ 对有沙箱的 agent 不可写，所以快照、清单和索引对 agent 只读；快照文件本身也去掉了写权限，
+没有沙箱的 generic agent 也不会误写。
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .board import HUMAN, Board
-from .workspace import WORKTREES_DIR, Workspace, WorkspaceError, worker_root
+from .workspace import WORKTREES_DIR, Workspace, WorkspaceError, remove_tree, set_tree_writable, worker_root
 
 SNAPSHOT_CAP = 50
 
@@ -118,7 +119,7 @@ class SubmissionStore:
                 break
             if r["protected"]:
                 continue
-            shutil.rmtree(r["snapshot_path"], ignore_errors=True)
+            remove_tree(Path(r["snapshot_path"]))
             deleted.append(r["id"])
             excess -= 1
         protected = sum(1 for r in records if r["protected"])
@@ -141,15 +142,27 @@ class SubmissionStore:
         """建好一次验收运行的目录，把快照复制到 work/。必须在启动 reviewer 会话之前调用。"""
         sub = claim["submission"]
         run = self.run_dir(reviewer, sub["id"], claim["run_id"])
-        shutil.rmtree(run, ignore_errors=True)
+        remove_tree(run)
         work, output = run / "work", run / "output"
         output.mkdir(parents=True)
         code = self.ensure_snapshot(ws, sub)
         if code is not None:
             shutil.copytree(code, work, symlinks=True)
+            set_tree_writable(work, True)  # 快照是只读的，复制出来的副本要能运行测试、写缓存
         else:
             work.mkdir()
         return {"run_dir": run, "work": work, "output": output, "snapshot": code or Path()}
+
+    @staticmethod
+    def evidence_files(run_dir: str | Path | None) -> list[str]:
+        """本次验收运行 output/ 里的非空文件（相对路径，排好序）。"""
+        if not run_dir:
+            return []
+        output = Path(run_dir) / "output"
+        if not output.is_dir():
+            return []
+        return sorted(p.relative_to(output).as_posix() for p in output.rglob("*")
+                      if p.is_file() and p.stat().st_size > 0)
 
     def write_review_index(self, reviewer: str, submission: dict[str, Any], run: dict[str, Any],
                            review: dict[str, Any] | None) -> Path:
@@ -160,6 +173,7 @@ class SubmissionStore:
                 "sha": submission.get("sha"), "reviewer": reviewer, "status": run["status"],
                 "verdict": run.get("verdict"), "run_dir": run.get("run_dir"),
                 "evidence_dir": str(Path(run["run_dir"]) / "output") if run.get("run_dir") else None,
+                "evidence_files": self.evidence_files(run.get("run_dir")),
                 "manifest": str(self.submission_dir(submission["task_id"], submission["id"]) / "manifest.json"),
                 "review": review, "started_at": run["started_at"], "finished_at": run.get("finished_at"),
             },

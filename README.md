@@ -6,6 +6,8 @@
 
 ## 安装
 
+在 Windows 上请看下文“在 Windows 上使用（WSL2）”。
+
 需要 Python 3.11+ 和已登录的 Claude Code；守护进程默认通过 ACP 驱动 agent，还需要 Node.js（用 `npx` 运行适配器）。使用 agent 安全配置时，Linux 还需要安装 `bubblewrap` 和 `socat`。
 
 安装发布版本（当前为 v0.1.0）：
@@ -22,6 +24,27 @@ python3 -m venv ~/.venvs/agent-hub
 ```
 
 > 虚拟环境放在家目录，是因为项目所在磁盘不支持符号链接。下面的命令假设已把 `~/.venvs/agent-hub/bin` 加入 PATH，或者用完整路径调用。
+
+## 在 Windows 上使用（WSL2）
+
+agent 的沙箱依赖 Claude Code 的沙箱，而它只在 Linux、macOS 和 **WSL2** 上可用（原生 Windows 上没有沙箱，WSL1 也不行）。所以在 Windows 上，agent-hub 和 agent 都运行在 WSL2 里；在原生 Windows 上运行 `agent-hub up` / `agent-hub start` 会直接拒绝，不会在没有沙箱的情况下运行 agent。
+
+**安装**：下载或克隆这个仓库，右键 `windows\install.ps1` 选“使用 PowerShell 运行”（或在 PowerShell 里运行 `powershell -ExecutionPolicy Bypass -File windows\install.ps1`）。它会：
+
+1. 检查 WSL2：没有 WSL 时帮你运行 `wsl --install -d Ubuntu`（需要管理员权限和重启）；发行版是 WSL1 时帮你转换成 WSL2。
+2. 在 WSL 里安装依赖（git、Python、Node.js、bubblewrap、socat，用 apt，会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），没有 Claude Code 时询问是否用官方脚本安装，最后运行 `agent-hub doctor` 检查环境。
+3. 在桌面创建快捷方式：**agent-hub**（启动上次的项目）、**agent-hub（选择项目）**、**停止 agent-hub**。
+
+装好后在 WSL 里运行一次 `claude`，执行 `/login` 登录。
+
+**使用**：双击桌面上的 agent-hub，第一次会让你选择项目文件夹（必须是 git 仓库）。它会在 WSL2 里启动守护进程和看板（单独的窗口，关闭窗口或双击“停止 agent-hub”即可停止），看板就绪后自动打开浏览器。同一个项目已经在运行时直接打开看板；端口被别的项目占用时自动换一个。
+
+**项目放在哪里**：两种都可以。
+
+- **WSL 的 Linux 目录（推荐）**：例如 `~/code/todo`，在 Windows 里通过 `\\wsl$\Ubuntu\home\你的用户名\code\todo` 访问，或用 VS Code 的 WSL 模式编辑。速度快，沙箱稳定。
+- **Windows 盘**：例如 `C:\Users\你\code\todo`，在 WSL 里是 `/mnt/c/Users/你/code/todo`。用 Windows 工具更顺手，但 WSL2 访问 Windows 盘较慢，agent 的文件操作和沙箱都会明显变慢，agent-hub 会给出提醒。
+
+`windows\agent-hub.cmd` 是不经过安装、直接双击启动的版本（参数同 `agent-hub.ps1`，例如 `agent-hub.cmd -Choose`）。在 WSL 里也可以照常用命令行（`agent-hub up --web` 等），`agent-hub doctor` 随时检查环境。
 
 ## 快速开始
 
@@ -245,6 +268,7 @@ agent-hub web
 | `agent-hub goal new/list/show/approve/reject/accept/reopen/cancel` | 目标管理与审批（`goal new -c <分类>` 指定分类） |
 | `agent-hub goal assign 3 --to fe-lead` / `--category frontend` | 改派目标：指定负责的主 agent，或改分类后按规则重新分派 |
 | `agent-hub task list/show/cancel` | 查看任务详情（含提交、产出、逐条验收结果） |
+| `agent-hub doctor [--check]` | 检查环境：平台（原生 Windows / WSL1 会提示改用 WSL2）、Git、Claude Code、Node.js、沙箱依赖；`--check` 实际确认 Claude Code 已登录 |
 | `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
 | `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入其他 agent”） |
 | `agent-hub msg "..." --task 3` / `--to worker` | 给 agent 留言 |
@@ -314,6 +338,8 @@ src/agent_hub/
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式
+  compat.py      平台差异：进程存活检查、进程组、结束进程树、WSL 检测
+windows/         Windows 安装脚本、启动脚本和快捷方式（agent-hub 运行在 WSL2 里）
   submissions.py 固定版本：快照、提交清单、历史索引、验收运行目录、快照上限
   web.py         网页看板的服务端（标准库 http.server，JSON 接口）
   webui/         看板页面（原生 HTML/CSS/JS，无构建步骤）

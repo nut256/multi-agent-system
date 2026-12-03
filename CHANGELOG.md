@@ -8,7 +8,15 @@
 - 新增环境变量 `AGENT_HUB_LAUNCHER`（`acp` / `claude`）和 `AGENT_HUB_ACP_AGENT`；设置 `AGENT_HUB_LAUNCHER=claude` 可退回原来的方式。
 - 新增依赖：Python 包 `agent-client-protocol`；默认启动方式需要 Node.js（`npx`）。
 - **本机扫描**（#14 第 2 步）：`agent-hub agents scan` 以 ACP 官方 agent 清单为候选，列出本机可接入的 agent 及其状态、启动方式、能否配置沙箱；`--check` 实际握手确认能否使用、是否已登录。`agent-hub add-agent --agent <ID>` 接入其他 ACP agent，每个 agent 的启动方式记在 `.agent-hub/launch/<名字>.json`。非 Claude Code 的 agent 没有 agent-hub 能配置的沙箱，接入时必须加 `--allow-unsandboxed`，接入后会持续提醒。
+- **Windows 支持（WSL2）**（#13）：Claude Code 的沙箱只在 WSL2 里可用，agent-hub 和 agent 在 Windows 上运行在 WSL2 里。新增 `windows/install.ps1`（检查或安装 WSL2，在 WSL 里装好依赖、agent-hub 和 Claude Code，创建桌面快捷方式）和 `windows/agent-hub.ps1`（双击选择项目，在 WSL2 里启动守护进程和看板并打开浏览器；同一项目已在运行时直接打开，端口被占用时换端口；可停止）。项目可以放在 WSL 的 Linux 目录或 Windows 盘上（后者会提醒变慢）。
+- 原生 Windows 和 WSL1 上 `agent-hub up` / `start` 明确拒绝并提示改用 WSL2；新增 `agent-hub doctor` 检查环境。
+- 进程处理改为跨平台（`compat.py`）：存活检查不再使用 Windows 上会结束进程的 `os.kill(pid, 0)`；进程组、结束进程树、停止请求按平台实现；`agent-hub down` 改为写停止请求文件，不再依赖 POSIX 信号；启动命令先解析成完整路径（Windows 上的 `npx.cmd`）。
+- 新增 GitHub Actions：Linux 跑完整测试，Windows 跑跨平台模块测试和 PowerShell 脚本检查（5.1 和 7）。
 - **多个主 agent 分管**（#15）：目标增加分类和负责的主 agent；主 agent 用 `--types` 配置分管的分类（不配置为通用主 agent）。新目标按分类交给分管的主 agent（同类选最空闲的），没有对应分类时交给通用主 agent。待办、留言、升级和合并只交给负责人，主 agent 只能修改自己负责的目标；新增 `transfer_goal` 工具、`agent-hub goal new -c` 和 `agent-hub goal assign`，看板可选分类和改派。`agent-hub init` / `add-agent` 会在黑板上登记（离线）agent，让还没启动的主 agent 也能被分派。
+- 真机验证（DeepSeek Harness 以 generic 模式在 Ubuntu 上跑通完整流程）发现的问题：
+  - 代码快照导出后去掉写权限：没有沙箱的 generic agent 以前可以改动快照。验收副本 `work/` 仍可写，清理和重新导出会先恢复权限。
+  - 验收 agent 必须把实际运行的检查的原始输出存进 `output_dir`，否则 `pass` / `reject` 会被拒绝（`criteria_unclear` 不要求）；reviewer 索引新增 `evidence_files`。
+  - Windows 安装脚本：没装 WSL 时 Windows 自带的 `wsl.exe` 入口仍然存在，改为用 `wsl --status` 判断；修复 Windows PowerShell 5.1 下 wsl 的报错被当成异常、安装脚本直接退出的问题，以及 wsl 提示乱码。
 - agent 未登录或本轮进行中登录失效时，守护进程把它标为“等待登录”：不计入连续失败次数，只通知一次，每 5 分钟重试，登录后自动继续。
 
 ### 验证说明

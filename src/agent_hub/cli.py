@@ -15,6 +15,7 @@ from typing import Any
 from . import __version__
 from .acp_agents import CLAUDE_ID, describe, find, load_registry, read_launch, remove_launch, scan, uses_claude, write_launch
 from .board import HUMAN, Board, BoardConfig, BoardError
+from .compat import platform_problems
 from .models import GoalStatus, Role
 from .permissions import POLICY_FILE, load_policy, settings_path, start_command, write_agent_settings
 from .workspace import worker_root
@@ -170,6 +171,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         for name, _, _ in DEFAULT_AGENTS:
             print(f"  agent-hub start {name}")
         print("\nagent 运行在沙箱里：执行 agent 只能写自己的工作目录，主 agent 和验收 agent 对项目只读；默认不能联网。")
+    for warning in platform_problems(root)[1]:
+        print(f"\n提醒：{warning}")
     if not (root / ".git").exists():
         print("\n提示：该目录还不是 git 仓库。agent 用 git 分支和 worktree 协作，请先运行 `git init` 并做一次初始提交。")
 
@@ -275,6 +278,7 @@ def cmd_up(args: argparse.Namespace) -> None:
     from .supervisor import Supervisor, SupervisorConfig
 
     hub = find_db(args.db).parent
+    check_platform(hub.parent)
     config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
     sup = Supervisor(hub, args.names or None, config)
     claude_slots = [s for s in sup.slots.values() if uses_claude(s.launch)]
@@ -411,11 +415,78 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
             run_settings_path(hub, name, run_id).unlink(missing_ok=True)
 
 
+def check_platform(project: Path) -> None:
+    """运行 agent 之前：原生 Windows、WSL1 直接拒绝（没有沙箱）；WSL2 下项目在 Windows 盘上时提醒会变慢。"""
+    problem, warnings = platform_problems(project)
+    if problem:
+        raise SystemExit(problem)
+    for warning in warnings:
+        print(f"提醒：{warning}")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    """检查运行 agent-hub 需要的环境（Windows 安装脚本也会在 WSL2 里调用它）。"""
+    import subprocess
+
+    from .acp_agents import CLAUDE_ACP_PACKAGE
+    from .compat import IS_WINDOWS, wsl_version
+
+    project = Path(args.dir).resolve()
+    problems: list[str] = []
+
+    def line(ok: bool | None, what: str, detail: str = "") -> None:
+        mark = {True: "✓", False: "✗", None: "!"}[ok]
+        print(f"  {mark} {what}{'：' + detail if detail else ''}")
+        if ok is False:
+            problems.append(what)
+
+    print(f"agent-hub {__version__} 环境检查（项目目录：{project}）")
+    problem, warnings = platform_problems(project)
+    wsl = None if IS_WINDOWS else wsl_version()
+    where = "原生 Windows" if IS_WINDOWS else (f"WSL{wsl}" if wsl else sys.platform)
+    line(problem is None, "平台", f"{where}" + (f"。{problem}" if problem else ""))
+    for w in warnings:
+        line(None, "项目位置", w)
+    line(sys.version_info >= (3, 11), "Python", sys.version.split()[0] + ("" if sys.version_info >= (3, 11) else "，需要 3.11 以上"))
+    for exe, what, need in (("git", "Git", True), ("claude", "Claude Code", True), ("npx", "Node.js（npx）", True)):
+        path = shutil.which(exe)
+        line(bool(path) if need else None, what, path or "没有找到")
+    node_ok = False
+    node_version = "没有找到 node"
+    node = shutil.which("node")
+    if node:
+        try:
+            result = subprocess.run([node, "-p", "process.versions.node"], check=True,
+                                    capture_output=True, text=True, timeout=10)
+            node_version = result.stdout.strip()
+            node_ok = int(node_version.split(".", 1)[0]) >= 22
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            node_version = f"无法检查：{e}"
+    line(node_ok, "Node.js 版本", node_version + "（Claude ACP 适配器需要 22 以上）")
+    if not IS_WINDOWS and sys.platform.startswith("linux"):
+        for exe, what in (("bwrap", "bubblewrap（沙箱）"), ("socat", "socat（沙箱网络）")):
+            path = shutil.which(exe)
+            line(bool(path), what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat）")
+    if args.check and node_ok and shutil.which("claude") and shutil.which("npx"):
+        from .acp_runner import probe
+
+        result = probe(["npx", "-y", CLAUDE_ACP_PACKAGE], {"CLAUDE_CODE_EXECUTABLE": shutil.which("claude") or "claude"},
+                       {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False}}})
+        line(result == "可以使用", "Claude Code 登录", result + ("" if result == "可以使用" else "，请运行 claude 并执行 /login"))
+    elif not args.check:
+        line(None, "Claude Code 登录", "未检查；加 --check 会实际启动 Claude Code 确认")
+    if problems:
+        raise SystemExit(f"\n有 {len(problems)} 项需要处理：{'、'.join(problems)}")
+    print("\n环境检查通过。")
+
+
 def cmd_start(args: argparse.Namespace) -> None:
     hub = find_db(args.db).parent
     if not (hub / "mcp" / f"{args.name}.json").exists():
         raise SystemExit(f"没有名为 {args.name} 的 agent。可用：{', '.join(n for n, _ in configured_agents(hub)) or '无'}")
     role = dict(configured_agents(hub))[args.name]
+    if not args.print:
+        check_platform(hub.parent)
     launch = read_launch(hub, args.name)
     if not uses_claude(launch):
         raise SystemExit(f"{args.name} 使用 {describe(launch)}，只能由 agent-hub up 托管；agent-hub start 只用于直接和 Claude Code 对话")
@@ -628,6 +699,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run-timeout", type=float, default=1800.0, help="单轮最长运行秒数，超时终止")
 
     sub.add_parser("down", help="停止 agent-hub up 启动的守护进程")
+    s = sub.add_parser("doctor", help="检查运行 agent-hub 需要的环境（平台、Git、Claude Code、Node.js、沙箱依赖）")
+    s.add_argument("dir", nargs="?", default=".", help="项目目录（默认当前目录）")
+    s.add_argument("--check", action="store_true", help="实际启动 Claude Code 确认已登录")
     sub.add_parser("ps", help="查看守护进程托管的 agent 进程状态")
     sub.add_parser("queue", help="查看验收队列（排队中和验收中的版本）")
     s = sub.add_parser("logs", help="查看 agent 最近几轮的日志")
@@ -718,6 +792,8 @@ def main(argv: list[str] | None = None) -> None:
             return cmd_policy(args)
         if args.cmd == "up":
             return cmd_up(args)
+        if args.cmd == "doctor":
+            return cmd_doctor(args)
         if args.cmd == "down":
             return cmd_down(args)
         if args.cmd == "agents" and args.agents_cmd == "scan":

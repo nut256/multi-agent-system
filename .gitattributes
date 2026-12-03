@@ -1,0 +1,4 @@
+# Windows 脚本：bash 脚本必须是 LF（在 WSL 里运行），PowerShell 和 cmd 用 CRLF
+*.sh  text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf

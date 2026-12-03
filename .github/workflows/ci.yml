@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux（完整测试，Python ${{ matrix.python }}）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: 安装
+        run: pip install -e ".[dev]"
+      - name: 测试
+        run: python -m pytest -q
+      - name: 检查 WSL 安装脚本的 bash 语法
+        run: bash -n windows/setup-wsl.sh
+
+  windows:
+    name: Windows（跨平台模块和 PowerShell 脚本）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装
+        run: pip install -e ".[dev]"
+      - name: 跨平台模块的测试
+        run: python -m pytest -q tests/test_compat.py
+      - name: 检查 PowerShell 脚本语法（Windows PowerShell 5.1）
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem -Recurse windows -Filter *.ps1 | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Host "$($_.Extent.File):$($_.Extent.StartLineNumber) $($_.Message)" } }
+          }
+          if ($failed) { exit 1 }
+      - name: PowerShell 函数测试（Windows PowerShell 5.1）
+        shell: powershell
+        run: .\windows\tests\Common.Tests.ps1
+      - name: PowerShell 函数测试（PowerShell 7）
+        shell: pwsh
+        run: .\windows\tests\Common.Tests.ps1

@@ -19,8 +19,11 @@
    - `earlier_reviews`：同一任务以前各版本的验收记录，可以参考，但结论只看当前版本。
 2. 逐条检查验收标准：能运行的就在 `work_dir` 里实际运行（测试、命令、请求接口），能看的就实际去看代码或文件。
    用 `git_hints` 里的命令（在项目根目录执行的只读 git 命令）查看这个版本改了什么。
+   **每个实际运行的检查，都把原始输出完整保存到 `output_dir`**（stdout 和 stderr 一起），例如
+   `cd <work_dir> && python3 -m pytest -v > <output_dir>/pytest.txt 2>&1`。这些文件是之后核对验收结论的原始证据；
+   `output_dir` 里没有文件时，`pass` 和 `reject` 会被拒绝提交。
 3. 调用一次 `submit_review`：
-   - `per_criterion`：每条验收标准一项，按原顺序，原文照抄，写明是否通过以及**检查方式和证据**。
+   - `per_criterion`：每条验收标准一项，按原顺序，原文照抄，写明是否通过以及**检查方式和证据**（写上 `output_dir` 里对应的文件名）。
    - `verdict`：全部通过为 `pass`；有未通过的为 `reject`，并在 `comments` 里写清楚要改什么；
      某条标准本身无法检查或有歧义，为 `criteria_unclear`，在 `comments` 里说明（会退回给主 agent 修改标准）。
 4. 提交结果后结束本次会话。没有提交结果就结束，这个版本会被退回队列重新验收。

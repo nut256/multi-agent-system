@@ -30,6 +30,8 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from .compat import IS_WINDOWS, resolve_command
+
 EXIT_OK, EXIT_FAILED, EXIT_AUTH, EXIT_STOPPED, EXIT_CANCELLED = 0, 1, 2, 3, 130
 STOP_EXIT = {"end_turn": EXIT_OK, "cancelled": EXIT_CANCELLED,
              "max_tokens": EXIT_STOPPED, "max_turn_requests": EXIT_STOPPED, "refusal": EXIT_STOPPED}
@@ -122,6 +124,16 @@ def _report_limit(limit: dict[str, Any]) -> None:
     out(f"{USAGE_LIMIT_MARK} resets_at={int(resets) if isinstance(resets, (int, float)) else ''} {when}".rstrip())
 
 
+def _on_stop_request(loop: asyncio.AbstractEventLoop, callback: Any) -> None:
+    """守护进程请求停止时取消本轮：POSIX 收到 SIGTERM / SIGINT，Windows 收到 CTRL_BREAK / CTRL_C。"""
+    if IS_WINDOWS:  # Windows 的事件循环不支持 add_signal_handler
+        for sig in (signal.SIGINT, signal.SIGBREAK):
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(callback))
+        return
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, callback)
+
+
 def _report_auth(error: Exception) -> int:
     out(AUTH_REQUIRED_MARK)
     out(f"# agent-hub: agent 未登录或登录已失效，请先在这台机器上登录该 agent：{error}")
@@ -142,12 +154,11 @@ async def run(spec: dict[str, Any]) -> int:
     env = {**os.environ, **agent.get("env", {})}
     mcp = spec["mcp"]
     cancelled = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, cancelled.set)
+    _on_stop_request(asyncio.get_running_loop(), cancelled.set)
 
     out(f"# agent-hub: ACP agent {' '.join(agent['command'])}")
-    async with acp.spawn_agent_process(client, agent["command"][0], *agent["command"][1:], env=env, cwd=spec["cwd"],
+    command = resolve_command(agent["command"])
+    async with acp.spawn_agent_process(client, command[0], *command[1:], env=env, cwd=spec["cwd"],
                                        transport_kwargs={"stderr": None}) as (conn, _proc):
         await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=ClientCapabilities(),
                               client_info=Implementation(name="agent-hub", version=__version__))
@@ -216,6 +227,7 @@ async def _probe(command: list[str], env: dict[str, str], session_meta: dict[str
 
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
+    command = resolve_command(command)
     async with acp.spawn_agent_process(RunnerClient(), command[0], *command[1:], env={**os.environ, **env}, cwd=cwd,
                                        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL}) as (conn, _proc):
         await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=ClientCapabilities(),

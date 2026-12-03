@@ -448,9 +448,28 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     for w in warnings:
         line(None, "项目位置", w)
     line(sys.version_info >= (3, 11), "Python", sys.version.split()[0] + ("" if sys.version_info >= (3, 11) else "，需要 3.11 以上"))
-    for exe, what, need in (("git", "Git", True), ("claude", "Claude Code", True), ("npx", "Node.js（npx）", True)):
-        path = shutil.which(exe)
-        line(bool(path) if need else None, what, path or "没有找到")
+
+    # Claude Code 只是默认的 agent，不是 agent-hub 本身的依赖：项目里有 Claude Code agent 时才必需。
+    # 还没有配置 agent（例如安装脚本在家目录里检查）时只提醒，不算失败。
+    hub = project / HUB_DIR
+    launches = [read_launch(hub, name) for name, _ in configured_agents(hub)] if (hub / "mcp").is_dir() else []
+    need_claude: bool | None = any(uses_claude(x) for x in launches) if launches else None
+    need_npx = need_claude or any(list((x or {}).get("command") or [])[:1] == ["npx"] for x in launches) or None
+    if need_claude is None:
+        why = "还没有配置 agent；默认的 agent 使用 Claude Code，只接入其他 agent 时可以不装"
+    elif need_claude:
+        why = "项目里有使用 Claude Code 的 agent"
+    else:
+        why = "项目里的 agent 都不使用 Claude Code，不需要"
+
+    def require(ok: bool, need: bool | None, what: str, detail: str) -> None:
+        line(True if ok else (False if need else None), what, detail)
+
+    line(bool(shutil.which("git")), "Git", shutil.which("git") or "没有找到")
+    claude = shutil.which("claude")
+    require(bool(claude), need_claude, "Claude Code", claude or f"没有找到（{why}）")
+    npx = shutil.which("npx")
+    require(bool(npx), need_npx, "Node.js（npx）", npx or "没有找到（Claude Code 的 ACP 适配器和 npx 方式启动的 agent 需要）")
     node_ok = False
     node_version = "没有找到 node"
     node = shutil.which("node")
@@ -462,18 +481,20 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             node_ok = int(node_version.split(".", 1)[0]) >= 22
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             node_version = f"无法检查：{e}"
-    line(node_ok, "Node.js 版本", node_version + "（Claude ACP 适配器需要 22 以上）")
+    require(node_ok, need_claude, "Node.js 版本", node_version + "（Claude ACP 适配器需要 22 以上）")
     if not IS_WINDOWS and sys.platform.startswith("linux"):
         for exe, what in (("bwrap", "bubblewrap（沙箱）"), ("socat", "socat（沙箱网络）")):
             path = shutil.which(exe)
-            line(bool(path), what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat）")
-    if args.check and node_ok and shutil.which("claude") and shutil.which("npx"):
+            # 沙箱是 Claude Code 的沙箱：项目里没有 Claude Code agent 时用不上
+            require(bool(path), need_claude, what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat）")
+    check_login = need_claude is not False  # 项目里的 agent 都不用 Claude Code 时不检查它的登录
+    if check_login and args.check and node_ok and shutil.which("claude") and shutil.which("npx"):
         from .acp_runner import probe
 
         result = probe(["npx", "-y", CLAUDE_ACP_PACKAGE], {"CLAUDE_CODE_EXECUTABLE": shutil.which("claude") or "claude"},
                        {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False}}})
         line(result == "可以使用", "Claude Code 登录", result + ("" if result == "可以使用" else "，请运行 claude 并执行 /login"))
-    elif not args.check:
+    elif check_login and not args.check:
         line(None, "Claude Code 登录", "未检查；加 --check 会实际启动 Claude Code 确认")
     if problems:
         raise SystemExit(f"\n有 {len(problems)} 项需要处理：{'、'.join(problems)}")

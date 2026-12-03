@@ -127,3 +127,23 @@ function Get-ProjectDbPath([string]$LinuxProject) {
     return ($LinuxProject.TrimEnd('/') + '/.agent-hub/board.db')
 }
 
+function New-AgentHubLaunchCommand {
+    <#
+    生成在单独窗口里运行守护进程的 PowerShell 命令（供 powershell.exe -EncodedCommand 使用）。
+    发行版、项目路径和端口编码成数据放进脚本，不拼进任何 shell 代码，路径里有 & " ' 等字符也不会被当成命令（#24）。
+    #>
+    param([string]$Distro, [string]$Project, [int]$Port)
+    $launchJson = @{ distro = $Distro; project = $Project; port = $Port } | ConvertTo-Json -Compress
+    $launchData = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($launchJson))
+    $runner = @'
+$launch = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__AGENT_HUB_LAUNCH_DATA__')) | ConvertFrom-Json
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::Title = 'agent-hub - ' + [string]$launch.project
+$inner = 'agent-hub up --web --port ' + [string][int]$launch.port
+& wsl.exe -d ([string]$launch.distro) --cd ([string]$launch.project) -- bash -lc $inner
+Write-Host ''
+Read-Host 'agent-hub 已停止，按回车键关闭窗口' | Out-Null
+'@
+    $runner = $runner.Replace('__AGENT_HUB_LAUNCH_DATA__', $launchData)
+    return [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($runner))
+}

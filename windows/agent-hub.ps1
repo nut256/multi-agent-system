@@ -113,20 +113,8 @@ try {
     }
     if ($chosen -eq 0) { Pause-AndExit "端口 $Port 到 $($Port + 9) 都被占用了。" }
 
-    # 路径只作为数据交给子进程，不拼入 CMD 或 PowerShell 代码。
-    $launchJson = @{ distro = $Distro; project = $linuxProject; port = $chosen } | ConvertTo-Json -Compress
-    $launchData = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($launchJson))
-    $runner = @'
-$launch = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__AGENT_HUB_LAUNCH_DATA__')) | ConvertFrom-Json
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-[Console]::Title = 'agent-hub - ' + [string]$launch.project
-$inner = 'agent-hub up --web --port ' + [string][int]$launch.port
-& wsl.exe -d ([string]$launch.distro) --cd ([string]$launch.project) -- bash -lc $inner
-Write-Host ''
-Read-Host 'agent-hub 已停止，按回车键关闭窗口' | Out-Null
-'@
-    $runner = $runner.Replace('__AGENT_HUB_LAUNCH_DATA__', $launchData)
-    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($runner))
+    # 路径只作为数据交给子进程，不拼入 CMD 或 PowerShell 代码（见 New-AgentHubLaunchCommand）。
+    $encoded = New-AgentHubLaunchCommand -Distro $Distro -Project $linuxProject -Port $chosen
     $runnerExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     Start-Process -FilePath $runnerExe -ArgumentList @('-NoProfile', '-EncodedCommand', $encoded) | Out-Null
 
@@ -143,4 +131,3 @@ Read-Host 'agent-hub 已停止，按回车键关闭窗口' | Out-Null
 } catch {
     Pause-AndExit "出错了：$($_.Exception.Message)"
 }
-

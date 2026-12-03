@@ -147,3 +147,31 @@ def test_doctor_reports_environment(tmp_path, capsys, monkeypatch):
         cli.main(["doctor", str(tmp_path)])
     out = capsys.readouterr().out
     assert "✗ 平台" in out and "WSL1 没有沙箱" in out
+
+
+@pytest.mark.skipif(compat.IS_WINDOWS, reason="假的 node 命令用 shell 脚本实现")
+@pytest.mark.parametrize("version, ok", [("18.19.1", False), ("22.4.0", True), ("24.1.0", True)])
+def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
+    """Claude Code 的 ACP 适配器要求 Node.js 22 以上（#25）；旧版本时也不去确认登录。"""
+    import agent_hub.acp_runner as runner
+    import agent_hub.cli as cli
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("node", f"echo {version}"), ("npx", "exit 0"), ("claude", "exit 0"), ("git", "exit 0"),
+                       ("bwrap", "exit 0"), ("socat", "exit 0")):
+        exe = bin_dir / name
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(cli, "platform_problems", lambda project: (None, []))
+    probed = []
+    monkeypatch.setattr(runner, "probe", lambda *a, **k: probed.append(a) or "可以使用")
+    if ok:
+        cli.main(["doctor", str(tmp_path), "--check"])
+    else:
+        with pytest.raises(SystemExit, match="Node.js 版本"):
+            cli.main(["doctor", str(tmp_path), "--check"])
+    out = capsys.readouterr().out
+    assert f"{'✓' if ok else '✗'} Node.js 版本：{version}" in out
+    assert bool(probed) == ok  # 版本不够时不启动适配器

@@ -131,4 +131,3 @@ if command -v claude >/dev/null; then
     echo
     echo "如果还没有登录 Claude Code，请在 WSL 里运行 claude，然后执行 /login。"
 fi
-

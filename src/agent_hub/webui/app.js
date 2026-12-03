@@ -17,7 +17,7 @@ const AGENT_STATUS_ZH = { idle: "空闲", busy: "忙碌", offline: "离线" };
 const VERDICT_ZH = { pass: "通过", reject: "打回", criteria_unclear: "验收标准不清" };
 const EVENT_ZH = {
   goal_created: "提交了目标", goal_open: "目标退回待拆分", goal_plan_review: "提交了拆分", goal_active: "目标开始执行",
-  goal_awaiting_acceptance: "目标待确认交付", goal_accepted: "确认交付", goal_cancelled: "取消了目标",
+  goal_awaiting_acceptance: "目标待确认交付", goal_accepted: "确认交付", goal_cancelled: "取消了目标", goal_assigned: "分派了目标",
   task_created: "创建了任务", task_updated: "修改了任务", task_assigned: "指派了任务", task_blocked: "任务等待依赖",
   task_unblocked: "任务解除阻塞", task_started: "开始执行", task_submitted: "提交验收", review_started: "开始验收",
   task_done: "验收通过", task_rejected: "打回任务", task_escalated: "任务升级", task_cancelled: "取消了任务",
@@ -299,7 +299,10 @@ function renderMain() {
       h("div", { class: "actions" }, ...goalActions(g)),
     ),
     h("div", { class: "goal-sub" }, pill(g.status), h("span", {}, `由 ${g.created_by} 创建于 ${fullTime(g.created_at)}`),
-      h("span", {}, `更新于 ${ago(g.updated_at)}`)),
+      h("span", {}, `更新于 ${ago(g.updated_at)}`),
+      h("span", {}, `分类 ${g.category || "-"} · 负责 ${g.owner || "未分派"}`),
+      !["accepted", "cancelled"].includes(g.status)
+        ? h("button", { class: "btn-link", type: "button", onclick: () => assignGoal(g) }, "改派") : null),
   );
   if (g.description) main.append(h("div", { class: "desc" }, rich(g.description)));
   const banner = goalBanner(g);
@@ -348,7 +351,7 @@ function goalBanner(g) {
   }
   if (g.status === "open") {
     return h("div", { class: "banner info" }, h("div", { class: "banner-body" },
-      h("strong", {}, "等待主 agent 拆分"), "主 agent 在线时会自动处理。"));
+      h("strong", {}, `等待${g.owner ? ` ${g.owner} ` : "主 agent "}拆分`), `${g.owner || "主 agent"} 在线时会自动处理。`));
   }
   if (warnings.length) {
     return h("div", { class: "banner warn" }, h("div", { class: "banner-body" },
@@ -551,7 +554,8 @@ function renderAgents() {
       h("span", { class: `dot ${a.status}`, title: AGENT_STATUS_ZH[a.status] }),
       h("div", { class: "body" },
         h("div", { class: "name" }, a.name, h("span", { class: "role" }, ROLE_ZH[a.role] || a.role)),
-        a.role === "worker" ? h("div", { class: "line" }, ...a.types.map((t) => h("span", { class: "tag" }, t)),
+        a.role !== "reviewer" ? h("div", { class: "line" },
+          ...(a.types.length ? a.types.map((t) => h("span", { class: "tag" }, t)) : [h("span", { class: "tag" }, "通用")]),
           h("button", { class: "btn-link", type: "button", onclick: () => editTypes(a) }, "修改")) : null,
         h("div", { class: "line" }, ...line),
         runtimeLine(a.runtime),
@@ -613,20 +617,31 @@ function addEvents(events, fresh) {
 
 // ------------------------------------------------------------------ 操作
 
+// 主 agent 分管的分类（issue #15）：[分类, 说明] 列表
+function categoryOptions(blankLabel) {
+  const orchs = (state.overview ? state.overview.agents : []).filter((a) => a.role === "orchestrator");
+  const byCat = new Map();
+  for (const o of orchs) for (const c of o.types) byCat.set(c, [...(byCat.get(c) || []), o.name]);
+  return [["", blankLabel], ...[...byCat].sort().map(([c, names]) => [c, `${c}（${names.join("、")} 分管）`])];
+}
+
 async function newGoal() {
+  const cats = categoryOptions("不选（交给通用主 agent）");
   const v = await modal({
     title: "新建目标",
     intro: "写清楚要做什么、技术约束和交付要求。主 agent 会据此拆分任务，拆完后由你审批。",
     fields: [
       { name: "title", label: "标题", required: true, placeholder: "例如：给待办应用加上搜索功能" },
       { name: "description", label: "详细说明", type: "textarea", placeholder: "背景、功能要求、技术约束、验收方式……" },
+      ...(cats.length > 1 ? [{ name: "category", label: "分类", type: "select", options: cats,
+        hint: "交给分管这个分类的主 agent；同一分类有多个时交给最空闲的" }] : []),
     ],
     submitLabel: "提交目标",
   });
   if (!v) return;
   try {
     const g = await api("/api/goals", v);
-    toast(`已创建 G${g.id}，主 agent 会来拆分`);
+    toast(`已创建 G${g.id}，${g.owner ? `由 ${g.owner} 负责拆分` : "主 agent 会来拆分"}`);
     state.goalId = g.id;
     await refreshAll();
   } catch (e) { toast(e.message, true); }
@@ -670,14 +685,36 @@ async function cancelTask(t) {
   if (v) await act(`/api/tasks/${t.id}/cancel`, v, "已取消任务");
 }
 async function editTypes(a) {
+  const orch = a.role === "orchestrator";
   const v = await modal({
-    title: `修改 ${a.name} 的任务类型`, intro: "立即生效，不需要重启 agent。",
-    fields: [{ name: "types", label: "任务类型", value: a.types.join(", "), required: true, hint: "用逗号分隔，例如：backend, frontend, docs" }],
+    title: `修改 ${a.name} 的${orch ? "分管分类" : "任务类型"}`, intro: "立即生效，不需要重启 agent。",
+    fields: [{ name: "types", label: orch ? "分管的分类" : "任务类型", value: a.types.join(", "), required: !orch,
+      hint: orch ? "用逗号分隔，例如：frontend, docs；留空表示通用主 agent" : "用逗号分隔，例如：backend, frontend, docs" }],
     submitLabel: "保存",
   });
   if (!v) return;
   const types = v.types.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-  await act(`/api/agents/${encodeURIComponent(a.name)}/types`, { types }, "已修改任务类型");
+  await act(`/api/agents/${encodeURIComponent(a.name)}/types`, { types }, orch ? "已修改分管分类" : "已修改任务类型");
+}
+async function assignGoal(g) {
+  const orchs = state.overview.agents.filter((a) => a.role === "orchestrator");
+  const categories = categoryOptions("不分类");
+  if (g.category && !categories.some(([category]) => category === g.category)) {
+    categories.push([g.category, `${g.category}（当前分类）`]);
+  }
+  const v = await modal({
+    title: `改派 G${g.id}`, intro: "指定负责的主 agent；选“按分类重新分派”时，按下面的分类交给分管的主 agent。",
+    fields: [
+      { name: "owner", label: "负责的主 agent", type: "select", value: "",
+        options: [["", "按分类重新分派"], ...orchs.map((o) => [o.name, `${o.name}（${o.types.join("、") || "通用"}）`])] },
+      { name: "category", label: "分类", type: "select", value: g.category || "", options: categories },
+      { name: "message", label: "原因（可选，会留言给接手的主 agent）", type: "textarea" },
+    ],
+    submitLabel: "改派",
+  });
+  if (!v) return;
+  const body = v.owner ? { owner: v.owner, message: v.message } : { category: v.category, message: v.message };
+  await act(`/api/goals/${g.id}/assign`, body, "已改派");
 }
 
 // ------------------------------------------------------------------ 导航

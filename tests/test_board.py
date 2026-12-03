@@ -262,7 +262,7 @@ def test_set_agent_types_takes_effect_immediately(board):
     box = board.inbox("be")
     assert box["my_types"] == ["backend", "docs"]
     assert [x["id"] for x in box["my_tasks"]] == [t["id"]]
-    with pytest.raises(BoardError, match="不是执行 agent"):
+    with pytest.raises(BoardError, match="验收 agent，没有任务类型"):
         board.set_agent_types("rev", ["docs"])
     with pytest.raises(BoardError, match="至少"):
         board.set_agent_types("be", [" "])

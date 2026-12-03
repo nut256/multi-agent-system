@@ -150,6 +150,18 @@ def build_routes(d: Dashboard) -> list[Route]:
             raise ApiError(HTTPStatus.BAD_REQUEST, "types 必须是字符串列表")
         return b.set_agent_types(name, types)
 
+    def create_goal(body: dict[str, Any]) -> dict[str, Any]:
+        category = body.get("category") or None
+        if category is not None and not isinstance(category, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "category 必须是字符串")
+        return b.create_goal(text(body, "title"), text(body, "description", False), category=category)
+
+    def assign_goal(gid: int, body: dict[str, Any]) -> dict[str, Any]:
+        owner, category = body.get("owner") or None, body.get("category")
+        if owner is not None and not isinstance(owner, str) or category is not None and not isinstance(category, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "owner 和 category 必须是字符串")
+        return b.reassign_goal(gid, HUMAN, owner=owner, category=category, reason=text(body, "message", False))
+
     def r(method: str, pattern: str, fn: Callable[..., Any]) -> Route:
         return method, re.compile(f"^{pattern}$"), fn
 
@@ -160,7 +172,8 @@ def build_routes(d: Dashboard) -> list[Route]:
         r("GET", "/api/events", get_events),
         r("GET", "/api/inbox", lambda q: {"messages": b.human_messages(include_read=True, mark_read=False, limit=50)}),
         r("POST", "/api/inbox/read", lambda body: {"messages": b.human_messages(mark_read=True)}),
-        r("POST", "/api/goals", lambda body: b.create_goal(text(body, "title"), text(body, "description", False))),
+        r("POST", "/api/goals", create_goal),
+        r("POST", r"/api/goals/(\d+)/assign", lambda body, gid: assign_goal(int(gid), body)),
         r("POST", r"/api/goals/(\d+)/approve", lambda body, gid: b.approve_plan(int(gid))),
         r("POST", r"/api/goals/(\d+)/reject", lambda body, gid: b.reject_plan(int(gid), text(body, "message"))),
         r("POST", r"/api/goals/(\d+)/accept", lambda body, gid: b.accept_goal(int(gid))),

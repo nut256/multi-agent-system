@@ -8,6 +8,7 @@
 - 新增环境变量 `AGENT_HUB_LAUNCHER`（`acp` / `claude`）和 `AGENT_HUB_ACP_AGENT`；设置 `AGENT_HUB_LAUNCHER=claude` 可退回原来的方式。
 - 新增依赖：Python 包 `agent-client-protocol`；默认启动方式需要 Node.js（`npx`）。
 - **本机扫描**（#14 第 2 步）：`agent-hub agents scan` 以 ACP 官方 agent 清单为候选，列出本机可接入的 agent 及其状态、启动方式、能否配置沙箱；`--check` 实际握手确认能否使用、是否已登录。`agent-hub add-agent --agent <ID>` 接入其他 ACP agent，每个 agent 的启动方式记在 `.agent-hub/launch/<名字>.json`。非 Claude Code 的 agent 没有 agent-hub 能配置的沙箱，接入时必须加 `--allow-unsandboxed`，接入后会持续提醒。
+- **多个主 agent 分管**（#15）：目标增加分类和负责的主 agent；主 agent 用 `--types` 配置分管的分类（不配置为通用主 agent）。新目标按分类交给分管的主 agent（同类选最空闲的），没有对应分类时交给通用主 agent。待办、留言、升级和合并只交给负责人，主 agent 只能修改自己负责的目标；新增 `transfer_goal` 工具、`agent-hub goal new -c` 和 `agent-hub goal assign`，看板可选分类和改派。`agent-hub init` / `add-agent` 会在黑板上登记（离线）agent，让还没启动的主 agent 也能被分派。
 - agent 未登录或本轮进行中登录失效时，守护进程把它标为“等待登录”：不计入连续失败次数，只通知一次，每 5 分钟重试，登录后自动继续。
 
 ### 验证说明

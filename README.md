@@ -124,6 +124,24 @@ agent-hub goal accept 1
 
 需要退回 v0.1.0 的方式时，设置 `AGENT_HUB_LAUNCHER=claude`。
 
+## 多个主 agent 分管
+
+目标多了以后，一个主 agent 的上下文会越来越长。可以增加主 agent，按目标的分类分管：
+
+```bash
+agent-hub add-agent fe-lead --role orchestrator --types frontend,design
+agent-hub add-agent be-lead --role orchestrator --types backend
+agent-hub goal new "搜索页" -c frontend
+```
+
+- **分类**由你自定义：主 agent 用 `--types` 写它分管的分类（之后可以用 `set-types` 或看板修改），不写就是**通用主 agent**。默认的 `orchestrator` 是通用主 agent，所以只有一个主 agent 的项目不受影响。
+- **分派规则**：新目标交给分管这个分类的主 agent；同一分类有多个时交给手上未完成目标最少的（在线的优先）。没选分类、或没有人分管这个分类时，交给通用主 agent；连通用主 agent 也没有时，交给最空闲的主 agent 并给你留言。
+- **只处理自己的目标**：主 agent 只收到自己负责的目标的待办（拆分、升级、合并、无人可接的任务）和留言，也只能修改这些目标及其任务；守护进程只为负责人拉起。不属于任何目标的留言所有主 agent 都能看到。
+- **转交和改派**：主 agent 发现目标不属于自己的分类时，可以用 `transfer_goal` 转交给另一个主 agent（要说明原因）；你可以用 `agent-hub goal assign` 或看板上的“改派”随时改派。
+- 一个目标涉及多种工作时，由负责它的主 agent 牵头拆分，按需要给不同类型的执行 agent 建任务。
+- reviewer 仍然自由领取验收，不分管。
+- 升级前创建、还没有负责人的目标由通用主 agent 处理，第一次处理时认领。
+
 ## 提交队列和固定版本验收
 
 worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收的是这个版本，而不是 worker 还在变化的工作区：
@@ -223,8 +241,9 @@ agent-hub web
 | `agent-hub policy show` / `apply` | 查看安全策略 / 按策略重新生成各 agent 的安全配置 |
 | `agent-hub web [--port 8780]` | 启动网页看板 |
 | `agent-hub status [--all]` | 需要你处理的事项、新留言（看过即标为已读，`--all` 连已读一起显示）、agent 状态、进度 |
-| `agent-hub set-types worker backend,frontend,docs` | 修改执行 agent 的任务类型，立即生效，不用重启 |
-| `agent-hub goal new/list/show/approve/reject/accept/reopen/cancel` | 目标管理与审批 |
+| `agent-hub set-types worker backend,frontend,docs` | 修改执行 agent 的任务类型，或主 agent 分管的分类（`-` 表示通用），立即生效，不用重启 |
+| `agent-hub goal new/list/show/approve/reject/accept/reopen/cancel` | 目标管理与审批（`goal new -c <分类>` 指定分类） |
+| `agent-hub goal assign 3 --to fe-lead` / `--category frontend` | 改派目标：指定负责的主 agent，或改分类后按规则重新分派 |
 | `agent-hub task list/show/cancel` | 查看任务详情（含提交、产出、逐条验收结果） |
 | `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
 | `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入其他 agent”） |

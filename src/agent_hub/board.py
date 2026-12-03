@@ -277,6 +277,8 @@ class Board:
         },
         "reviews": {"run_id": "INTEGER"},
         "review_runs": {"owner_pid": "INTEGER", "process_pid": "INTEGER"},
+        # 多个主 agent 按分类分管目标（issue #15）：owner 为空表示还没有负责人，由通用主 agent 处理
+        "goals": {"category": "TEXT", "owner": "TEXT"},
         "tasks": {
             "req_version": "INTEGER NOT NULL DEFAULT 1",
             "dev_open": "INTEGER NOT NULL DEFAULT 0",
@@ -320,7 +322,7 @@ class Board:
         return self._q1("SELECT COALESCE(MAX(attempt), 0)+1 FROM submissions WHERE task_id=?", task_id)[0]
 
     @contextmanager
-    def merging_task(self, task_id: int, submission_id: int | None = None) -> Iterator[dict[str, Any]]:
+    def merging_task(self, task_id: int, submission_id: int | None = None, actor: str | None = None) -> Iterator[dict[str, Any]]:
         """合并与取消、新提交的发布共用数据库写锁，避免检查之后状态才改变。
 
         submission_id 给出时，核对它是可以合并的那个版本：属于该任务、已通过验收、仍是最新发布版本、
@@ -330,6 +332,8 @@ class Board:
             t = self._task_row(task_id)
             if self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED:
                 raise BoardError(f"G{t['goal_id']} 已取消，不能合并 T{task_id}")
+            if actor is not None:
+                self._check_goal_owner(t["goal_id"], actor)
             if t["merged"]:
                 raise BoardError(f"T{task_id} 已经合并过了")
             if t["dev_open"]:
@@ -376,7 +380,8 @@ class Board:
 
     @staticmethod
     def _goal_dict(r: sqlite3.Row) -> dict[str, Any]:
-        return {k: r[k] for k in ("id", "title", "description", "status", "created_by", "created_at", "updated_at")}
+        return {k: r[k] for k in ("id", "title", "description", "status", "created_by", "created_at", "updated_at",
+                                  "category", "owner")}
 
     @staticmethod
     def _task_dict(r: sqlite3.Row) -> dict[str, Any]:
@@ -559,7 +564,9 @@ class Board:
 
     # ------------------------------------------------------------------ agent
 
-    def register_agent(self, name: str, role: Role | str, types: list[str] | None = None, description: str = "") -> dict[str, Any]:
+    def register_agent(self, name: str, role: Role | str, types: list[str] | None = None, description: str = "",
+                       online: bool = True) -> dict[str, Any]:
+        """登记 agent。online=False 只登记配置（agent-hub init / add-agent），等 agent 真正接入时才算在线。"""
         role = Role(role)
         types = [t.strip() for t in (types or []) if t.strip()]
         if name == HUMAN:
@@ -571,13 +578,15 @@ class Board:
                 if role == Role.WORKER and not types:
                     raise BoardError("执行 agent 至少要声明一种任务类型")
                 self.conn.execute(
-                    "INSERT INTO agents (name, role, types, description, online, last_seen, created_at) VALUES (?,?,?,?,1,?,?)",
-                    (name, role, json.dumps(types, ensure_ascii=False), description, now, now),
+                    "INSERT INTO agents (name, role, types, description, online, last_seen, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (name, role, json.dumps(types, ensure_ascii=False), description, int(online), now, now),
                 )
                 self._log(name, "agent_registered", f"{role} {types}")
             else:
                 if existing["role"] != role:
                     raise BoardError(f"{name} 已登记为 {existing['role']}，不能以 {role} 重新接入")
+                if not online:
+                    return self.get_agent(name)  # 只是重新生成配置：不改在线状态
                 self.conn.execute(
                     "UPDATE agents SET online=1, last_seen=? WHERE name=?",
                     (now, name),
@@ -589,13 +598,13 @@ class Board:
         return self._agent_dict(self._agent_row(name))
 
     def set_agent_types(self, name: str, types: list[str], actor: str = HUMAN) -> dict[str, Any]:
-        """修改执行 agent 能处理的任务类型，立即生效，不需要重启 agent。"""
+        """修改执行 agent 的任务类型，或主 agent 分管的分类（空表示通用主 agent），立即生效，不需要重启 agent。"""
         types = [t.strip() for t in types if t.strip()]
         with self._tx():
             a = self._agent_row(name)
-            if a["role"] != Role.WORKER:
-                raise BoardError(f"{name} 不是执行 agent，没有任务类型")
-            if not types:
+            if a["role"] == Role.REVIEWER:
+                raise BoardError(f"{name} 是验收 agent，没有任务类型或分类")
+            if a["role"] == Role.WORKER and not types:
                 raise BoardError("执行 agent 至少要有一种任务类型")
             self.conn.execute("UPDATE agents SET types=? WHERE name=?", (json.dumps(types, ensure_ascii=False), name))
             self._log(actor, "agent_types_changed", f"{name}: {', '.join(types)}")
@@ -680,18 +689,131 @@ class Board:
 
     # ------------------------------------------------------------------ 目标（人提交）
 
-    def create_goal(self, title: str, description: str = "", actor: str = HUMAN) -> dict[str, Any]:
+    def create_goal(self, title: str, description: str = "", actor: str = HUMAN, category: str | None = None) -> dict[str, Any]:
+        """新建目标，按分类交给分管的主 agent（issue #15）。"""
         if not title.strip():
             raise BoardError("目标标题不能为空")
+        category = (category or "").strip() or None
         now = self._now()
         with self._tx():
+            owner, note = self._route_goal(category)
             cur = self.conn.execute(
-                "INSERT INTO goals (title, description, status, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                (title, description, GoalStatus.OPEN, actor, now, now),
+                "INSERT INTO goals (title, description, status, created_by, created_at, updated_at, category, owner) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (title, description, GoalStatus.OPEN, actor, now, now, category, owner),
             )
             gid = cur.lastrowid
-            self._log(actor, "goal_created", title, goal_id=gid)
+            detail = title + (f"（分类：{category}）" if category else "") + (f" → {owner}" if owner else "")
+            self._log(actor, "goal_created", detail, goal_id=gid)
+            if note:
+                self._post_message("system", f"G{gid}「{title}」：{note}", gid, None, HUMAN)
         return self.get_goal(gid)
+
+    # ------------------------------------------------------------------ 主 agent 分管（issue #15）
+
+    _UNFINISHED_GOALS = (GoalStatus.OPEN, GoalStatus.PLAN_REVIEW, GoalStatus.ACTIVE)
+
+    def _orchestrator_rows(self) -> list[sqlite3.Row]:
+        return self._q("SELECT * FROM agents WHERE role=? ORDER BY name", Role.ORCHESTRATOR)
+
+    @staticmethod
+    def _categories(agent: sqlite3.Row) -> list[str]:
+        return json.loads(agent["types"])
+
+    def _route_goal(self, category: str | None) -> tuple[str | None, str]:
+        """按分类选负责的主 agent。返回（负责人，要告诉人的说明）。
+
+        有分管这个分类的主 agent 就交给它；否则交给通用主 agent（没配置分类的）；都没有时交给最空闲的主 agent
+        并提醒人。同类有多个时选手上未完成目标最少的（在线的优先，一样多按名字）。还没有任何主 agent 时不分派。
+        """
+        orchs = self._orchestrator_rows()
+        if not orchs:
+            return None, ""
+
+        def pick(cands: list[sqlite3.Row]) -> str:
+            pool = [c for c in cands if c["online"]] or cands
+            marks = ",".join("?" * len(self._UNFINISHED_GOALS))
+
+            def load(name: str) -> int:
+                return self._q1(f"SELECT COUNT(*) FROM goals WHERE owner=? AND status IN ({marks})",
+                                name, *self._UNFINISHED_GOALS)[0]
+
+            return min(pool, key=lambda c: (load(c["name"]), c["name"]))["name"]
+
+        if category:
+            matched = [o for o in orchs if category in self._categories(o)]
+            if matched:
+                return pick(matched), ""
+        generalists = [o for o in orchs if not self._categories(o)]
+        if generalists:
+            return pick(generalists), ""
+        chosen = pick(orchs)
+        why = f"分类 {category} 没有分管的主 agent" if category else "没有选择分类"
+        return chosen, f"{why}，也没有通用主 agent，已交给当前最空闲的 {chosen}。可以用 agent-hub goal assign 改派"
+
+    def _goal_visible(self, goal: sqlite3.Row, orch: sqlite3.Row, generalist_exists: bool | None = None) -> bool:
+        """这个目标是否归这个主 agent 处理：负责人是它；或者还没有负责人、而它是通用主 agent（没有通用主 agent 时都可以）。"""
+        if goal["owner"] is not None:
+            return goal["owner"] == orch["name"]
+        if generalist_exists is None:
+            generalist_exists = any(not self._categories(o) for o in self._orchestrator_rows())
+        return not self._categories(orch) or not generalist_exists
+
+    def _check_goal_owner(self, goal_id: int, actor: str) -> None:
+        """主 agent 修改目标或其任务前核对负责人；还没有负责人时由它认领。人和系统不受限制。"""
+        a = self._q1("SELECT * FROM agents WHERE name=?", actor)
+        if a is None or a["role"] != Role.ORCHESTRATOR:
+            return
+        g = self._goal_row(goal_id)
+        if g["owner"] == actor:
+            return
+        if g["owner"] is not None:
+            raise BoardError(f"G{goal_id} 由 {g['owner']} 负责，你不能处理它。认为应该由你负责时，请 {g['owner']} 转交或请人改派")
+        if not self._goal_visible(g, a):
+            raise BoardError(f"G{goal_id} 还没有负责人，由通用主 agent 处理，不归你分管")
+        self.conn.execute("UPDATE goals SET owner=? WHERE id=?", (actor, goal_id))
+        self._log(actor, "goal_assigned", f"→ {actor}（认领）", goal_id=goal_id)
+
+    def reassign_goal(self, goal_id: int, actor: str = HUMAN, owner: str | None = None, category: str | None = None,
+                      reason: str = "") -> dict[str, Any]:
+        """改派或转交目标：指定新的负责人，或者改分类后按规则重新分派。
+
+        人可以改派任何目标；主 agent 只能转交自己负责的目标（转交时要说明原因）。
+        """
+        if owner is None and category is None:
+            raise BoardError("请指定新的负责人，或者新的分类")
+        with self._tx():
+            g = self._goal_row(goal_id)
+            if g["status"] in (GoalStatus.ACCEPTED, GoalStatus.CANCELLED):
+                raise BoardError(f"G{goal_id} 已经{'交付' if g['status'] == GoalStatus.ACCEPTED else '取消'}，不需要改派")
+            a = self._q1("SELECT * FROM agents WHERE name=?", actor)
+            by_orch = a is not None and a["role"] == Role.ORCHESTRATOR
+            if by_orch:
+                if not reason.strip():
+                    raise BoardError("转交目标时请说明原因，方便接手的主 agent 理解")
+                if g["owner"] != actor and not (g["owner"] is None and self._goal_visible(g, a)):
+                    raise BoardError(f"G{goal_id} 不是你负责的目标，不能转交")
+            if category is not None:
+                category = category.strip() or None
+                self.conn.execute("UPDATE goals SET category=? WHERE id=?", (category, goal_id))
+            note = ""
+            if owner is None:
+                owner, note = self._route_goal(category)
+                if owner is None:
+                    raise BoardError("还没有任何主 agent，无法分派")
+            target = self._agent_row(owner)
+            if target["role"] != Role.ORCHESTRATOR:
+                raise BoardError(f"{owner} 不是主 agent")
+            old = g["owner"]
+            self.conn.execute("UPDATE goals SET owner=?, updated_at=? WHERE id=?", (owner, self._now(), goal_id))
+            detail = f"{old or '无'} → {owner}" + (f"（分类：{category}）" if category else "") + (f"：{reason}" if reason else "")
+            self._log(actor, "goal_assigned", detail, goal_id=goal_id)
+            if owner != old:
+                self._post_message(actor, f"[目标转交给你] G{goal_id}「{g['title']}」" + (f"：{reason}" if reason else ""),
+                                   goal_id, None, owner)
+            if note:
+                self._post_message("system", f"G{goal_id}「{g['title']}」：{note}", goal_id, None, HUMAN)
+        return self.get_goal(goal_id)
 
     def get_goal(self, goal_id: int) -> dict[str, Any]:
         g = self._goal_dict(self._goal_row(goal_id))
@@ -701,12 +823,15 @@ class Board:
         ]
         return g
 
-    def list_goals(self, status: str | None = None) -> list[dict[str, Any]]:
-        rows = (
-            self._q("SELECT * FROM goals WHERE status=? ORDER BY id", status)
-            if status
-            else self._q("SELECT * FROM goals ORDER BY id")
-        )
+    def list_goals(self, status: str | None = None, owner: str | None = None) -> list[dict[str, Any]]:
+        sql, params = "SELECT * FROM goals WHERE 1=1", []
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        if owner:
+            sql += " AND owner=?"
+            params.append(owner)
+        rows = self._q(sql + " ORDER BY id", *params)
         out = []
         for r in rows:
             g = self._goal_dict(r)
@@ -720,6 +845,7 @@ class Board:
         with self._tx():
             g = self._goal_row(goal_id)
             self._require_status(g, {GoalStatus.OPEN, GoalStatus.ACTIVE}, "提交拆分")
+            self._check_goal_owner(goal_id, actor)
             drafts = self._q("SELECT id, type, assignee FROM tasks WHERE goal_id=? AND status=? ORDER BY id", goal_id, TaskStatus.DRAFT)
             if not drafts:
                 raise BoardError(f"G{goal_id} 没有草稿任务，请先用 create_task 创建任务")
@@ -811,6 +937,7 @@ class Board:
         with self._tx():
             g = self._goal_row(goal_id)
             self._require_status(g, {GoalStatus.OPEN, GoalStatus.ACTIVE}, "添加任务")
+            self._check_goal_owner(goal_id, actor)
             self._validate_task_fields(goal_id, None, type, acceptance_criteria, depends_on, assignee)
             now = self._now()
             cur = self.conn.execute(
@@ -841,6 +968,7 @@ class Board:
         with self._tx():
             t = self._task_row(task_id)
             self._require_status(t, _EDITABLE_STATUSES, "修改")
+            self._check_goal_owner(t["goal_id"], actor)
             new = self._task_dict(t)
             if title is not None:
                 new["title"] = title
@@ -876,6 +1004,7 @@ class Board:
         with self._tx():
             t = self._task_row(task_id)
             self._require_status(t, _EDITABLE_STATUSES, "重新指派")
+            self._check_goal_owner(t["goal_id"], actor)
             self._validate_task_fields(
                 t["goal_id"], task_id, t["type"], json.loads(t["acceptance_criteria"]), json.loads(t["depends_on"]), assignee
             )
@@ -889,6 +1018,7 @@ class Board:
         with self._tx():
             t = self._task_row(task_id)
             self._require_status(t, {TaskStatus.ESCALATED}, "重新激活")
+            self._check_goal_owner(t["goal_id"], actor)
             if reset_rejects:
                 self._set_task(task_id, reject_count=0)
             self._activate(task_id, actor)
@@ -898,6 +1028,7 @@ class Board:
         with self._tx():
             t = self._task_row(task_id)
             self._require_status(t, set(TaskStatus) - TERMINAL_TASK_STATUSES, "取消")
+            self._check_goal_owner(t["goal_id"], actor)
             self._set_task(task_id, status=TaskStatus.CANCELLED, dev_open=0)
             self._cancel_waiting_submissions(task_id, actor)
             self._log(actor, "task_cancelled", reason, goal_id=t["goal_id"], task_id=task_id)
@@ -927,6 +1058,7 @@ class Board:
         with self._tx():
             t = self._task_row(task_id)
             self._require_status(t, {TaskStatus.DONE}, "退回处理冲突")
+            self._check_goal_owner(t["goal_id"], actor)
             if t["merged"]:
                 raise BoardError(f"T{task_id} 已经合并，不能退回")
             self._set_task(task_id, status=TaskStatus.REJECTED, reviewer=None, dev_open=0)
@@ -937,7 +1069,7 @@ class Board:
     def mark_merged(self, actor: str, task_id: int, submission_id: int | None = None,
                     merge_sha: str | None = None) -> dict[str, Any]:
         """标记已合并。记录实际合并的提交和合并提交 SHA，之后才解锁依赖。"""
-        with self.merging_task(task_id, submission_id):
+        with self.merging_task(task_id, submission_id, actor):
             t = self._task_row(task_id)
             sid = submission_id if submission_id is not None else t["latest_submission_id"]
             self._set_task(task_id, merged=1, merged_submission_id=sid, merged_sha=merge_sha)
@@ -1446,7 +1578,11 @@ class Board:
             if m["recipient"] is not None:
                 relevant = m["recipient"] == name
             elif role == Role.ORCHESTRATOR:
-                relevant = True
+                goal_id = m["goal_id"]
+                if goal_id is None and m["task_id"] is not None:
+                    goal_id = self._task_row(m["task_id"])["goal_id"]
+                goal = self._q1("SELECT * FROM goals WHERE id=?", goal_id) if goal_id is not None else None
+                relevant = goal is None or self._goal_visible(goal, agent)
             elif m["task_id"] is not None:
                 t = self._q1("SELECT assignee, reviewer FROM tasks WHERE id=?", m["task_id"])
                 relevant = t is not None and name in (t["assignee"], t["reviewer"])
@@ -1535,13 +1671,20 @@ class Board:
             ]
             actionable = bool(rows)
         else:
+            # 只处理归自己的目标：负责人是自己，或还没有负责人而自己是通用主 agent（issue #15）
+            box["my_categories"] = json.loads(a["types"])
+            generalist_exists = any(not self._categories(o) for o in self._orchestrator_rows())
+            mine = {g["id"] for g in self._q("SELECT * FROM goals") if self._goal_visible(g, a, generalist_exists)}
             box["goals_needing_plan"] = [
                 self._goal_dict(g)
                 for g in self._q("SELECT * FROM goals WHERE status IN (?,?) ORDER BY id", GoalStatus.OPEN, GoalStatus.ACTIVE)
-                if g["status"] == GoalStatus.OPEN
-                or not self._q1("SELECT 1 FROM tasks WHERE goal_id=? AND status NOT IN (?,?)", g["id"], TaskStatus.DONE, TaskStatus.CANCELLED)
+                if g["id"] in mine and (
+                    g["status"] == GoalStatus.OPEN
+                    or not self._q1("SELECT 1 FROM tasks WHERE goal_id=? AND status NOT IN (?,?)",
+                                    g["id"], TaskStatus.DONE, TaskStatus.CANCELLED))
             ]
-            box["escalated_tasks"] = [self._task_dict(r) for r in self._q("SELECT * FROM tasks WHERE status=? ORDER BY id", TaskStatus.ESCALATED)]
+            box["escalated_tasks"] = [self._task_dict(r) for r in self._q("SELECT * FROM tasks WHERE status=? ORDER BY id", TaskStatus.ESCALATED)
+                                      if r["goal_id"] in mine]
             box["done_unmerged"] = [
                 self._task_dict(r)
                 for r in self._q(
@@ -1549,11 +1692,14 @@ class Board:
                     "AND id IN (SELECT task_id FROM artifacts WHERE kind IN ('branch','worktree','commit')) ORDER BY id",
                     TaskStatus.DONE, GoalStatus.CANCELLED,
                 )
+                if r["goal_id"] in mine
             ]
             # 没人能接的任务：指派给离线 agent，或类型池里没有在线 agent
             online = {r["name"]: json.loads(r["types"]) for r in self._q("SELECT name, types FROM agents WHERE role=? AND online=1", Role.WORKER)}
             needs = []
             for r in self._q("SELECT * FROM tasks WHERE status IN (?,?) ORDER BY id", TaskStatus.ASSIGNED, TaskStatus.REJECTED):
+                if r["goal_id"] not in mine:
+                    continue
                 if r["assignee"] is not None:
                     if r["assignee"] not in online:
                         needs.append(self._task_dict(r))

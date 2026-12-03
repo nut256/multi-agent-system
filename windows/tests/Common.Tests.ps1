@@ -62,5 +62,41 @@ Check '项目路径原样还原' $launch.project $nasty
 Check '发行版原样还原' $launch.distro 'Ubuntu-24.04'
 Check '端口原样还原' $launch.port 8781
 
+# 调用 WSL（真机复现）：只有 wsl.exe 入口、WSL 没安装时，wsl 往 stderr 写提示并返回 50。
+# 本文件开头设了 $ErrorActionPreference = 'Stop'，和安装脚本一样；Windows PowerShell 5.1 下以前会在这里直接抛 NativeCommandError。
+if ($env:OS -eq 'Windows_NT') {
+    $fakeDir = Join-Path ([System.IO.Path]::GetTempPath()) ('agent-hub-fake-wsl-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $fakeDir | Out-Null
+    $missing = Join-Path $fakeDir 'wsl-missing.cmd'
+    Set-Content -LiteralPath $missing -Encoding ASCII -Value "@echo WSL is not installed. Run wsl.exe --install 1>&2`r`n@exit /b 50"
+    $working = Join-Path $fakeDir 'wsl-working.cmd'
+    Set-Content -LiteralPath $working -Encoding ASCII -Value "@echo utf8=%WSL_UTF8% args=%*"
+    $realWsl = $script:WslExe
+    try {
+        $script:WslExe = $missing
+        $threw = $null
+        try { $r = Invoke-Wsl -Distro '' -Arguments @('--status') -AllowFailure } catch { $threw = $_.Exception.Message }
+        Check 'WSL 没安装时 -AllowFailure 不抛异常' $threw $null
+        Check 'WSL 没安装时返回退出码' $r.Code 50
+        Check 'WSL 没安装时保留提示' ($r.Output -match 'not installed') $true
+        Check 'WSL 没安装时 Test-WslInstalled 为假' (Test-WslInstalled) $false
+        Check 'WSL 没安装时默认发行版为空' (Get-DefaultWslDistro) ''
+        $threw = $false
+        try { Invoke-Wsl -Distro '' -Arguments @('--status') | Out-Null } catch { $threw = $_.Exception.Message -match '退出码 50' }
+        Check '不加 -AllowFailure 时按退出码报错' $threw $true
+
+        $script:WslExe = $working
+        $env:WSL_UTF8 = $null
+        Check 'WSL 已安装时 Test-WslInstalled 为真' (Test-WslInstalled) $true
+        $r = Invoke-Wsl -Distro 'Ubuntu' -Arguments @('--', 'uname', '-r')
+        Check '传发行版和参数、让 wsl 输出 UTF-8' $r.Output 'utf8=1 args=-d Ubuntu -- uname -r'
+        Check '调用后恢复 WSL_UTF8' ($null -eq $env:WSL_UTF8) $true
+        Check '调用后调用方的 ErrorActionPreference 不变' $ErrorActionPreference 'Stop'
+    } finally {
+        $script:WslExe = $realWsl
+        Remove-Item -LiteralPath $fakeDir -Recurse -Force
+    }
+}
+
 if ($failures) { Write-Host "$failures 项失败"; exit 1 }
 Write-Host '全部通过'

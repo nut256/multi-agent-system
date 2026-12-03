@@ -59,6 +59,8 @@ function Test-WindowsDrivePath([string]$LinuxPath) {
     return $LinuxPath -match '^/mnt/[a-zA-Z](/|$)'
 }
 
+$script:WslExe = 'wsl.exe'  # 测试时换成假的 wsl
+
 function Invoke-Wsl {
     <# 在 WSL 里运行命令并返回输出（按 UTF-8 解码）。 #>
     param([string]$Distro, [string[]]$Arguments, [switch]$AllowFailure)
@@ -66,12 +68,19 @@ function Invoke-Wsl {
     if ($Distro) { $argsList += @('-d', $Distro) }
     $argsList += $Arguments
     $previous = [Console]::OutputEncoding
+    $previousUtf8 = $env:WSL_UTF8
+    # 调用方常设 $ErrorActionPreference = 'Stop'：Windows PowerShell 5.1 会把原生命令的 stderr 当成错误直接抛出，
+    # 退出码就轮不到这里处理了（真机复现：没装 WSL 时安装脚本在这里崩溃）。只在这个函数里改回 Continue。
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
     try {
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-        $output = & wsl.exe @argsList 2>&1
+        $env:WSL_UTF8 = '1'  # wsl.exe 自己的提示默认是 UTF-16LE，按 UTF-8 解码会乱码
+        $output = & $script:WslExe @argsList 2>&1
         $code = $LASTEXITCODE
     } finally {
         [Console]::OutputEncoding = $previous
+        $env:WSL_UTF8 = $previousUtf8
     }
     $text = ($output | ForEach-Object { "$_" }) -join "`n"
     if ($code -ne 0 -and -not $AllowFailure) {
@@ -81,7 +90,9 @@ function Invoke-Wsl {
 }
 
 function Test-WslInstalled {
-    return [bool](Get-Command wsl.exe -ErrorAction SilentlyContinue)
+    # Windows 自带 wsl.exe 入口，即使 WSL 子系统没有安装也存在；没安装时 wsl --status 返回非零（真机上是 50）
+    if (-not (Get-Command $script:WslExe -ErrorAction SilentlyContinue)) { return $false }
+    return (Invoke-Wsl -Distro '' -Arguments @('--status') -AllowFailure).Code -eq 0
 }
 
 function Get-DefaultWslDistro {

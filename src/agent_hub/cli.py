@@ -131,10 +131,16 @@ START_PROMPT = "Start working according to your agent-hub role. Communicate in C
 
 def write_agent_files(hub: Path, name: str, role: Role, types: list[str], description: str = "") -> tuple[Path, Path]:
     """生成一个 agent 的 MCP 配置和安全配置，并在黑板上登记（离线），让新目标能按分类分派给还没启动的主 agent。"""
-    paths = write_mcp_config(hub, name, role, types, description), write_agent_settings(hub, name, role)
     if (hub / DB_NAME).exists():
-        Board(hub / DB_NAME).register_agent(name, role, types, description, online=False)
-    return paths
+        board = Board(hub / DB_NAME)
+        try:
+            with board._tx():
+                # 先校验并登记角色，再写文件；角色冲突时保留原有配置。
+                board.register_agent(name, role, types, description, online=False)
+                return write_mcp_config(hub, name, role, types, description), write_agent_settings(hub, name, role)
+        finally:
+            board.close()
+    return write_mcp_config(hub, name, role, types, description), write_agent_settings(hub, name, role)
 
 
 def configured_agents(hub: Path) -> list[tuple[str, Role]]:
@@ -730,4 +736,5 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
 

@@ -698,12 +698,16 @@ async function editTypes(a) {
 }
 async function assignGoal(g) {
   const orchs = state.overview.agents.filter((a) => a.role === "orchestrator");
+  const categories = categoryOptions("不分类");
+  if (g.category && !categories.some(([category]) => category === g.category)) {
+    categories.push([g.category, `${g.category}（当前分类）`]);
+  }
   const v = await modal({
     title: `改派 G${g.id}`, intro: "指定负责的主 agent；选“按分类重新分派”时，按下面的分类交给分管的主 agent。",
     fields: [
       { name: "owner", label: "负责的主 agent", type: "select", value: "",
         options: [["", "按分类重新分派"], ...orchs.map((o) => [o.name, `${o.name}（${o.types.join("、") || "通用"}）`])] },
-      { name: "category", label: "分类", type: "select", value: g.category || "", options: categoryOptions("不分类") },
+      { name: "category", label: "分类", type: "select", value: g.category || "", options: categories },
       { name: "message", label: "原因（可选，会留言给接手的主 agent）", type: "textarea" },
     ],
     submitLabel: "改派",
@@ -857,3 +861,4 @@ async function init() {
 }
 
 init();
+

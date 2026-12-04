@@ -3,7 +3,7 @@
   在 Windows 上安装 agent-hub：检查 WSL2，在 WSL 里安装 agent-hub 和依赖，创建桌面快捷方式。
 
 .DESCRIPTION
-  agent-hub 和 agent 都运行在 WSL2 里，因为 Claude Code 的沙箱只在 WSL2 里可用（原生 Windows 上没有沙箱）。
+  agent-hub 和 agent 都运行在 WSL2 里，因为 agent 的沙箱只在 WSL2 里可用（原生 Windows 上没有沙箱）。
   在解压或克隆下来的仓库里，右键这个文件选“使用 PowerShell 运行”，或在 PowerShell 里运行：
     powershell -ExecutionPolicy Bypass -File windows\install.ps1
 
@@ -54,7 +54,7 @@ function New-Shortcut([string]$Path, [string]$Arguments, [string]$Description) {
 
 try {
     Write-Host "== agent-hub Windows 安装（版本 $Ref）=="
-    Write-Host 'agent-hub 和 agent 运行在 WSL2 里（Claude Code 的沙箱只在 WSL2 里可用）。'
+    Write-Host 'agent-hub 和 agent 运行在 WSL2 里（agent 的沙箱只在 WSL2 里可用）。'
 
     # 1. WSL2
     if (-not (Test-WslInstalled)) {
@@ -78,7 +78,7 @@ try {
     $version = Get-WslVersion $Distro
     if ($version -eq 0) { Finish "无法运行 WSL 发行版 $Distro，请先打开它完成首次设置。" 1 }
     if ($version -eq 1) {
-        Write-Host "$Distro 是 WSL1，Claude Code 的沙箱需要 WSL2。"
+        Write-Host "$Distro 是 WSL1，agent 的沙箱需要 WSL2。"
         if (Confirm-Step "现在把 $Distro 转换成 WSL2 吗（需要几分钟）？") {
             & wsl.exe --set-version $Distro 2
             if ((Get-WslVersion $Distro) -ne 2) { Finish '转换失败，请检查 Windows 是否已启用“虚拟机平台”功能。' 1 }

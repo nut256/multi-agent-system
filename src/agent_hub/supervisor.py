@@ -1,7 +1,7 @@
 """守护进程：一条命令托管所有 agent。
 
 不让 agent 一直开着空等（空等也在消耗 token），而是由守护进程盯着黑板：
-某个 agent 有新的待办时，才按它的启动配置拉起一轮“单轮模式”的会话，处理完就退出。
+某个 agent 有新的待办时，才按它的启动配置（经 ACP）拉起一轮“单轮模式”的会话，处理完就退出。
 agent 的状态都在黑板上，所以每轮都是全新会话也不影响工作。
 
 规则：
@@ -25,13 +25,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .acp_agents import CLAUDE_ACP_PACKAGE, read_launch, split_command, uses_claude
-from .compat import IS_WINDOWS, kill_tree, new_group_kwargs, pid_alive, request_stop, terminate_group
+from .acp_agents import LaunchMissing, migrate_legacy_launches, read_launch
+from .adapters import Adapter, adapter_for
+from .compat import IS_WINDOWS, kill_tree, new_group_kwargs, pid_alive, request_stop
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import Role
-from .permissions import run_settings_path
 from .runtime import AgentRuntime
 from .submissions import SubmissionStore
 from .workspace import Workspace, worker_root
@@ -41,9 +40,6 @@ STOPFILE = "supervisor.stop"  # agent-hub down 写入的停止请求：不依赖
 LOG_DIR = "logs"
 KEEP_LOGS = 50
 
-# Claude 订阅的用量上限，例如：You've hit your 5-hour limit · resets 2:30am (Asia/Tokyo)
-LIMIT_RE = re.compile(r"hit your [^\n]*?limit", re.IGNORECASE)
-RESET_RE = re.compile(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(?:\(([^)]+)\))?", re.IGNORECASE)
 LIMIT_FALLBACK_S = 1800  # 读不出重置时间时，等 30 分钟再试
 
 
@@ -53,36 +49,19 @@ AUTH_REQUIRED_MARK = "# agent-hub: auth-required"  # 与 acp_runner.AUTH_REQUIRE
 AUTH_RETRY_S = 300  # 未登录时每 5 分钟重试一次
 
 
-def usage_limit_delay(text: str, now: datetime | None = None, *, legacy_claude: bool = True) -> float | None:
-    """如果输出里是“用量已达上限”，返回距离重置还要等多少秒（多留 1 分钟）；否则返回 None。"""
+def usage_limit_delay(text: str, now: datetime | None = None, *, adapter: Adapter | None = None) -> float | None:
+    """如果这一轮因为用量上限结束，返回距离重置还要等多少秒（多留 1 分钟）；否则返回 None。
+
+    先看 ACP 运行器写下的标记（来自 agent 的结构化额度信息）；只在输出文字里给出额度的 agent，由它的适配器识别。
+    """
     acp = ACP_LIMIT_RE.search(text)
     if acp:
         if not acp.group(1):
             return LIMIT_FALLBACK_S
         current = (now or datetime.now().astimezone()).timestamp()
         return max(int(acp.group(1)) - current, 0) + 60
-    if not legacy_claude or not LIMIT_RE.search(text):
-        return None
-    m = RESET_RE.search(text)
-    if not m:
-        return LIMIT_FALLBACK_S
-    hour, minute, ampm, tz_name = int(m.group(1)) % 12, int(m.group(2) or 0), m.group(3).lower(), m.group(4)
-    if ampm == "pm":
-        hour += 12
-    try:
-        tz = ZoneInfo(tz_name) if tz_name else None
-    except (ZoneInfoNotFoundError, ValueError):
-        tz = None
-    if now is None:
-        now = datetime.now().astimezone()
-    elif now.tzinfo is None:
-        now = now.astimezone()
-    if tz is not None:
-        now = now.astimezone(tz)  # 按提示里的时区理解“2:30am”
-    reset = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if reset <= now:
-        reset += timedelta(days=1)
-    return (reset - now).total_seconds() + 60
+    return adapter.limit_from_text(text, now) if adapter is not None else None
+
 
 CYCLE_PROMPT = (
     "你被 agent-hub 守护进程拉起来处理一轮工作（单轮模式）。按照你的角色说明，"
@@ -96,16 +75,6 @@ REVIEW_PROMPT = (
 )
 
 
-# Claude Code 的 ACP 适配器（agentclientprotocol/claude-agent-acp）。版本锁定（见 acp_agents），升级前要在演示项目里实测。
-DEFAULT_ACP_AGENT = ["npx", "-y", CLAUDE_ACP_PACKAGE]
-LAUNCHERS = ("acp", "claude")
-
-
-def _env_acp_agent() -> list[str]:
-    value = os.environ.get("AGENT_HUB_ACP_AGENT", "").strip()
-    return split_command(value) if value else list(DEFAULT_ACP_AGENT)
-
-
 @dataclass
 class SupervisorConfig:
     poll_interval: float = 3.0
@@ -114,14 +83,6 @@ class SupervisorConfig:
     backoff_base: float = 10.0
     backoff_max: float = 300.0
     max_failures: int = 5
-    claude_cmd: str = field(default_factory=lambda: os.environ.get("AGENT_HUB_CLAUDE", "claude"))
-    # acp：通过 ACP 适配器驱动 agent（默认）；claude：直接运行 `claude -p`（v0.1.0 的方式，作为退路保留）
-    launcher: str = field(default_factory=lambda: os.environ.get("AGENT_HUB_LAUNCHER", "acp"))
-    acp_agent: list[str] = field(default_factory=_env_acp_agent)
-
-    def __post_init__(self) -> None:
-        if self.launcher not in LAUNCHERS:
-            raise BoardError(f"AGENT_HUB_LAUNCHER 只能是 {' / '.join(LAUNCHERS)}，收到：{self.launcher}")
 
 
 @dataclass
@@ -145,7 +106,7 @@ class Slot:
     last_exit_ok: bool = True
     limit_notified: bool = False
     auth_notified: bool = False
-    launch: dict[str, Any] | None = None  # .agent-hub/launch/<名字>.json；None 表示默认的 Claude Code
+    launch: dict[str, Any] = field(default_factory=dict)  # .agent-hub/launch/<名字>.json
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
 
 
@@ -197,13 +158,20 @@ def recover_review_runs(board: Board, hub_dir: Path, reviewers: list[str]) -> li
     for run in recovered:
         store.write_review_index(run["reviewer"], board.get_submission(run["submission_id"]),
                                  board.get_run(run["id"]), None)
-        run_settings_path(hub_dir, run["reviewer"], run["id"]).unlink(missing_ok=True)
+        _cleanup_run(hub_dir, run["reviewer"], run["id"])
     if recovered:
         board.post_message(
             "supervisor", "启动自查已恢复中断的验收：" + ", ".join(f"R{r['id']}（S{r['submission_id']}）" for r in recovered)
             + "。有效提交重新排队，已取消或被替代的版本不再派发。", recipient=HUMAN,
         )
     return [run["id"] for run in recovered]
+
+
+def _cleanup_run(hub_dir: Path, name: str, run_id: int) -> None:
+    try:
+        adapter_for(read_launch(hub_dir, name)).cleanup_run(hub_dir, name, run_id)
+    except LaunchMissing:
+        pass
 
 
 class Supervisor:
@@ -218,34 +186,39 @@ class Supervisor:
         self.root = self.hub_dir.parent
         self.config = config or SupervisorConfig()
         self.clock = clock
+        self.migrated = migrate_legacy_launches(self.hub_dir)
         self.board = Board(self.hub_dir / "board.db", BoardConfig.from_env())
-        names = names or configured_names(self.hub_dir)
-        if not names:
-            raise BoardError("没有可托管的 agent，请先运行 agent-hub init 或 agent-hub add-agent")
+        names = names or configured_names(self.hub_dir)  # 还没有接入 agent 时为空：守护进程空转，等接入后再重启
         self.slots: dict[str, Slot] = {}
         for name in names:
             if not (self.hub_dir / "mcp" / f"{name}.json").exists():
                 raise BoardError(f"没有名为 {name} 的 agent")
             role, types, desc, cfg = read_agent_config(self.hub_dir, name)
             self.board.register_agent(name, role, types, desc)  # 还没启动过的 agent 也能被查询待办
-            self.slots[name] = Slot(name, role, cfg, launch=read_launch(self.hub_dir, name))
+            try:
+                launch = read_launch(self.hub_dir, name)
+            except LaunchMissing as e:
+                raise BoardError(str(e)) from None
+            self.slots[name] = Slot(name, role, cfg, launch=launch)
         self.ws = Workspace(self.root)
         self.store = SubmissionStore(self.hub_dir)
         self._stop = threading.Event()
 
     # ------------------------------------------------------------------ 拉起与回收
 
+    def runtime(self, slot: Slot) -> AgentRuntime:
+        return AgentRuntime(slot.launch)
+
     def unsandboxed(self) -> list[str]:
         """接入时明确同意以无沙箱方式运行的 agent。"""
-        return [s.name for s in self.slots.values() if not uses_claude(s.launch)]
+        return [s.name for s in self.slots.values() if not self.runtime(s).sandboxed]
 
     def agent_cwd(self, slot: Slot, run: dict[str, Any] | None = None) -> Path:
         if run is not None:
             return Path(run["run_dir"])  # 运行目录在领取后、启动前已经建好
         return worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
 
-    def command(self, slot: Slot, run: dict[str, Any] | None = None) -> list[str]:
-        cwd = self.agent_cwd(slot, run)
+    def command(self, slot: Slot, run: dict[str, Any] | None = None, prompt: str | None = None) -> list[str]:
         cfg = json.loads(json.dumps(slot.mcp_config))
         args = cfg["mcpServers"]["agent-hub"]["args"]
         types = self.board.get_agent(slot.name)["types"]
@@ -255,14 +228,16 @@ class Supervisor:
             args += ["--types", ",".join(types)]
         if run is not None:  # reviewer：会话绑定一次验收运行，配置按运行单独生成
             args += ["--mode", "review", "--run-id", str(run["run_id"]), "--run-token", run["token"]]
-            prompt = REVIEW_PROMPT
+            prompt = prompt or REVIEW_PROMPT
         else:
             args += ["--mode", "cycle"]
-            prompt = CYCLE_PROMPT
-        return AgentRuntime(slot.launch, self.config).command(
-            self.hub_dir, slot.name, cfg["mcpServers"]["agent-hub"], prompt, cwd,
-            run_id=run["run_id"] if run is not None else None,
-        )
+            prompt = prompt or CYCLE_PROMPT
+        runtime = self.runtime(slot)
+        return runtime.command(self.context(slot, run), cfg["mcpServers"]["agent-hub"], prompt)
+
+    def context(self, slot: Slot, run: dict[str, Any] | None = None):
+        return self.runtime(slot).context(self.hub_dir, slot.name, slot.role, self.agent_cwd(slot, run),
+                                          run_id=run["run_id"] if run is not None else None)
 
     def _launch(self, slot: Slot, keys: set[str], reason: str, now: float, run: dict[str, Any] | None = None) -> None:
         log_dir = self.hub_dir / LOG_DIR / slot.name
@@ -273,7 +248,7 @@ class Supervisor:
         cwd = self.agent_cwd(slot, run)
         if run is None:
             cwd.mkdir(parents=True, exist_ok=True)
-            AgentRuntime(slot.launch, self.config).prepare(self.hub_dir, slot.name, slot.role)
+            self.runtime(slot).prepare(self.context(slot))
         with slot.log_path.open("wb") as log:
             log.write(f"# agent-hub: 拉起 {slot.name}（{reason}）\n".encode())
             log.flush()
@@ -297,21 +272,13 @@ class Supervisor:
     def _terminate(self, slot: Slot, grace: float = 10.0) -> None:
         if slot.proc is None or slot.proc.poll() is not None:
             return
-        # 非 Claude agent 始终走 ACP；全局 launcher 只决定 Claude Code 的启动方式。
-        acp = not uses_claude(slot.launch) or self.config.launcher == "acp"
         try:
-            if acp:
-                # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
-                request_stop(slot.proc)
-            else:
-                terminate_group(slot.proc)
+            # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
+            request_stop(slot.proc)
             slot.proc.wait(timeout=grace)
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
-        else:
-            if not acp:
-                return
-        # ACP 运行器已结束或宽限期已到，再清理本轮进程组，避免遗留适配器或工具子进程。
+        # ACP 运行器已结束或宽限期已到，再清理本轮进程组，避免遗留 agent 或工具子进程。
         kill_tree(slot.proc)
         slot.proc.wait()
 
@@ -356,7 +323,7 @@ class Supervisor:
                     f"守护进程每 {AUTH_RETRY_S // 60} 分钟重试一次，登录后会自动继续。日志：{slot.log_path}"
                 )
             return
-        delay = usage_limit_delay(tail, legacy_claude=uses_claude(slot.launch)) if tail else None
+        delay = usage_limit_delay(tail, adapter=self.runtime(slot).adapter) if tail else None
         if delay is not None:
             # 用量上限不是 agent 的问题：不计入失败次数，等到重置时间再拉起
             slot.next_allowed = now + delay
@@ -428,8 +395,7 @@ class Supervisor:
         paths = self.store.prepare_run(self.ws, slot.name, claim)
         claim["run_dir"] = str(paths["run_dir"])
         self.board.set_run_dir(claim["run_id"], claim["run_dir"])
-        AgentRuntime(slot.launch, self.config).prepare_review(
-            self.hub_dir, slot.name, claim["run_id"], paths["run_dir"])
+        self.runtime(slot).prepare(self.context(slot, claim))
         self._launch(slot, set(), f"验收 S{sub['id']}（T{sub['task_id']}，运行 R{claim['run_id']}）", now, run=claim)
 
     def _close_run(self, slot: Slot, code: int, timed_out: bool, launch_error: str | None) -> bool:
@@ -448,7 +414,7 @@ class Supervisor:
                 self.store.write_review_index(slot.name, self.board.get_submission(run["submission"]["id"]),
                                               self.board.get_run(run_id), None)
         finally:
-            run_settings_path(self.hub_dir, slot.name, run_id).unlink(missing_ok=True)
+            self.runtime(slot).adapter.cleanup_run(self.hub_dir, slot.name, run_id)
         return no_result
 
     def _maybe_launch(self, slot: Slot, now: float) -> None:

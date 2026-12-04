@@ -4,6 +4,14 @@
 
 ### 变化
 
+- **核心不再绑定任何 agent**（#30 第 1 步）：
+  - 每个实例都必须有明确的启动配置（`.agent-hub/launch/<名字>.json`），去掉“没有配置就是 Claude Code”的默认值；`init` 只建黑板，不再生成任何 agent，`add-agent` 必须用 `--agent` 或 `--command` 指定 agent。
+  - agent 之间的差异移到适配器（`src/agent_hub/adapters/`）：通用适配器适用于大多数 agent；Claude Code 的锁定版本适配器、settings 文件、会话扩展、额度键和文字形式的额度提示都在它的适配器里。守护进程、前台 `start`、`doctor` 共用 `runtime.py` 的同一条路径。
+  - 所有 agent 统一经 ACP 运行：删除 `AGENT_HUB_LAUNCHER`（直接运行 `claude -p`）和交互式启动 Claude Code；`AGENT_HUB_ACP_AGENT` 不再使用。`start` 对所有 agent 都是在前台运行一轮，验收 agent 进入前台验收循环。
+  - `doctor` 只检查项目里实际接入的 agent：每个实例的启动命令，以及它的适配器声明的条件（例如 Node.js 版本）；没有接入 agent 时提示用 `agents scan --check` 查看。联网失败且没有缓存时，清单为空，不再内置 Claude Code。
+  - 旧项目：第一次运行任何命令时，为没有启动配置的实例补写一份明确的 Claude Code 配置。
+  - 修复 #29 测试中发现的两个问题：前台验收不再以交互方式启动 agent，不会因为新的进程组拿不到终端；未接入 agent 时 `doctor --check` 明确说明没有可检查的 agent。
+  - 沙箱暂时仍是 Claude Code 自带的沙箱（由它的适配器生成配置），#30 第 2 步换成统一沙箱。
 - **Claude Code 不再是必需的**：`agent-hub doctor` 按项目里实际配置的 agent 检查，有 Claude Code agent 时才要求 Claude Code、Node.js 22+ 和沙箱工具（bubblewrap、socat）；项目里的 agent 都不是 Claude Code 时不检查 Claude Code 的登录；还没有配置 agent 时只提醒。以前没装 Claude Code 时 `doctor` 总是失败，即使只用其他 agent（真机验证里用 DeepSeek Harness 时就是这样）。
 - WSL 安装脚本里 Node.js 和 Claude Code 都可以跳过；README 说明只用其他 agent 时不需要 Claude 账号。
 

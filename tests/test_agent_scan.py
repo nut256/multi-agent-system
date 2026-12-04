@@ -11,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from agent_hub import acp_agents
-from agent_hub.acp_agents import CLAUDE_ACP_PACKAGE, find, load_registry, read_launch, scan
+from agent_hub.acp_agents import find, load_registry, read_launch, scan
+from agent_hub.adapters.claude import CLAUDE_ACP_PACKAGE
 from agent_hub.acp_runner import probe
 from agent_hub.board import Board
 from agent_hub.cli import main as cli_main
@@ -73,7 +74,7 @@ def machine(tmp_path, monkeypatch):
 def test_scan_lists_local_agents_with_launch_commands(machine):
     _, bin_dir = machine
     found = {c.id: c for c in scan(load_registry())}
-    assert list(found) == ["claude-acp", "fake-bin", "gemini"]  # Claude Code 在前；只列本机发现的
+    assert list(found) == ["claude-acp", "fake-bin", "gemini"]  # 只列本机发现的，按名称排序，不偏向任何 agent
     claude = found["claude-acp"]
     assert claude.status() == "已安装，有登录信息" and claude.sandboxed
     assert claude.command == ["npx", "-y", CLAUDE_ACP_PACKAGE]  # 用 agent-hub 锁定的版本，不跟清单的 9.9.9
@@ -114,7 +115,7 @@ def test_registry_cache_and_offline_fallback(machine, monkeypatch):
     tmp_path, _ = machine
     monkeypatch.setenv("AGENT_HUB_ACP_REGISTRY", "http://127.0.0.1:9/registry.json")  # 连不上
     r = load_registry(timeout=2)
-    assert r.source == "内置" and [a["id"] for a in r.agents] == ["claude-acp"] and "联网获取失败" in r.note
+    assert r.agents == [] and "联网获取失败" in r.note  # 没有内置的默认 agent
     cache = acp_agents.cache_path()
     cache.parent.mkdir(parents=True)
     cache.write_text(json.dumps(REGISTRY))
@@ -144,14 +145,16 @@ def test_add_agent_requires_explicit_consent_for_unsandboxed(project, capsys):
     cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "gemini", "--allow-unsandboxed"])
     launch = read_launch(hub, "g1")
     assert launch["agent"] == "gemini" and launch["command"] == [str(bin_dir / "gemini"), "--acp"]
-    assert launch["sandbox"] is False and launch["profile"] == "generic"
+    assert launch["sandbox"] is False
     assert "无沙箱方式运行" in capsys.readouterr().out
     Board(hub / "board.db").register_agent("g1", "worker", ["backend"])  # agents 列出黑板上登记过的 agent
     capsys.readouterr()
     cli_main(["agents"])
     assert "Gemini CLI（无沙箱）" in capsys.readouterr().out
-    cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend"])  # 改回默认的 Claude Code
-    assert read_launch(hub, "g1") is None
+    with pytest.raises(SystemExit, match="--agent"):  # 没有默认的 agent：必须指定
+        cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend"])
+    cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "claude-acp"])  # 改用 Claude Code
+    assert read_launch(hub, "g1")["agent"] == "claude-acp" and read_launch(hub, "g1")["sandbox"] is True
 
 
 def test_add_agent_rejects_unknown_or_unrunnable(project):
@@ -175,7 +178,7 @@ def test_scan_command_reports_connected_and_check(project, capsys, monkeypatch):
     capsys.readouterr()
     cli_main(["agents", "scan"])
     out = capsys.readouterr().out
-    assert "已接入：orchestrator, reviewer, worker" in out and "已接入：fb" in out and "--check" in out
+    assert "已接入：fb" in out and "已接入：orchestrator" not in out and "--check" in out  # 新项目不自带任何 agent
     # --check 只探测 fake-bin 这种能真正启动的；claude/gemini 在这台假机器上是空脚本，探测会失败但不影响其他结果
     cli_main(["agents", "scan", "--check"])
     out = capsys.readouterr().out
@@ -197,18 +200,19 @@ def test_supervisor_runs_non_claude_agent_with_its_own_command(project, monkeypa
     cli_main(["add-agent", "fb", "--role", "worker", "--types", "backend", "--agent", "fake-bin", "--allow-unsandboxed"])
     log = hub.parent / "acp.jsonl"
     monkeypatch.setenv("FAKE_ACP_LOG", str(log))
-    sup = Supervisor(hub, ["fb", "orchestrator"], SupervisorConfig(launcher="acp", claude_cmd="claude"))
+    cli_main(["add-agent", "lead", "--role", "orchestrator", "--agent", "claude-acp"])
+    sup = Supervisor(hub, ["fb", "lead"], SupervisorConfig())
     assert sup.unsandboxed() == ["fb"]
     spec = json.loads(sup.command(sup.slots["fb"])[-1])
     assert spec["agent"]["command"] == [str(bin_dir / "fake-acp"), "--acp"] and spec["agent"]["env"] == {"FAKE_FLAG": "1"}
-    assert spec["session_meta"] == {} and "require_mode" not in spec  # 不套用 Claude Code 的配置
-    orch = json.loads(sup.command(sup.slots["orchestrator"])[-1])
-    assert orch["agent"]["command"][-1] == CLAUDE_ACP_PACKAGE  # 其他 agent 仍是默认的 Claude Code
+    assert spec["session_meta"] == {} and "require_mode" not in spec  # 不套用其他 agent 的配置
+    lead = json.loads(sup.command(sup.slots["lead"])[-1])
+    assert lead["agent"]["command"][-1] == CLAUDE_ACP_PACKAGE and "claudeCode" in lead["session_meta"]
 
     board = Board(hub / "board.db")
     g = board.create_goal("x")
-    t = board.create_task("orchestrator", g["id"], "t", "backend", "", ["ok"], assignee="fb")
-    board.submit_plan(g["id"], "orchestrator")
+    t = board.create_task("lead", g["id"], "t", "backend", "", ["ok"], assignee="fb")
+    board.submit_plan(g["id"], "lead")
     board.approve_plan(g["id"])
     monkeypatch.setenv("FAKE_ACP_ACTION", "submit_first")
     sup.tick(0)
@@ -244,18 +248,18 @@ def test_registry_cache_is_kept_per_source(machine, monkeypatch):
     assert [x["id"] for x in load_registry(timeout=2).agents] == ["only-in-a"]
     monkeypatch.setenv("AGENT_HUB_ACP_REGISTRY", b)
     r = load_registry(timeout=2)
-    assert r.source == "内置" and [x["id"] for x in r.agents] == ["claude-acp"]
+    assert r.agents == []
 
 
-def test_non_claude_agent_gets_cancel_even_if_claude_launcher_is_global(project, monkeypatch):
-    """全局设为 claude 只影响 Claude Code；其他 ACP agent 超时时仍先收到 session/cancel。"""
+def test_timeout_sends_cancel_before_killing(project, monkeypatch):
+    """超时时先让运行器发送 session/cancel，agent 收到时仍然存活。"""
     hub, _ = project
     cli_main(["add-agent", "fb", "--role", "orchestrator", "--agent", "fake-bin", "--allow-unsandboxed"])
     log = hub.parent / "acp.jsonl"
     monkeypatch.setenv("FAKE_ACP_LOG", str(log))
     monkeypatch.setenv("FAKE_ACP_SLEEP", "30")
     Board(hub / "board.db").create_goal("x")
-    sup = Supervisor(hub, ["fb"], SupervisorConfig(launcher="claude", claude_cmd="claude", run_timeout=5))
+    sup = Supervisor(hub, ["fb"], SupervisorConfig(run_timeout=5))
     sup.tick(0)
     time.sleep(2)  # 等会话建立、进入 prompt
     sup.tick(10)

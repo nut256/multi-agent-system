@@ -64,7 +64,7 @@ try {
     $version = Get-WslVersion $Distro
     if ($version -eq 0) { Pause-AndExit "无法运行 WSL 发行版 $Distro。" }
     if ($version -eq 1) {
-        Pause-AndExit "$Distro 是 WSL1，Claude Code 的沙箱需要 WSL2。请在 PowerShell 里运行：wsl --set-version $Distro 2"
+        Pause-AndExit "$Distro 是 WSL1，agent 的沙箱需要 WSL2。请在 PowerShell 里运行：wsl --set-version $Distro 2"
     }
 
     $config.distro = $Distro

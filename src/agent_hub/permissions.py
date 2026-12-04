@@ -1,4 +1,7 @@
-"""为每个 agent 生成 Claude Code 的安全配置（--settings 文件）。
+"""安全策略（policy.json），以及 Claude Code 适配器使用的安全配置（--settings 文件）。
+
+Claude Code 的 settings 只由 adapters/claude.py 使用；issue #30 第 2 步改为 agent-hub 统一提供沙箱后，
+这部分会换成统一的沙箱配置。
 
 两层防护：
 1. 权限规则（工具级）：每个角色只允许必要的工具，配合 dontAsk 模式，不在白名单里的操作直接拒绝，
@@ -166,15 +169,3 @@ def write_run_settings(hub_dir: Path, name: str, run_id: int, run_dir: Path) -> 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
-
-
-def start_command(hub_dir: Path, name: str, prompt: str) -> list[str]:
-    """启动一个 agent 的 claude 命令。提示词必须放在 --mcp-config 之前（它接受多个值）。"""
-    hub_dir = hub_dir.resolve()
-    return [
-        "claude", prompt,
-        "--settings", str(settings_path(hub_dir, name)),
-        "--permission-mode", "dontAsk",
-        "--mcp-config", str(hub_dir / "mcp" / f"{name}.json"),
-        "--strict-mcp-config",
-    ]

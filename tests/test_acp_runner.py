@@ -1,4 +1,4 @@
-"""ACP 启动方式（issue #14 第 1 步）：运行器的协议行为，以及守护进程通过 ACP 托管 agent。"""
+"""ACP 运行器的协议行为，以及守护进程通过 ACP 托管带适配器的 agent（这里用 Claude Code 的适配器）。"""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import pytest
 from agent_hub.board import Board
 from agent_hub.cli import main as cli_main
 from agent_hub.supervisor import Supervisor, SupervisorConfig, usage_limit_delay
+from conftest import FAKE_ACP_COMMAND, add_agents
 
 FAKE = Path(__file__).with_name("fake_acp_agent.py")
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -42,6 +43,7 @@ def spec(tmp_path: Path, **extra) -> dict:
         "mcp": {"name": "agent-hub", "command": sys.executable, "args": ["-m", "agent_hub.server", "--db", "x.db"]},
         "session_meta": {"claudeCode": {"options": {"settings": "/s.json", "allowDangerouslySkipPermissions": False}}},
         "require_mode": "default",
+        "rate_limit_meta_key": "_claude/rateLimit",  # 由适配器提供；运行器本身不认识任何 agent
         **extra,
     }
 
@@ -164,16 +166,17 @@ def test_runner_fails_cleanly_when_agent_crashes_or_is_missing(acp_env, monkeypa
 
 @pytest.fixture
 def hub(acp_env, monkeypatch):
+    """三个实例都声明为 Claude Code（--agent claude-acp），启动命令换成假的 ACP agent：测试适配器的那部分配置。"""
     tmp_path, log = acp_env
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENT_HUB_CLAUDE", "/opt/claude")
     cli_main(["init"])
-    return tmp_path / ".agent-hub", log
+    return add_agents(tmp_path, agent="claude-acp"), log
 
 
 def make(hub, names=None, **cfg) -> Supervisor:
     hub_dir, _ = hub
-    return Supervisor(hub_dir, names, SupervisorConfig(launcher="acp", acp_agent=[sys.executable, str(FAKE)],
-                                                       claude_cmd="true", **cfg))
+    return Supervisor(hub_dir, names, SupervisorConfig(**cfg))
 
 
 def wait_done(sup: Supervisor, name: str, now: float, timeout: float = 20) -> None:
@@ -192,17 +195,12 @@ def new_task(board: Board) -> int:
     return t["id"]
 
 
-def test_default_launcher_is_acp_with_pinned_claude_adapter(monkeypatch):
-    monkeypatch.delenv("AGENT_HUB_LAUNCHER", raising=False)
-    monkeypatch.delenv("AGENT_HUB_ACP_AGENT", raising=False)
-    cfg = SupervisorConfig()
-    assert cfg.launcher == "acp"
-    assert cfg.acp_agent[:2] == ["npx", "-y"] and cfg.acp_agent[2].startswith("@agentclientprotocol/claude-agent-acp@0.")
-    monkeypatch.setenv("AGENT_HUB_ACP_AGENT", "/opt/bin/my-agent --acp")
-    assert SupervisorConfig().acp_agent == ["/opt/bin/my-agent", "--acp"]
-    monkeypatch.setenv("AGENT_HUB_LAUNCHER", "bogus")
-    with pytest.raises(Exception, match="AGENT_HUB_LAUNCHER"):
-        SupervisorConfig()
+def test_launch_config_is_written_as_given(hub):
+    """实例的启动命令就是接入时给的命令，守护进程没有全局的默认 agent 或默认命令。"""
+    hub_dir, _ = hub
+    launch = json.loads((hub_dir / "launch" / "worker.json").read_text(encoding="utf-8"))
+    assert launch["agent"] == "claude-acp" and launch["command"] == json.loads(FAKE_ACP_COMMAND)
+    assert launch["sandbox"] is True  # 这个适配器能配置沙箱：接入时不需要 --allow-unsandboxed
 
 
 def test_acp_command_carries_security_settings(hub):
@@ -216,7 +214,8 @@ def test_acp_command_carries_security_settings(hub):
     opts = s["session_meta"]["claudeCode"]["options"]
     assert opts["settings"].endswith("claude/worker.json")
     assert opts["allowDangerouslySkipPermissions"] is False and "strict-mcp-config" in opts["extraArgs"]
-    assert s["require_mode"] == "default"
+    assert s["require_mode"] == "default" and s["rate_limit_meta_key"] == "_claude/rateLimit"
+    assert s["agent"]["env"]["CLAUDE_CODE_EXECUTABLE"] == "/opt/claude"
     orch = json.loads(sup.command(sup.slots["orchestrator"])[-1])
     assert orch["cwd"] == str(hub_dir.parent.resolve())
 
@@ -239,7 +238,7 @@ def test_supervisor_runs_worker_then_reviewer_over_acp(hub, monkeypatch):
     args = rev["mcp"][0]["args"]
     assert args[args.index("--mode") + 1] == "review" and args[args.index("--run-id") + 1] == str(run["run_id"])
     assert rev["cwd"] == run["run_dir"]  # 会话在本次验收运行的目录里
-    assert f"runs" in rev["meta"]["claudeCode"]["options"]["settings"]  # 按运行单独生成的配置
+    assert "runs" in rev["meta"]["claudeCode"]["options"]["settings"]  # 按运行单独生成的配置
     # 没有提交验收结果就结束：撤销领取，版本退回队列
     assert board.get_run(run["run_id"])["status"] == "abandoned"
     assert board.get_submission(run["submission"]["id"])["status"] == "queued"

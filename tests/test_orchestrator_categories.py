@@ -12,7 +12,9 @@ from mcp import Client
 from agent_hub.board import Board, BoardConfig, BoardError
 from agent_hub.cli import main as cli_main
 from agent_hub.server import build_server
-from conftest import criteria_results
+from conftest import FAKE_ACP_COMMAND, add_agents, criteria_results
+
+AGENT = ["--command", FAKE_ACP_COMMAND, "--allow-unsandboxed"]
 from test_server import data
 
 
@@ -204,7 +206,8 @@ def test_mcp_tools_for_categories(board):
 def test_cli_category_assign_and_offline_registration(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    cli_main(["add-agent", "fe-lead", "--role", "orchestrator", "--types", "frontend"])
+    add_agents(tmp_path)
+    cli_main(["add-agent", "fe-lead", "--role", "orchestrator", "--types", "frontend", *AGENT])
     b = Board(tmp_path / ".agent-hub" / "board.db")
     lead = b.get_agent("fe-lead")
     assert lead["types"] == ["frontend"] and lead["online"] is False  # 只登记配置，还没启动
@@ -212,7 +215,7 @@ def test_cli_category_assign_and_offline_registration(tmp_path, monkeypatch, cap
     cli_main(["goal", "new", "搜索页", "-c", "frontend"])
     assert "由 fe-lead 负责拆分" in capsys.readouterr().out
     cli_main(["goal", "new", "整理需求"])
-    assert "由 orchestrator 负责拆分" in capsys.readouterr().out  # 默认的通用主 agent
+    assert "由 orchestrator 负责拆分" in capsys.readouterr().out  # 通用主 agent
     cli_main(["goal", "assign", "2", "--to", "fe-lead", "-m", "也是前端"])
     assert "G2 现在由 fe-lead 负责" in capsys.readouterr().out
     cli_main(["goal", "list", "--owner", "fe-lead"])
@@ -259,11 +262,11 @@ def test_add_agent_role_conflict_keeps_existing_config(tmp_path, monkeypatch):
     """同名但角色不同：先校验再写文件，原有配置不被覆盖（#22）。"""
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
-    hub = tmp_path / ".agent-hub"
-    files = [hub / "mcp" / "worker.json", hub / "claude" / "worker.json"]
+    hub = add_agents(tmp_path)
+    files = [hub / "mcp" / "worker.json", hub / "launch" / "worker.json"]
     before = [f.read_text() for f in files]
     with pytest.raises(SystemExit, match="已登记为 worker"):
-        cli_main(["add-agent", "worker", "--role", "orchestrator"])
+        cli_main(["add-agent", "worker", "--role", "orchestrator", "--agent", "other", *AGENT])
     assert [f.read_text() for f in files] == before
     assert Board(hub / "board.db").get_agent("worker")["role"] == "worker"
 
@@ -277,8 +280,8 @@ def test_add_agent_rolls_back_registration_when_writing_fails(tmp_path, monkeypa
     def fail(*args, **kwargs):
         raise OSError("磁盘已满")
 
-    monkeypatch.setattr(cli, "write_agent_settings", fail)
+    monkeypatch.setattr(cli, "write_launch", fail)
     with pytest.raises(OSError):
-        cli_main(["add-agent", "new-lead", "--role", "orchestrator", "--types", "frontend"])
+        cli_main(["add-agent", "new-lead", "--role", "orchestrator", "--types", "frontend", *AGENT])
     with pytest.raises(BoardError, match="new-lead"):
         Board(tmp_path / ".agent-hub" / "board.db").get_agent("new-lead")  # 登记已撤销

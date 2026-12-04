@@ -1,6 +1,6 @@
 """通过 ACP（Agent Client Protocol）驱动 agent 运行一轮。
 
-守护进程把每一轮交给这个独立进程：它以子进程启动一个 ACP agent（例如 claude-agent-acp），
+守护进程把每一轮交给这个独立进程：它以子进程启动实例配置的 ACP agent，
 建立会话、注入 agent-hub 的 MCP 服务、发送本轮提示词，等 agent 返回结束原因后退出。
 守护进程仍然只看进程退出码和日志，调度、超时、回收逻辑不变（docs: issue #14）。
 
@@ -11,8 +11,9 @@ spec 字段：
   cwd           会话的工作目录（绝对路径）
   prompt        本轮提示词
   mcp           {"name", "command", "args", "env"}  注入给 agent 的 MCP 服务
-  session_meta  新建会话时的 _meta（例如 claude-agent-acp 的 claudeCode.options）
+  session_meta  新建会话时的 _meta（由适配器提供，例如某个 agent 的扩展选项）
   require_mode  会话必须处于的权限模式（例如 "default"）；切换不过去就放弃本轮
+  rate_limit_meta_key  usage_update 的 _meta 里额度信息的键（由适配器提供；公共键 agent-hub/rateLimit 总是读取）
 
 退出码：0 正常结束（end_turn）；1 运行失败；2 agent 未登录；3 agent 拒绝或达到上限；
 130 被取消（收到 SIGTERM / SIGINT）。
@@ -58,8 +59,7 @@ class _QuietUnknownNotifications(logging.Filter):
 class RunnerClient:
     """ACP 客户端一侧：记录 agent 的过程，拒绝所有授权请求。
 
-    不声明文件和终端能力，agent 用自己的工具（Claude Code 的 Bash 跑在它自己的沙箱里）。
-    白名单里的工具和沙箱里的 Bash 由 agent 自己放行；剩下需要授权的一律拒绝，效果等同 dontAsk。
+    不声明文件和终端能力，agent 用自己的工具；需要授权的操作一律拒绝，效果等同 dontAsk。
     """
 
     def __init__(self, rate_limit_meta_key: str | None = None) -> None:
@@ -164,11 +164,7 @@ async def run(spec: dict[str, Any]) -> int:
 
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
-    # 兼容旧的 Claude spec；其他 agent 不读取 Claude 的扩展字段。
-    meta_key = spec.get("rate_limit_meta_key")
-    if meta_key is None and "claudeCode" in spec.get("session_meta", {}):
-        meta_key = "_claude/rateLimit"
-    client = RunnerClient(meta_key)
+    client = RunnerClient(spec.get("rate_limit_meta_key"))
     agent = spec["agent"]
     env = {**os.environ, **agent.get("env", {})}
     mcp = spec["mcp"]

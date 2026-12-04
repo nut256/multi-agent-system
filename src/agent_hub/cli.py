@@ -13,23 +13,18 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .acp_agents import (CLAUDE_ID, Candidate, describe, find, load_registry, read_launch, remove_launch,
-                         scan, split_command, uses_claude, write_launch)
+from .acp_agents import (Candidate, LaunchMissing, describe, find, load_registry, migrate_legacy_launches,
+                         read_launch, scan, split_command, write_launch)
+from .adapters import adapter_for
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .compat import platform_problems
 from .models import GoalStatus, Role
-from .permissions import POLICY_FILE, load_policy, settings_path, start_command, write_agent_settings
+from .permissions import POLICY_FILE, load_policy
 from .runtime import AgentRuntime
 from .workspace import worker_root
 
 HUB_DIR = ".agent-hub"
 DB_NAME = "board.db"
-
-DEFAULT_AGENTS = [
-    ("orchestrator", Role.ORCHESTRATOR, []),
-    ("reviewer", Role.REVIEWER, []),
-    ("worker", Role.WORKER, ["backend", "frontend"]),
-]
 
 STATUS_ZH = {
     "open": "待拆分", "plan_review": "待审批拆分", "active": "进行中", "awaiting_acceptance": "待确认交付",
@@ -129,22 +124,31 @@ def print_task_detail(t: dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------------- 命令
 
-START_PROMPT = "Start working according to your agent-hub role. Communicate in Chinese."
+def write_agent_files(hub: Path, name: str, role: Role, types: list[str], description: str,
+                      candidate: Candidate) -> Path:
+    """生成实例的 MCP 配置和启动配置，并在黑板上登记（离线），让新目标能按分类分派给还没启动的主 agent。"""
 
+    def write() -> Path:
+        try:
+            old = read_launch(hub, name)
+        except LaunchMissing:
+            old = None
+        mcp = write_mcp_config(hub, name, role, types, description)
+        if old is not None and old.get("agent") != candidate.id:
+            adapter_for(old).forget(hub, name)  # 改用其他 agent：清理原来的 agent 专属文件
+        write_launch(hub, name, candidate)
+        return mcp
 
-def write_agent_files(hub: Path, name: str, role: Role, types: list[str], description: str = "",
-                      candidate: Candidate | None = None) -> tuple[Path, Path | None]:
-    """生成一个 agent 的 MCP 配置和安全配置，并在黑板上登记（离线），让新目标能按分类分派给还没启动的主 agent。"""
     if (hub / DB_NAME).exists():
         board = Board(hub / DB_NAME)
         try:
             with board._tx():
                 # 先校验并登记角色，再写文件；角色冲突时保留原有配置。
                 board.register_agent(name, role, types, description, online=False)
-                return write_mcp_config(hub, name, role, types, description), (write_agent_settings(hub, name, role) if candidate is None or candidate.sandboxed else None)
+                return write()
         finally:
             board.close()
-    return write_mcp_config(hub, name, role, types, description), (write_agent_settings(hub, name, role) if candidate is None or candidate.sandboxed else None)
+    return write()
 
 
 def configured_agents(hub: Path) -> list[tuple[str, Role]]:
@@ -157,7 +161,7 @@ def configured_agents(hub: Path) -> list[tuple[str, Role]]:
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    candidate = select_candidate(args) if not args.no_agents else None
+    """只建黑板和策略文件；接入哪些 agent、担任什么角色由用户决定（add-agent，或之后的引导界面）。"""
     root = Path(args.dir).resolve()
     hub = root / HUB_DIR
     hub.mkdir(parents=True, exist_ok=True)
@@ -166,62 +170,50 @@ def cmd_init(args: argparse.Namespace) -> None:
     load_policy(hub)
     print(f"已初始化黑板：{hub / DB_NAME}")
     print(f"安全策略：{hub / POLICY_FILE}（修改后运行 `agent-hub policy apply`）")
-    if not args.no_agents:
-        print("\n已生成 agent 配置：")
-        for name, role, types in DEFAULT_AGENTS:
-            existing = read_launch(hub, name)
-            effective = candidate
-            if effective is None and not args.agent and not args.command and existing is not None:
-                effective = Candidate(existing["agent"], existing.get("name", existing["agent"]),
-                                      existing.get("version", ""), profile=existing.get("profile", "generic"))
-            write_agent_files(hub, name, role, types, candidate=effective)
-            if candidate is not None:
-                write_launch(hub, name, candidate)
-                settings_path(hub, name).unlink(missing_ok=True)
-            elif args.agent:
-                remove_launch(hub, name)
-            print(f"  {name:<14} {role.value:<13} {','.join(types) or '-'}")
-        print("\n在项目目录分别打开终端，启动各个 agent：")
-        for name, _, _ in DEFAULT_AGENTS:
-            print(f"  agent-hub start {name}")
-        if all(uses_claude(read_launch(hub, name)) for name, _, _ in DEFAULT_AGENTS):
-            print("\nagent 运行在沙箱里：执行 agent 只能写自己的工作目录，主 agent 和验收 agent 对项目只读；默认不能联网。")
-        else:
-            print("\n按各实例的启动配置运行；非 Claude agent 没有 agent-hub 能配置的沙箱。")
+    migrated = migrate_legacy_launches(hub)
+    if migrated:
+        print(f"已为旧项目的 {len(migrated)} 个 agent 补写启动配置：{', '.join(migrated)}")
+    agents = configured_agents(hub)
+    if agents:
+        print("\n已接入的 agent：" + "、".join(f"{n}（{r.value}）" for n, r in agents))
+    else:
+        print("\n还没有接入 agent。先查看本机可接入的 agent 和登录状态，再按角色接入，例如：")
+        print("  agent-hub agents scan --check")
+        print("  agent-hub add-agent lead --role orchestrator --agent <ID>")
+        print("  agent-hub add-agent dev --role worker --types backend --agent <ID>")
+        print("  agent-hub add-agent qa --role reviewer --agent <ID>")
     for warning in platform_problems(root)[1]:
         print(f"\n提醒：{warning}")
     if not (root / ".git").exists():
         print("\n提示：该目录还不是 git 仓库。agent 用 git 分支和 worktree 协作，请先运行 `git init` 并做一次初始提交。")
 
 
-def select_candidate(args: argparse.Namespace) -> Candidate | None:
-    agent_id = args.agent or CLAUDE_ID
+def select_candidate(args: argparse.Namespace) -> Candidate:
+    """按 --agent（ACP 清单里的 ID）或 --command（自定义 ACP 启动命令）决定实例用哪个 agent。没有默认值。"""
+    if not args.agent and not args.command:
+        raise SystemExit("请用 --agent <ID> 指定 agent（agent-hub agents scan 查看本机可接入的 agent），"
+                         "或用 --command 指定 ACP 启动命令")
     if args.command:
-        if agent_id == CLAUDE_ID:
-            if args.agent:
-                raise SystemExit("自定义 ACP 命令请使用独立的 --agent ID；Claude 的适配器命令用 AGENT_HUB_ACP_AGENT 配置")
-            agent_id = "custom"
         try:
             command = split_command(args.command)
         except (ValueError, TypeError) as e:
             raise SystemExit(f"启动命令格式不对：{e}") from None
-        if not args.allow_unsandboxed:
-            raise SystemExit("自定义 ACP 命令没有 agent-hub 沙箱配置；请加 --allow-unsandboxed 明确同意")
-        return Candidate(agent_id, agent_id, "", command=command, via="自定义 ACP 命令")
-    candidate = None
-    if agent_id != CLAUDE_ID:
+        agent_id = args.agent or "custom"
+        candidate = Candidate(agent_id, agent_id, "", command=command, via="自定义 ACP 命令")
+    else:
         registry = load_registry()
         try:
-            candidate = find(registry, agent_id)
+            candidate = find(registry, args.agent)
         except KeyError:
-            raise SystemExit(f"ACP agent 清单里没有 {agent_id}。用 agent-hub agents scan --all 查看可用的 ID") from None
+            raise SystemExit(f"ACP agent 清单里没有 {args.agent}。用 agent-hub agents scan --all 查看可用的 ID，"
+                             "或用 --command 指定启动命令") from None
         if not candidate.runnable:
             raise SystemExit(f"{candidate.name} 现在无法启动：{candidate.problem}")
-        if not candidate.sandboxed and not args.allow_unsandboxed:
-            raise SystemExit(
-                f"{candidate.name} 没有 agent-hub 能配置的沙箱：agent-hub 无法限制它能写哪些文件、能否联网，"
-                "只会拒绝它请求授权的操作。确认要以无沙箱方式接入，请加上 --allow-unsandboxed"
-            )
+    if not candidate.sandboxed and not args.allow_unsandboxed:
+        raise SystemExit(
+            f"{candidate.name} 没有 agent-hub 能配置的沙箱：agent-hub 无法限制它能写哪些文件、能否联网，"
+            "只会拒绝它请求授权的操作。确认要以无沙箱方式接入，请加上 --allow-unsandboxed"
+        )
     return candidate
 
 
@@ -233,17 +225,11 @@ def cmd_add_agent(args: argparse.Namespace) -> None:
         raise SystemExit("执行 agent 需要用 --types 指定任务类型")
     hub = db.parent
     candidate = select_candidate(args)
-    write_agent_files(hub, args.name, role, types, args.description or "", candidate=candidate)
-    if candidate is None:
-        remove_launch(hub, args.name)  # 默认的 Claude Code，沿用守护进程的全局设置
-        print(f"已生成 {args.name} 的配置（Claude Code）。托管：agent-hub up；直接对话：agent-hub start {args.name}")
-        return
-    write_launch(hub, args.name, candidate)
-    settings_path(hub, args.name).unlink(missing_ok=True)  # 不留下会被误认为生效的旧权限配置
-    print(f"已生成 {args.name} 的配置（{candidate.name}，{candidate.via}）。由 agent-hub up 托管。")
+    write_agent_files(hub, args.name, role, types, args.description or "", candidate)
+    print(f"已接入 {args.name}（{role.value}，{candidate.name}，{candidate.via}）。托管：agent-hub up")
     if not candidate.sandboxed:
         print("注意：这个 agent 以无沙箱方式运行，agent-hub 只会拒绝它请求授权的操作。")
-    print(f"建议先确认它已登录：agent-hub agents scan --check")
+    print("确认它能启动、已登录：agent-hub doctor --check")
 
 
 def cmd_scan(args: argparse.Namespace) -> None:
@@ -259,8 +245,10 @@ def cmd_scan(args: argparse.Namespace) -> None:
     try:
         hub = find_db(args.db).parent
         for name, _ in configured_agents(hub):
-            launch = read_launch(hub, name)
-            connected.setdefault(launch["agent"] if launch else CLAUDE_ID, []).append(name)
+            try:
+                connected.setdefault(read_launch(hub, name)["agent"], []).append(name)
+            except LaunchMissing:
+                pass
     except SystemExit:
         pass  # 不在 agent-hub 项目里也可以扫描
     if not found:
@@ -269,11 +257,9 @@ def cmd_scan(args: argparse.Namespace) -> None:
     print("\n本机可接入的 agent：" if not args.all else "\n清单里的全部 agent：")
     for c in found:
         if args.check and c.runnable and c.found:  # 只探测本机发现的：没装的 npx 包会被下载并运行
-            meta = {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False}}} if c.sandboxed else {}
-            env = dict(c.env)
-            if c.sandboxed:
-                env["CLAUDE_CODE_EXECUTABLE"] = c.installed or "claude"
-            c.check = probe(c.command, env, meta)
+            runtime = AgentRuntime({"agent": c.id, "command": c.command, "env": c.env})
+            ctx = runtime.context(Path.cwd(), c.id, None, Path.cwd(), probe=True)
+            c.check = probe(runtime.agent_command(), runtime.agent_env(ctx), runtime.session_meta(ctx))
         print(f"\n  {c.id}  {c.name}  v{c.version}")
         print(f"    状态：{c.status()}{'（' + c.installed + '）' if c.installed else ''}")
         if c.auth_hint:
@@ -281,7 +267,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
         if c.check:
             print(f"    检查结果：{c.check}")
         print(f"    启动方式：{c.via}" if c.runnable else f"    无法启动：{c.problem}")
-        print(f"    沙箱：{'agent-hub 生成 Claude Code 的沙箱配置' if c.sandboxed else 'agent-hub 无法为它配置沙箱，接入需加 --allow-unsandboxed'}")
+        print(f"    沙箱：{'agent-hub 为它生成沙箱配置' if c.sandboxed else 'agent-hub 无法为它配置沙箱，接入需加 --allow-unsandboxed'}")
         if c.id in connected:
             print(f"    已接入：{', '.join(connected[c.id])}")
     if args.check and args.all:
@@ -296,10 +282,14 @@ def cmd_policy(args: argparse.Namespace) -> None:
     if args.policy_cmd == "show":
         print(json.dumps(load_policy(hub), ensure_ascii=False, indent=2))
         return
-    agents = [(name, role) for name, role in configured_agents(hub) if uses_claude(read_launch(hub, name))]
-    for name, role in agents:
-        write_agent_settings(hub, name, role)
-    print(f"已按 {hub / POLICY_FILE} 重新生成 {len(agents)} 个 agent 的安全配置：{', '.join(n for n, _ in agents)}")
+    applied = []
+    for name, role in configured_agents(hub):
+        runtime = AgentRuntime(read_launch(hub, name))
+        if runtime.sandboxed:
+            cwd = worker_root(hub.parent, name) if role == Role.WORKER else hub.parent
+            runtime.prepare(runtime.context(hub, name, role, cwd))
+            applied.append(name)
+    print(f"已按 {hub / POLICY_FILE} 重新生成 {len(applied)} 个 agent 的安全配置：{', '.join(applied) or '无'}")
     print("正在运行的 agent 需要重启才会生效。")
 
 
@@ -315,25 +305,17 @@ def cmd_up(args: argparse.Namespace) -> None:
     hub = find_db(args.db).parent
     config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
     sup = Supervisor(hub, args.names or None, config)
-    check_platform(hub.parent, require_sandbox=any(
-        AgentRuntime(slot.launch, config).needs_sandbox(hub) for slot in sup.slots.values()))
-    claude_slots = [s for s in sup.slots.values() if uses_claude(s.launch)]
-    if claude_slots and shutil.which(config.claude_cmd) is None:
-        raise SystemExit(f"找不到 Claude Code（{config.claude_cmd}）。请先安装并登录，或用 AGENT_HUB_CLAUDE 指定路径")
-    if claude_slots and config.launcher == "acp" and shutil.which(config.acp_agent[0]) is None:
-        raise SystemExit(
-            f"找不到 ACP agent 的启动命令 {config.acp_agent[0]}（默认通过 npx 运行 Claude Code 的 ACP 适配器，需要 Node.js）。"
-            "请安装 Node.js，或用 AGENT_HUB_ACP_AGENT 指定适配器命令；"
-            "也可以设置 AGENT_HUB_LAUNCHER=claude，改回直接运行 claude -p"
-        )
+    if not sup.slots and not args.web:
+        sup.board.close()
+        raise SystemExit("还没有接入 agent。用 agent-hub agents scan --check 查看本机可接入的 agent，再用 add-agent 接入")
+    check_platform(hub.parent, require_sandbox=any(sup.runtime(s).needs_platform_sandbox(hub) for s in sup.slots.values()))
     for s in sup.slots.values():
-        if not uses_claude(s.launch) and shutil.which(s.launch["command"][0]) is None:
-            raise SystemExit(f"{s.name} 的启动命令 {s.launch['command'][0]} 找不到。用 agent-hub agents scan 检查后重新 add-agent")
-    if claude_slots:
-        print(f"Claude Code 启动方式：{'ACP（' + ' '.join(config.acp_agent) + '）' if config.launcher == 'acp' else 'claude -p'}")
+        problems = sup.runtime(s).problems()
+        if problems:
+            raise SystemExit(f"{s.name}（{describe(s.launch)}）无法启动：{'；'.join(problems)}。"
+                             "用 agent-hub doctor 检查，或用 add-agent 重新接入")
     for s in sup.slots.values():
-        if not uses_claude(s.launch):
-            print(f"{s.name}：{describe(s.launch)}，{s.launch.get('via', ' '.join(s.launch['command']))}")
+        print(f"{s.name}：{describe(s.launch)}，{s.launch.get('via') or ' '.join(s.launch['command'])}")
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: sup.stop())
     web = None
@@ -343,9 +325,11 @@ def cmd_up(args: argparse.Namespace) -> None:
         web = make_server(Board(hub / DB_NAME, BoardConfig.from_env()), "127.0.0.1", args.port)
         threading.Thread(target=web.serve_forever, daemon=True).start()
         print(f"看板：http://127.0.0.1:{web.server_address[1]}/")
-    names = ", ".join(sup.slots)
-    print(f"已托管 {len(sup.slots)} 个 agent：{names}")
-    print("有待办时自动拉起对应的 agent，处理完自动退出；日志在 .agent-hub/logs/。按 Ctrl-C 或运行 agent-hub down 停止。")
+    if sup.slots:
+        print(f"已托管 {len(sup.slots)} 个 agent：{', '.join(sup.slots)}")
+        print("有待办时自动拉起对应的 agent，处理完自动退出；日志在 .agent-hub/logs/。按 Ctrl-C 或运行 agent-hub down 停止。")
+    else:
+        print("还没有接入 agent：看板已启动，接入 agent（agent-hub add-agent）后重新运行 agent-hub up。")
     try:
         sup.run_forever()
     finally:
@@ -407,21 +391,22 @@ def cmd_queue(board: Board, args: argparse.Namespace) -> None:
 
 
 def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
-    """前台验收循环，复用守护进程的领取、配置、启动和回收路径。"""
+    """前台验收循环，和守护进程走同一条路径：领取一个版本 → 准备运行目录 → 经 ACP 运行一次会话 → 回收。"""
     import subprocess
 
+    from .compat import new_group_kwargs
     from .supervisor import Supervisor, recover_review_runs
 
     sup = Supervisor(hub, [name])
     slot = sup.slots[name]
-    runtime = AgentRuntime(slot.launch, sup.config)
-    problem = runtime.check_command(interactive=runtime.claude)
-    if problem:
+    runtime = sup.runtime(slot)
+    problems = runtime.problems()
+    if problems:
         sup.board.close()
-        raise SystemExit(problem)
+        raise SystemExit(f"{name} 无法启动：{'；'.join(problems)}")
     restored = recover_review_runs(sup.board, hub, [name])
     print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行。")
-    if not runtime.claude:
+    if not runtime.sandboxed:
         print(f"注意：{name} 以无沙箱方式运行；agent-hub 无法限制文件和网络访问。")
     print(f"{name} 开始等待验收任务（Ctrl-C 退出）……")
     try:
@@ -437,24 +422,18 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
                 paths = sup.store.prepare_run(sup.ws, name, claim)
                 claim["run_dir"] = str(paths["run_dir"])
                 sup.board.set_run_dir(claim["run_id"], claim["run_dir"])
-                runtime.prepare_review(hub, name, claim["run_id"], paths["run_dir"])
-                cmd = sup.command(slot, claim)
-                if runtime.claude:
-                    spec_mcp = json.loads(json.dumps(slot.mcp_config))["mcpServers"]["agent-hub"]
-                    spec_mcp["args"] += ["--mode", "review", "--run-id", str(claim["run_id"]),
-                                         "--run-token", claim["token"]]
-                    from .supervisor import REVIEW_PROMPT
-                    cmd = runtime.command(hub, name, spec_mcp, REVIEW_PROMPT, paths["run_dir"],
-                                          run_id=claim["run_id"], interactive=True)
-                print(f"\n验收 S{sub['id']}（运行 R{claim['run_id']}），目录 {paths['run_dir']}")
-                from .compat import new_group_kwargs
-                slot.proc = subprocess.Popen(cmd, cwd=paths["run_dir"], **new_group_kwargs())
+                runtime.prepare(sup.context(slot, claim))
+                print(f"\n验收 S{sub['id']}（运行 R{claim['run_id']}），目录 {paths['run_dir']}", flush=True)
+                # 单独的进程组：Ctrl-C 只交给这里，再由 _terminate 先请求运行器取消本轮
+                slot.proc = subprocess.Popen(sup.command(slot, claim), cwd=paths["run_dir"],
+                                             stdin=subprocess.DEVNULL, **new_group_kwargs())
                 sup.board.set_run_process(claim["run_id"], slot.proc.pid)
                 slot.proc.wait()
             finally:
                 sup._terminate(slot)
+                code = slot.proc.returncode if slot.proc is not None else -1
                 slot.proc = None
-                sup._close_run(slot, 0, False, None)
+                sup._close_run(slot, code if code is not None else -1, False, None)
     finally:
         sup.board.close()
 
@@ -470,12 +449,11 @@ def check_platform(project: Path, *, require_sandbox: bool = True) -> None:
 
 
 def cmd_doctor(args: argparse.Namespace) -> None:
-    """检查运行 agent-hub 需要的环境（Windows 安装脚本也会在 WSL2 里调用它）。"""
-    import subprocess
-
+    """检查运行 agent-hub 需要的环境，以及项目里接入的每个 agent 能否启动（Windows 安装脚本也会在 WSL2 里调用）。"""
     from .compat import IS_WINDOWS, wsl_version
 
     project = Path(args.dir).resolve()
+    hub = project / HUB_DIR
     problems: list[str] = []
 
     def line(ok: bool | None, what: str, detail: str = "") -> None:
@@ -485,119 +463,98 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             problems.append(what)
 
     print(f"agent-hub {__version__} 环境检查（项目目录：{project}）")
-    # Claude Code 只是默认的 agent，不是 agent-hub 本身的依赖：项目里有 Claude Code agent 时才必需。
-    # 还没有配置 agent（例如安装脚本在家目录里检查）时只提醒，不算失败。
-    hub = project / HUB_DIR
-    launches = [read_launch(hub, name) for name, _ in configured_agents(hub)] if (hub / "mcp").is_dir() else []
-    need_claude: bool | None = any(uses_claude(x) for x in launches) if launches else None
-    from .supervisor import SupervisorConfig
-    config = SupervisorConfig()
-    runtimes = [AgentRuntime(launch, config) for launch in launches]
-    require_sandbox = any(runtime.needs_sandbox(hub) for runtime in runtimes)
-    problem, warnings = (platform_problems(project) if require_sandbox else
-                         platform_problems(project, require_sandbox=False))
+    agents: list[tuple[str, Role, AgentRuntime]] = []
+    if (hub / "mcp").is_dir():
+        migrated = migrate_legacy_launches(hub)
+        if migrated:
+            print(f"  已为旧项目的 {len(migrated)} 个 agent 补写启动配置：{', '.join(migrated)}")
+        for name, role in configured_agents(hub):
+            agents.append((name, role, AgentRuntime(read_launch(hub, name))))
+    require_sandbox = any(rt.needs_platform_sandbox(hub) for _, _, rt in agents)
+    problem, warnings = platform_problems(project, require_sandbox=require_sandbox)
     wsl = None if IS_WINDOWS else wsl_version()
     where = "原生 Windows" if IS_WINDOWS else (f"WSL{wsl}" if wsl else sys.platform)
     line(problem is None, "平台", f"{where}" + (f"。{problem}" if problem else ""))
     for warning in warnings:
         line(None, "项目位置", warning)
-    line(sys.version_info >= (3, 11), "Python", sys.version.split()[0])
-    need_npx = any(runtime.agent_command()[0].lower() in ("npx", "npx.cmd", "npx.exe") for runtime in runtimes)
-    if need_claude is None:
-        why = "还没有配置 agent；默认的 agent 使用 Claude Code，只接入其他 agent 时可以不装"
-    elif need_claude:
-        why = "项目里有使用 Claude Code 的 agent"
-    else:
-        why = "项目里的 agent 都不使用 Claude Code，不需要"
-
-    def require(ok: bool, need: bool | None, what: str, detail: str) -> None:
-        line(True if ok else (False if need else None), what, detail)
-
+    line(sys.version_info >= (3, 11), "Python", sys.version.split()[0] + ("" if sys.version_info >= (3, 11) else "，需要 3.11 以上"))
     line(bool(shutil.which("git")), "Git", shutil.which("git") or "没有找到")
-    claude = shutil.which(config.claude_cmd)
-    require(bool(claude), need_claude, "Claude Code", claude or f"没有找到（{why}）")
-    npx = shutil.which("npx")
-    require(bool(npx), need_npx, "Node.js（npx）", npx or "没有找到（Claude Code 的 ACP 适配器和 npx 方式启动的 agent 需要）")
-    for (name, _), runtime in zip(configured_agents(hub), runtimes):
-        command = runtime.agent_command()
-        require(shutil.which(command[0]) is not None, True, f"{name} 启动命令", command[0])
-    node_ok = False
-    node_version = "没有找到 node"
-    node = shutil.which("node")
-    if node:
-        try:
-            result = subprocess.run([node, "-p", "process.versions.node"], check=True,
-                                    capture_output=True, text=True, timeout=10)
-            node_version = result.stdout.strip()
-            node_ok = int(node_version.split(".", 1)[0]) >= 22
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
-            node_version = f"无法检查：{e}"
-    need_node22 = any(runtime.claude and runtime.acp and any("@agentclientprotocol/claude-agent-acp@" in arg for arg in runtime.agent_command()) for runtime in runtimes)
-    require(node_ok, need_node22, "Node.js 版本", node_version + "（Claude ACP 适配器需要 22 以上）")
-    if not IS_WINDOWS and sys.platform.startswith("linux"):
+    if require_sandbox and not IS_WINDOWS and sys.platform.startswith("linux"):
         for exe, what in (("bwrap", "bubblewrap（沙箱）"), ("socat", "socat（沙箱网络）")):
             path = shutil.which(exe)
-            # 沙箱是 Claude Code 的沙箱：项目里没有 Claude Code agent 时用不上
-            require(bool(path), require_sandbox, what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat）")
-    if args.check:
+            line(bool(path), what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat）")
+    if not agents:
+        line(None, "agent", "还没有接入 agent。agent-hub agents scan --check 查看本机可接入的 agent 和登录状态，再用 add-agent 接入")
+    for name, role, rt in agents:
+        requirements = rt.requirements()
+        for r in requirements:
+            line(r.ok, f"{name} {r.what}", r.detail)
+        if not args.check:
+            continue
+        if not all(r.ok for r in requirements):
+            line(None, f"{name} 登录", "启动条件不满足，未检查")
+            continue
         from .acp_runner import probe
-        for (name, _), runtime in zip(configured_agents(hub), runtimes):
-            if runtime.check_command() is not None or (runtime.claude and need_node22 and not node_ok):
-                continue
-            # doctor 始终用 ACP 握手；直接 CLI 模式没有无任务登录探测接口。
-            if not runtime.acp:
-                line(None, f"{name} 登录", "直接 CLI 模式，请使用 agent 自己的登录命令确认")
-                continue
-            mcp = {"command": sys.executable, "args": []}
-            spec = runtime.spec(mcp, "", project, settings_path(hub, name))
-            result = probe(spec["agent"]["command"], spec["agent"]["env"], spec["session_meta"])
-            label = "Claude Code 登录" if runtime.claude else f"{name} 登录"
-            line(result == "可以使用", label, result)
-    elif need_claude is not False:
-        line(None, "Claude Code 登录", "未检查；加 --check 会按项目配置确认登录")
+
+        ctx = rt.context(hub, name, role, project, probe=True)
+        result = probe(rt.agent_command(), rt.agent_env(ctx), rt.session_meta(ctx))
+        line(result == "可以使用", f"{name} 登录", result)
+    if agents and not args.check:
+        line(None, "登录", "未检查；加 --check 会实际启动各 agent 握手确认")
     if problems:
         raise SystemExit(f"\n有 {len(problems)} 项需要处理：{'、'.join(problems)}")
     print("\n环境检查通过。")
 
 
+def _sigterm_as_interrupt() -> None:
+    """前台运行被 kill / timeout 结束时，和 Ctrl-C 一样先取消本轮、退回验收领取。"""
+    import signal
+
+    def handler(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, handler)
+
+
 def cmd_start(args: argparse.Namespace) -> None:
+    """前台运行一个实例：执行 agent、主 agent 处理一轮待办；验收 agent 进入前台验收循环。和守护进程走同一条路径。"""
+    import subprocess
+
+    from .compat import kill_tree, new_group_kwargs, request_stop
+    from .supervisor import Supervisor
+
     hub = find_db(args.db).parent
     if not (hub / "mcp" / f"{args.name}.json").exists():
         raise SystemExit(f"没有名为 {args.name} 的 agent。可用：{', '.join(n for n, _ in configured_agents(hub)) or '无'}")
     role = dict(configured_agents(hub))[args.name]
-    from .supervisor import CYCLE_PROMPT, SupervisorConfig
-    import subprocess
-
-    launch = read_launch(hub, args.name)
-    runtime = AgentRuntime(launch, SupervisorConfig())
-    if not args.print:
-        check_platform(hub.parent, require_sandbox=runtime.needs_sandbox(hub))
-    if role == Role.REVIEWER and not args.print:
+    _sigterm_as_interrupt()
+    if role == Role.REVIEWER:
+        if args.print:
+            print("验收 agent 的命令在领取提交后按每次运行生成，无法提前打印。用 agent-hub start <名字> 进入前台验收循环。")
+            return
+        sup = Supervisor(hub, [args.name])
+        require = sup.runtime(sup.slots[args.name]).needs_platform_sandbox(hub)
+        sup.board.close()
+        check_platform(hub.parent, require_sandbox=require)
         return reviewer_loop(hub, args.name)
-    mcp = json.loads((hub / "mcp" / f"{args.name}.json").read_text(encoding="utf-8"))["mcpServers"]["agent-hub"]
-    prompt = args.prompt
-    if not runtime.claude:
-        mcp["args"] += ["--mode", "cycle"]
-        if prompt == START_PROMPT:
-            prompt = CYCLE_PROMPT
-    cwd = worker_root(hub.parent, args.name) if role == Role.WORKER else hub.parent
-    cmd = runtime.command(hub, args.name, mcp, prompt, cwd, interactive=runtime.claude)
-    if args.print:
-        print(subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
-        return
-    problem = runtime.check_command(interactive=runtime.claude)
-    if problem:
-        raise SystemExit(problem)
-    runtime.prepare(hub, args.name, role)
-    if not runtime.claude:
-        print(f"注意：{args.name} 以无沙箱方式运行；agent-hub 无法限制文件和网络访问。")
-    cwd.mkdir(parents=True, exist_ok=True)
-    if runtime.claude:
-        os.chdir(cwd)
-        os.execvp(cmd[0], cmd)
-    else:
-        from .compat import kill_tree, new_group_kwargs, request_stop
-        proc = subprocess.Popen(cmd, cwd=cwd, **new_group_kwargs())
+    sup = Supervisor(hub, [args.name])
+    try:
+        slot = sup.slots[args.name]
+        runtime = sup.runtime(slot)
+        cmd = sup.command(slot, prompt=args.prompt)
+        if args.print:
+            print(subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
+            return
+        check_platform(hub.parent, require_sandbox=runtime.needs_platform_sandbox(hub))
+        problems = runtime.problems()
+        if problems:
+            raise SystemExit(f"{args.name} 无法启动：{'；'.join(problems)}")
+        cwd = sup.agent_cwd(slot)
+        cwd.mkdir(parents=True, exist_ok=True)
+        runtime.prepare(sup.context(slot))
+        if not runtime.sandboxed:
+            print(f"注意：{args.name} 以无沙箱方式运行；agent-hub 无法限制文件和网络访问。", flush=True)
+        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, **new_group_kwargs())
         try:
             code = proc.wait()
         except KeyboardInterrupt:
@@ -610,6 +567,8 @@ def cmd_start(args: argparse.Namespace) -> None:
             raise
         if code:
             raise SystemExit(code)
+    finally:
+        sup.board.close()
 
 
 def cmd_status(board: Board, args: argparse.Namespace) -> None:
@@ -747,7 +706,10 @@ def board_dir(board: Board) -> Path:
 def cmd_agents(board: Board, args: argparse.Namespace) -> None:
     hub = Path(board.path).parent
     for a in board.list_agents():
-        agent = describe(read_launch(hub, a["name"])) if (hub / "mcp" / f"{a['name']}.json").exists() else "-"
+        try:
+            agent = describe(read_launch(hub, a["name"]))
+        except LaunchMissing:
+            agent = "-"
         print(f"  {a['name']:<14} {a['role']:<13} {','.join(a['types']) or '-':<18} {agent:<20} {a['status']:<8} "
               f"最后活动 {a['last_seen']}")
 
@@ -778,26 +740,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", help="黑板数据库路径（默认向上查找 .agent-hub/board.db）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("init", help="在项目目录初始化黑板和默认的 3 个 agent 配置")
+    s = sub.add_parser("init", help="在项目目录初始化黑板（不接入任何 agent；之后用 add-agent 接入）")
     s.add_argument("dir", nargs="?", default=".")
-    s.add_argument("--no-agents", action="store_true", help="不生成默认 agent 配置")
-    s.add_argument("--agent", help="三个初始实例使用的 ACP agent ID（默认 Claude Code）")
-    s.add_argument("--command", help="自定义 ACP 启动命令，支持 shell 引号或 JSON 数组；无需查询清单")
-    s.add_argument("--allow-unsandboxed", action="store_true", help="同意以无沙箱方式接入")
+    s.add_argument("--no-agents", action="store_true", help=argparse.SUPPRESS)  # 兼容旧脚本：init 本来就不再生成 agent
 
-    s = sub.add_parser("add-agent", help="增加一个 agent，生成它的 MCP 配置和安全配置")
+    s = sub.add_parser("add-agent", help="接入一个 agent 实例并指定角色（同名实例会被改为新的配置）")
     s.add_argument("name")
     s.add_argument("--role", required=True, choices=[r.value for r in Role])
     s.add_argument("--types", help="执行 agent：任务类型，逗号分隔（必填）；主 agent：分管的分类，不填表示通用主 agent")
     s.add_argument("--description")
-    s.add_argument("--agent", help="用哪个 ACP agent（清单里的 ID，见 agent-hub agents scan；默认 Claude Code）")
-    s.add_argument("--command", help="自定义 ACP 启动命令，支持 shell 引号或 JSON 数组；无需查询清单")
+    s.add_argument("--agent", help="用哪个 ACP agent（清单里的 ID，见 agent-hub agents scan）")
+    s.add_argument("--command", help="自定义 ACP 启动命令，支持 shell 引号或 JSON 数组；可与 --agent 一起用来指定 agent 种类")
     s.add_argument("--allow-unsandboxed", action="store_true",
                    help="确认以无沙箱方式接入没有 agent-hub 沙箱配置的 agent")
 
-    s = sub.add_parser("start", help="前台启动所选 agent；Claude 直接对话，其他 ACP agent 处理一轮待办")
+    s = sub.add_parser("start", help="前台运行一个 agent：处理一轮待办（验收 agent 进入前台验收循环）")
     s.add_argument("name")
-    s.add_argument("--prompt", default=START_PROMPT, help="启动后的第一句话")
+    s.add_argument("--prompt", help="替换本轮的提示词")
     s.add_argument("--print", action="store_true", help="只打印启动命令，不执行")
 
     s = sub.add_parser("up", help="一键托管所有 agent：有待办时自动拉起，异常时自动重启")
@@ -808,7 +767,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run-timeout", type=float, default=1800.0, help="单轮最长运行秒数，超时终止")
 
     sub.add_parser("down", help="停止 agent-hub up 启动的守护进程")
-    s = sub.add_parser("doctor", help="检查运行 agent-hub 需要的环境（平台、Git、Claude Code、Node.js、沙箱依赖）")
+    s = sub.add_parser("doctor", help="检查运行环境，以及项目里接入的每个 agent 能否启动")
     s.add_argument("dir", nargs="?", default=".", help="项目目录（默认当前目录）")
     s.add_argument("--check", action="store_true", help="按配置实际启动各 ACP agent，握手确认可用和登录状态")
     sub.add_parser("ps", help="查看守护进程托管的 agent 进程状态")
@@ -888,8 +847,31 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+REMOVED_ENV = {
+    "AGENT_HUB_LAUNCHER": "所有 agent 都通过 ACP 运行，不再支持直接运行 claude -p",
+    "AGENT_HUB_ACP_AGENT": "每个实例的启动命令记在 .agent-hub/launch/<名字>.json，修改那里的 command，或用 add-agent --command 重新接入",
+}
+
+
+def _migrate_if_in_project(args: argparse.Namespace) -> None:
+    """旧项目里没有启动配置的实例，在第一次运行任何命令时补写（见 acp_agents.migrate_legacy_launches）。"""
+    try:
+        hub = find_db(args.db).parent
+    except SystemExit:
+        return
+    migrated = migrate_legacy_launches(hub)
+    if migrated:
+        print(f"提示：已为旧项目的 {len(migrated)} 个 agent 补写启动配置（{', '.join(migrated)}），"
+              "内容在 .agent-hub/launch/ 下。", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    for env, why in REMOVED_ENV.items():
+        if os.environ.get(env):
+            print(f"提示：{env} 已不再使用：{why}。", file=sys.stderr)
+    if args.cmd not in ("init", "doctor"):
+        _migrate_if_in_project(args)
     try:
         if args.cmd == "init":
             return cmd_init(args)

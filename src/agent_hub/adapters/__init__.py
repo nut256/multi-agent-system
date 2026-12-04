@@ -1,0 +1,102 @@
+"""agent 适配器：核心代码只通过这里的统一接口和 agent 打交道（issue #30 第 1 步）。
+
+每个实例的启动配置（.agent-hub/launch/<名字>.json）都写明它是哪种 agent（`agent` 字段，ACP 清单里的 ID）。
+大多数 agent 只需要通用适配器：按启动配置里的命令以 ACP 运行，没有额外配置。
+某种 agent 需要额外的步骤（自己的配置文件、会话扩展字段、额度信息的位置等）时，
+在这里登记一个适配器子类；核心代码里不出现针对具体 agent 的分支。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+from ..models import Role
+
+if TYPE_CHECKING:
+    from ..acp_agents import Candidate
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """一轮运行的上下文。probe=True 表示只握手探测（不发任务），此时没有角色和运行目录。"""
+
+    hub: Path
+    name: str
+    role: Role | None
+    cwd: Path
+    run_id: int | None = None
+    probe: bool = False
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """运行这个 agent 需要满足的条件（doctor 和启动前检查用）。"""
+
+    what: str
+    ok: bool
+    detail: str
+
+
+class Adapter:
+    """通用适配器：按启动配置里的命令以 ACP 运行，不需要任何额外配置。"""
+
+    #: agent 自带、由 agent-hub 生成配置的沙箱（只能在 Linux、macOS、WSL2 上运行）。
+    #: 第 2 步改为 agent-hub 统一提供沙箱后去掉。
+    native_sandbox = False
+    #: 必须处在的 ACP 权限模式；agent 没有声明权限模式时不发送任务
+    require_mode: str | None = None
+    #: usage_update 的 _meta 里额度信息的键（ACP 没有统一的额度字段）
+    rate_limit_meta_key: str | None = None
+
+    def resolve(self, entry: dict[str, Any], c: "Candidate", which: Callable[[str], str | None]) -> bool:
+        """扫描时决定启动方式；返回 True 表示已经处理，不再走通用规则。"""
+        return False
+
+    def requirements(self, launch: dict[str, Any], which: Callable[[str], str | None] | None = None) -> list[Requirement]:
+        """除了启动命令本身，运行这个 agent 还需要什么。"""
+        return []
+
+    def needs_platform_sandbox(self, hub: Path) -> bool:
+        """是否需要只在 Linux、macOS、WSL2 上才有的沙箱（决定原生 Windows、WSL1 上能否运行）。"""
+        return False
+
+    def prepare(self, ctx: RunContext) -> None:
+        """每轮启动前生成 agent 自己需要的配置文件。"""
+
+    def cleanup_run(self, hub: Path, name: str, run_id: int) -> None:
+        """一次验收运行结束后清理按运行生成的文件。"""
+
+    def forget(self, hub: Path, name: str) -> None:
+        """实例改用其他 agent 或被移除时，清理这个适配器生成过的文件。"""
+
+    def env(self, ctx: RunContext, launch: dict[str, Any]) -> dict[str, str]:
+        return {}
+
+    def session_meta(self, ctx: RunContext, launch: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
+    def limit_from_text(self, text: str, now: datetime | None = None) -> float | None:
+        """只有输出文字里才有额度信息的 agent，按文字识别距离重置的秒数；默认不识别。"""
+        return None
+
+
+GENERIC = Adapter()
+_ADAPTERS: dict[str, Adapter] = {}
+
+
+def register(agent_id: str, adapter: Adapter) -> None:
+    _ADAPTERS[agent_id] = adapter
+
+
+def adapter_for(launch: dict[str, Any]) -> Adapter:
+    return _ADAPTERS.get(str(launch.get("agent", "")), GENERIC)
+
+
+def adapter_for_id(agent_id: str) -> Adapter:
+    return _ADAPTERS.get(agent_id, GENERIC)
+
+
+from . import claude as _claude  # noqa: E402,F401 — 登记各 agent 的适配器

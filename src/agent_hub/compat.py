@@ -1,7 +1,7 @@
 """平台差异集中在这里：进程存活检查、进程组、结束进程树、停止请求，以及 WSL 检测（issue #13）。
 
-Claude Code 的沙箱只在 Linux、macOS 和 WSL2 上可用；只有需要该沙箱的实例才限制平台。
-其他 ACP agent 使用自己的平台支持，进程管理保持跨平台。
+agent 的沙箱只在 Linux、macOS 和 WSL2 上可用；只有需要沙箱的实例才限制平台。
+进程管理保持跨平台。
 """
 
 from __future__ import annotations
@@ -126,7 +126,7 @@ def platform_problems(project: Path, proc_version: Path = Path("/proc/version"),
                 f"请在 WSL2 里安装和运行 agent-hub（双击 Windows 快捷方式会自动这样做），见 {WSL_GUIDE}"), []
     version = wsl_version(proc_version)
     if version == 1 and require_sandbox:
-        return ("当前是 WSL1，Claude Code 的沙箱需要 WSL2。请运行 `wsl --set-version <发行版> 2` 升级后再试，"
+        return ("当前是 WSL1，agent 的沙箱需要 WSL2。请运行 `wsl --set-version <发行版> 2` 升级后再试，"
                 f"见 {WSL_GUIDE}"), []
     warnings = []
     if version == 2 and on_windows_drive(project):

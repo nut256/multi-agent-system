@@ -2,8 +2,8 @@
 
 和其他 agent 的差异都在这里：
 - 适配器版本由 agent-hub 锁定（升级前要在演示项目里实测）；需要本机已安装的 claude 命令和 Node.js 22 以上。
-- 每轮生成 Claude Code 的 settings（权限白名单和它自带的沙箱，见 permissions.py），通过会话的 _meta 交给适配器。
-  第 2 步改为 agent-hub 统一提供沙箱后，这部分会去掉。
+- 不使用 Claude Code 自带的沙箱和权限规则：它和其他 agent 一样运行在 agent-hub 的沙箱里（见 sandbox.py）。
+  自己的配置和登录目录（~/.claude、~/.claude.json）、建议放行的域名记在 agent 资料里（acp_agents.KNOWN）。
 - 会话固定在 default 权限模式；额度信息在 usage_update 的 `_claude/rateLimit` 里，
   老版本只在输出文字里给出（“You've hit your ... limit · resets 2:30am”）。
 """
@@ -15,7 +15,6 @@ import re
 import shutil
 import subprocess
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -54,11 +53,10 @@ def node_major(which: Callable[[str], str | None] | None = None) -> tuple[int | 
 def legacy_launch() -> dict[str, Any]:
     """旧项目里没有启动配置的实例都是 Claude Code：迁移时补写这份配置。"""
     return {"agent": CLAUDE_ID, "name": "Claude Code", "version": CLAUDE_ACP_VERSION, "command": list(ADAPTER_COMMAND),
-            "env": {}, "sandbox": True, "via": f"npx {CLAUDE_ACP_PACKAGE}（旧项目迁移）"}
+            "env": {}, "sandbox": True, "via": f"npx {CLAUDE_ACP_PACKAGE}（旧项目迁移）"}  # 放行域名在迁移时补上
 
 
 class ClaudeAdapter(Adapter):
-    native_sandbox = True
     require_mode = "default"
     rate_limit_meta_key = "_claude/rateLimit"
 
@@ -83,45 +81,15 @@ class ClaudeAdapter(Adapter):
                                    f"{version}（Claude Code 的 ACP 适配器需要 {NODE_MAJOR} 以上）"))
         return out
 
-    def needs_platform_sandbox(self, hub: Path) -> bool:
-        from ..permissions import load_policy
-
-        return bool(load_policy(hub).get("sandbox", True))
-
-    def prepare(self, ctx: RunContext) -> None:
-        from ..permissions import write_agent_settings, write_run_settings
-
-        if ctx.probe or ctx.role is None:
-            return
-        if ctx.run_id is not None:
-            write_run_settings(ctx.hub, ctx.name, ctx.run_id, ctx.cwd)
-        else:
-            write_agent_settings(ctx.hub, ctx.name, ctx.role)
-
-    def cleanup_run(self, hub: Path, name: str, run_id: int) -> None:
-        from ..permissions import run_settings_path
-
-        run_settings_path(hub, name, run_id).unlink(missing_ok=True)
-
-    def forget(self, hub: Path, name: str) -> None:
-        from ..permissions import settings_path
-
-        settings_path(hub, name).unlink(missing_ok=True)
-
     def env(self, ctx: RunContext, launch: dict[str, Any]) -> dict[str, str]:
         exe = claude_executable()
         return {"CLAUDE_CODE_EXECUTABLE": shutil.which(exe) or exe}
 
     def session_meta(self, ctx: RunContext, launch: dict[str, Any]) -> dict[str, Any]:
-        from ..permissions import run_settings_path, settings_path
-
-        options: dict[str, Any] = {"allowDangerouslySkipPermissions": False}
-        if not ctx.probe and ctx.role is not None:
-            settings = settings_path(ctx.hub, ctx.name) if ctx.run_id is None else \
-                run_settings_path(ctx.hub, ctx.name, ctx.run_id)
-            options["settings"] = str(settings)
-            options["extraArgs"] = {"strict-mcp-config": None}
-        return {"claudeCode": {"options": options}}
+        # 不交给 Claude Code 任何 settings：它自带的沙箱和权限规则不再使用，写入和网络由 agent-hub 的沙箱限制；
+        # 需要授权的操作由运行器回答（沙箱里一律允许）。只用 agent-hub 注入的 MCP 服务。
+        return {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False,
+                                           "extraArgs": {"strict-mcp-config": None}}}}
 
     def limit_from_text(self, text: str, now: datetime | None = None) -> float | None:
         if not LIMIT_RE.search(text):

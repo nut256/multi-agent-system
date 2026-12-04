@@ -128,12 +128,12 @@ def test_stop_file_stops_supervisor(tmp_path, monkeypatch):
 
 
 def test_up_and_start_refuse_without_sandbox(tmp_path, monkeypatch):
-    """需要沙箱的实例（这里是 Claude Code 适配器的实例）在没有沙箱的平台上拒绝运行。"""
+    """需要沙箱的实例在没有沙箱的平台上拒绝运行。"""
     import agent_hub.cli as cli
 
     monkeypatch.chdir(tmp_path)
     cli.main(["init"])
-    add_agents(tmp_path, agent="claude-acp")
+    add_agents(tmp_path, agent="claude-acp", sandbox=True)  # 在沙箱里运行的实例
     monkeypatch.setattr(cli, "platform_problems",
                         lambda project, **kw: (None, []) if kw.get("require_sandbox") is False else ("原生 Windows 上没有沙箱", []))
     with pytest.raises(SystemExit, match="没有沙箱"):
@@ -232,7 +232,7 @@ def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
     proj = tmp_path / "proj"
     cli.main(["init", str(proj)])
     cli.main(["--db", str(proj / ".agent-hub" / "board.db"), "add-agent", "lead", "--role", "orchestrator",
-              "--agent", "claude-acp", "--command", CLAUDE_ADAPTER])
+              "--agent", "claude-acp", "--command", CLAUDE_ADAPTER, "--no-sandbox"])  # 只看 Node 版本这一项
     fake_bin(tmp_path, monkeypatch, node=f"echo {version}")
     monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     probed = []

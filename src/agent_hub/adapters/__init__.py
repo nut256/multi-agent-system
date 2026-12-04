@@ -43,9 +43,8 @@ class Requirement:
 class Adapter:
     """通用适配器：按启动配置里的命令以 ACP 运行，不需要任何额外配置。"""
 
-    #: agent 自带、由 agent-hub 生成配置的沙箱（只能在 Linux、macOS、WSL2 上运行）。
-    #: 第 2 步改为 agent-hub 统一提供沙箱后去掉。
-    native_sandbox = False
+    #: 能否在 agent-hub 的沙箱（srt）里运行；不能的 agent 只能经用户明确同意后无沙箱运行
+    sandbox_supported = True
     #: 必须处在的 ACP 权限模式；agent 没有声明权限模式时不发送任务
     require_mode: str | None = None
     #: usage_update 的 _meta 里额度信息的键（ACP 没有统一的额度字段）
@@ -59,9 +58,17 @@ class Adapter:
         """除了启动命令本身，运行这个 agent 还需要什么。"""
         return []
 
-    def needs_platform_sandbox(self, hub: Path) -> bool:
-        """是否需要只在 Linux、macOS、WSL2 上才有的沙箱（决定原生 Windows、WSL1 上能否运行）。"""
-        return False
+    def home_paths(self, launch: dict[str, Any]) -> list[str]:
+        """agent 自己的配置和登录目录：在沙箱里可写。默认取本机扫描用的 agent 资料（acp_agents.KNOWN）。"""
+        from ..acp_agents import KNOWN
+
+        return list(KNOWN.get(str(launch.get("agent", "")), {}).get("home", []))
+
+    def suggested_domains(self, launch: dict[str, Any]) -> list[str]:
+        """建议放行的模型服务域名，只作为选项给用户；默认取 agent 资料（acp_agents.KNOWN）。"""
+        from ..acp_agents import KNOWN
+
+        return list(KNOWN.get(str(launch.get("agent", "")), {}).get("domains", []))
 
     def prepare(self, ctx: RunContext) -> None:
         """每轮启动前生成 agent 自己需要的配置文件。"""

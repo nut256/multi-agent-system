@@ -35,12 +35,12 @@ python3 -m venv ~/.venvs/agent-hub
 
 ## 在 Windows 上使用（WSL2）
 
-agent 的沙箱只在 Linux、macOS 和 WSL2 上可用。`up` 只检查本次选中实例的沙箱需求，`start` 只检查要启动的实例；需要沙箱的实例在原生 Windows 和 WSL1 上会被拒绝。以 `--allow-unsandboxed` 接入的 agent 可以在它自己支持的平台上运行。下面的安装包和快捷方式使用 WSL2。
+agent 的沙箱只在 Linux、macOS 和 WSL2 上可用。`up` 只检查本次选中实例的沙箱需求，`start` 只检查要启动的实例；需要沙箱的实例在原生 Windows 和 WSL1 上会被拒绝。以 `--no-sandbox` 接入的 agent 可以在它自己支持的平台上运行。下面的安装包和快捷方式使用 WSL2。
 
 **安装**：从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 `agent-hub-windows-v<版本>.zip` 并解压，右键 `install.ps1` 选“使用 PowerShell 运行”（或在 PowerShell 里运行 `powershell -ExecutionPolicy Bypass -File install.ps1`）。安装包会在 WSL 里安装同一版本的 agent-hub；从克隆的仓库运行 `windows\install.ps1` 时安装 `main`，可以用 `-Ref <标签>` 指定版本。它会：
 
 1. 检查 WSL2：没有 WSL 时帮你运行 `wsl --install -d Ubuntu`（需要管理员权限和重启）；发行版是 WSL1 时帮你转换成 WSL2。
-2. 在 WSL 里安装 git、Python，并按选择安装 Node.js 和沙箱依赖（bubblewrap、socat；用 apt 时会要求输入 WSL 用户的密码）和 agent-hub（`~/.venvs/agent-hub`），最后运行 `agent-hub doctor` 检查环境。不安装任何 agent。
+2. 在 WSL 里安装 git、Python、沙箱依赖（bubblewrap、socat、ripgrep；用 apt 时会要求输入 WSL 用户的密码）、Node.js 和沙箱 srt，以及 agent-hub（`~/.venvs/agent-hub`），最后运行 `agent-hub doctor` 检查环境。不安装任何 agent。
 3. 在桌面创建快捷方式：**agent-hub**（启动上次的项目）、**agent-hub（选择项目）**、**停止 agent-hub**。
 
 装好后，在 WSL 里安装并登录你要用的 agent，再到项目里接入（见“快速开始”第 2 步）。
@@ -76,7 +76,7 @@ agent-hub agents scan --check
 再按角色接入。至少需要一个主 agent、一个执行 agent 和一个验收 agent；同一种 agent 可以接入多个实例，不同角色也可以用不同的 agent：
 
 ```bash
-agent-hub add-agent lead --role orchestrator --agent <ID>
+agent-hub add-agent lead --role orchestrator --agent <ID> --domains <模型服务域名>
 ```
 
 ```bash
@@ -87,7 +87,7 @@ agent-hub add-agent dev --role worker --types backend,frontend --agent <ID>
 agent-hub add-agent qa --role reviewer --agent <ID>
 ```
 
-`<ID>` 是 `agents scan` 列出的 ID。没有 agent-hub 能配置沙箱的 agent，需要加 `--allow-unsandboxed` 明确同意（见“接入 agent”）。接入后用 `agent-hub doctor --check` 确认每个 agent 都能启动、已登录。
+`<ID>` 是 `agents scan` 列出的 ID。agent 都在沙箱里运行，网络默认全部禁止：用 `--domains` 或之后的 `agent-hub network <名字> add <域名>` 放行它的模型服务（`agents scan` 和 `add-agent` 会列出建议的域名，由你决定放行哪些）。接入后用 `agent-hub doctor --check` 确认每个 agent 都能启动、已登录。
 
 **3. 一键启动**
 
@@ -206,27 +206,32 @@ worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收
 
 ## agent 安全配置
 
-> **过渡说明**：目前的沙箱是 Claude Code 自带的沙箱，由它的适配器按下面的规则生成配置，所以只有 Claude Code 实例有沙箱，其他 agent 需要 `--allow-unsandboxed` 无沙箱运行。[#30](https://github.com/nut256/multi-agent-system/issues/30) 第 2 步会换成由 agent-hub 统一提供、所有 agent 都能用的沙箱，写入边界不变。
+所有 agent 都运行在 agent-hub 统一提供的沙箱里，规则对每种 agent 都一样。沙箱用开源的 [srt（Anthropic Sandbox Runtime）](https://github.com/anthropic-experimental/sandbox-runtime)包住**整个 agent 进程**（它的编辑工具、命令和所有子进程）：Linux / WSL2 上用 bubblewrap，macOS 上用 sandbox-exec，网络经 srt 的代理按域名放行。原生 Windows 不支持，请用 WSL2。
 
-下面的两层配置由适配器在 `start` 和 `up` 时生成，`policy apply` 只更新使用它的实例。agent-hub 仍拒绝所有 ACP 授权请求，但这不能替代操作系统沙箱：
+**写入**（按角色，和以前一样）：
+- 执行 agent 只能写自己的目录 `.worktrees/agents/<名字>/`（任务工作区在里面）
+- 主 agent 对项目只读
+- 验收 agent 只能写本次验收运行的目录（`work/` 副本和 `output/`），配置按每次运行单独生成
+- 所有角色还可以写：本实例的临时目录、agent 自己的配置和登录目录（例如 Claude Code 的 `~/.claude`；接入时可以用 `--home` 补充）、启动器的缓存（npx 的 `~/.npm` 等）
+- 项目的 `.git` 和 `.agent-hub/` 一律不可写
 
-**1. 沙箱（系统级，Linux 上用 bubblewrap）**：所有 Bash 命令
-- 执行 agent 从 `.worktrees/agents/<名字>/` 启动，只能写自己的目录及其下的任务工作区；项目根目录、其他 agent 的目录和黑板目录 `.agent-hub/` 不可写
-- 主 agent 对项目只读；验收 agent 只能写本次验收运行的目录（`work/` 副本和 `output/`），配置按每次运行单独生成，写入确切路径
-- `.git` 是只读的（git 写操作由 agent-hub 代办，见下文）
-- 不能联网（可以在 `policy.json` 的 `network_allowed_domains` 里放行域名）
-- 沙箱启动失败时直接拒绝运行，而不是无保护地运行
+**读取**：`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.netrc`、项目里的 `.env` 等不可读；**其他 agent 的登录文件**也不可读（例如 Codex 实例读不到 Claude Code 的登录信息）。
 
-**2. 权限白名单（工具级）**：以 `dontAsk` 模式运行，不在白名单里的操作直接拒绝，不会弹窗卡住；也不允许切换到跳过权限确认的模式。
+**网络**：默认全部禁止，只放行你为这个实例选择的域名：
 
-| | 主 agent | 执行 agent | 验收 agent |
-|---|---|---|---|
-| 黑板工具 | ✓ | ✓ | ✓ |
-| 读文件、搜索 | ✓ | ✓ | ✓ |
-| 编辑文件 | ✗ | 只限 `.worktrees/agents/<自己的名字>/` | ✗ |
-| Bash（在沙箱里） | ✓ | ✓ | ✓ |
-| WebFetch / WebSearch | ✗ | ✗ | ✗ |
-| 读 `~/.ssh`、`~/.aws`、`.env` 等 | ✗ | ✗ | ✗ |
+```bash
+agent-hub network dev                       # 查看放行的域名，以及这个 agent 的建议域名
+agent-hub network dev add api.anthropic.com # 放行；add suggested 放行全部建议域名
+agent-hub network dev remove api.anthropic.com
+```
+
+接入时也可以直接指定：`add-agent ... --domains api.anthropic.com`（或 `--domains suggested`）。增加和移除都会**立即同步**到正在运行的实例：下一个连接就按新的列表判断，不用重启。移除后，已经建立的长连接不会被中断，新的连接会被拒绝。所有实例共用的域名（例如 PyPI）写在 `policy.json` 的 `network_allowed_domains`，改完运行 `agent-hub policy apply`。建议域名只是给你的选项：目前只有 Claude Code 的（`api.anthropic.com`）经过实测，其他 agent 的建议请按它的文档确认。
+
+**授权请求**：沙箱就是边界，所以 agent 在沙箱里请求授权的操作一律允许。用 `--no-sandbox` 接入的实例没有沙箱，授权请求一律拒绝（agent-hub 无法限制它的文件和网络访问，只在 agent 不能在沙箱里运行时使用）。
+
+**agent-hub 的 MCP 服务在沙箱外**：它要写黑板、代办 git。每一轮运行器在 127.0.0.1 上开一个只给这一轮用的转发口（随机端口和令牌），沙箱里的 agent 启动的是一个转发程序，经 srt 的代理连回来。
+
+**需要安装**：srt（`npm install -g @anthropic-ai/sandbox-runtime@0.0.83`，需要 Node.js；也可以用 `AGENT_HUB_SRT` 指定命令），Linux 上还要 `bubblewrap`、`socat`、`ripgrep`。`agent-hub doctor` 会检查这些，并提示没有放行任何域名的实例。沙箱启动失败时直接拒绝运行，而不是无保护地运行。Ubuntu 24.04 等默认限制非特权用户命名空间的系统上，bubblewrap 可能需要放开这个限制（见 srt 的说明）。
 
 **git 由 agent-hub 代办**：沙箱里 `.git` 是只读的，agent 不能自己 commit。MCP 服务运行在沙箱外，负责：
 - 执行 agent：`prepare_workspace`（建工作区 `.worktrees/agents/<名字>/task-<id>`）、`commit_work`、`sync_workspace`（同步主分支）；`submit_task` 会自动提交、导出快照并发布固定版本
@@ -238,30 +243,25 @@ worker 每次 `submit_task` 都会发布一个**固定版本**，reviewer 验收
 
 升级时，黑板会自动增加提交关联字段。旧轮次能够唯一定位提交的记录会自动关联；有歧义的记录在看板和命令行中单独显示为未关联的历史记录。
 
-**调整策略**：编辑 `.agent-hub/policy.json`，例如允许访问 PyPI、给执行 agent 加一条规则：
+**调整策略**：编辑 `.agent-hub/policy.json`：
 
 ```json
 {
   "sandbox": true,
   "network_allowed_domains": ["pypi.org", "files.pythonhosted.org"],
-  "roles": {
-    "worker": {"allow": ["Bash(npm test *)"], "deny": []}
-  }
+  "read_deny": ["~/private"]
 }
 ```
 
-然后运行 `agent-hub policy apply`，并重启 agent。
+然后运行 `agent-hub policy apply`：共用的放行域名立即同步到运行中的实例，其他修改从下一轮起生效。`"sandbox": false` 会让所有实例无沙箱运行，只在排查问题时使用。
 
-从旧版本升级时，先停止已有 agent 和守护进程，再运行 `agent-hub policy apply` 并重新启动。启动命令会重新生成安全配置；已有任务工作区在下一次 `prepare_workspace` 时迁入其执行 agent 的目录。改派任务时也会迁移对应的工作区。修改 worker 类型以黑板记录为准，重新接入或启动新一轮不会覆盖看板、`set-types` 保存的类型。
+从旧版本升级：以前的沙箱是 Claude Code 自带的，只限制它执行的命令，agent 本身访问模型服务不受限制；现在整个进程受限。升级时，已有的 Claude Code 实例会自动放行 `api.anthropic.com`，保持能用；`policy.json` 里旧的 `roles` 规则（Claude Code 的工具权限）不再使用。以前用 `--allow-unsandboxed` 接入的实例仍然无沙箱运行，重新 `add-agent`（不加 `--no-sandbox`）就会改为在沙箱里运行。已有任务工作区在下一次 `prepare_workspace` 时迁入其执行 agent 的目录；改派任务时也会迁移对应的工作区。修改 worker 类型以黑板记录为准，重新接入或启动新一轮不会覆盖看板、`set-types` 保存的类型。
 
-以上写入边界适用于有沙箱的实例的默认策略和 `agent-hub start` / `up` 启动方式。自行扩大策略权限或关闭沙箱会改变隔离范围。这次路径调整尚未在真实 Linux 沙箱中验证。
-
-**注意事项**（实测得出）：
-- Linux 需要安装 `bubblewrap` 和 `socat`
-- 沙箱里每条命令有独立的网络空间：测试服务时要在同一条命令里启动服务、请求、再关掉；不要用括号把命令包成子 shell
-- 不要在策略里写相对项目目录、带通配符的 `Read` 禁令（如 `Read(**/.env)`），沙箱会因此把整个项目目录盖住
-- 不要写中间带通配符的编辑禁令或任何带通配符（`*`、`**`）的沙箱路径（如 `Edit(<目录>/**/.git)`、`<目录>/*/.git`）：bubblewrap 会把通配符当成真实文件名，沙箱无法启动，agent 的所有 Bash 命令都会失败。路径型规则只写 `Edit(...)`，它覆盖所有编辑工具
+**注意事项**：
+- srt 要直接运行（`srt` 命令或 `AGENT_HUB_SRT`），不能经 `npx` 运行：npx 不会把控制通道交给 srt，域名就无法在运行中同步
+- Linux 上沙箱的写入路径只接受确切路径（不支持通配符）；`--home` 补充的目录要先存在
 - 执行 agent 能写自己工作区里 worktree 的 `.git` 指针文件。agent-hub 每次在工作区执行 git 前都会按主仓库的登记信息核对它：内容被改就恢复（结果里会返回 `repaired_gitfiles`），被换成目录或符号链接就拒绝执行
+- 已知问题：Claude Code 的登录令牌过期时，在沙箱里没能自动刷新（在沙箱外运行一次 `claude` 刷新后恢复）；#30 第 4 步（登录）会处理
 
 ## 网页看板
 
@@ -290,7 +290,8 @@ agent-hub web
 | 命令 | 作用 |
 |---|---|
 | `agent-hub start <名字> [--print] [--prompt …]` | 在前台运行实例的一轮（验收 agent 进入前台验收循环）；`--print` 只打印命令 |
-| `agent-hub policy show` / `apply` | 查看安全策略 / 按策略重新生成各 agent 的安全配置 |
+| `agent-hub policy show` / `apply` | 查看安全策略 / 按策略更新各实例的沙箱配置（共用域名立即生效） |
+| `agent-hub network <名字> [add/remove 域名…]` | 查看、增加、移除实例在沙箱里放行的域名（运行中的实例立即同步） |
 | `agent-hub web [--port 8780]` | 启动网页看板 |
 | `agent-hub status [--all]` | 需要你处理的事项、新留言（看过即标为已读，`--all` 连已读一起显示）、agent 状态、进度 |
 | `agent-hub set-types worker backend,frontend,docs` | 修改执行 agent 的任务类型，或主 agent 分管的分类（`-` 表示通用），立即生效，不用重启 |
@@ -323,7 +324,7 @@ agent-hub add-agent be-2 --role worker --types backend --agent <ID>
 ```
 
 - **启动方式**：原生支持 ACP 的 agent，本机已安装时直接用本机命令，没装时用清单里锁定版本的 `npx` / `uvx` 包；只有二进制下载的 agent，需要先自行安装（agent-hub 不替你下载执行文件）。需要特殊处理的 agent 由它的适配器决定启动方式（例如 Claude Code 经 agent-hub 锁定版本的官方 ACP 适配器运行）。启动方式记在 `.agent-hub/launch/<名字>.json`。
-- **沙箱**：目前只有 Claude Code 实例有沙箱（见“agent 安全配置”的过渡说明）。接入其他 agent 必须加 `--allow-unsandboxed` 明确同意：agent-hub 无法限制它能写哪些文件、能否联网，只会拒绝它请求授权的操作。接入后 `agent-hub agents` 会标出“无沙箱”，`agent-hub up` 启动时也会提醒并给你留言。
+- **沙箱**：所有 agent 默认在 agent-hub 的沙箱里运行（见“agent 安全配置”）。接入后用 `agent-hub network <名字>` 放行它的模型服务域名。只有不能在沙箱里运行的 agent 才用 `--no-sandbox`，`agent-hub agents` 会标出“无沙箱”，`agent-hub up` 启动时也会提醒并给你留言。
 - 所有 agent 都可以用 `up` 托管或用 `start` 在前台运行。某个 agent 专属的配置（会话扩展、权限模式等）只由它的适配器提供，不会传给其他 agent。
 - 同名实例再次 `add-agent` 会改为新的配置；改用另一种 agent 时，原来那种 agent 专属的文件会被清理。
 
@@ -332,12 +333,12 @@ agent-hub add-agent be-2 --role worker --types backend --agent <ID>
 没有列入 ACP 清单的 agent 可以直接指定 ACP 启动命令，无需联网或修改清单：
 
 ```bash
-agent-hub add-agent be-2 --role worker --types backend --agent my-agent --command 'my-agent --acp' --allow-unsandboxed
+agent-hub add-agent be-2 --role worker --types backend --agent my-agent --command 'my-agent --acp' --domains api.example.com --home ~/.my-agent
 ```
 
 `--command` 也接受 JSON 字符串数组，适合包含空格和反斜杠的 Windows 路径。`--agent` 在这里只是给这种 agent 起的 ID；ID 对应某个适配器时（例如 `claude-acp`），会用那个适配器，可以借此换掉它的启动命令。
 
-启动配置可增加 `session_meta`、`require_mode`、`rate_limit_meta_key`，分别指定会话扩展、必需的 ACP 权限模式和额度信息在 `_meta` 里的键。agent 没有声明所要求的权限模式时，本轮不会发送任务。手动写入 `sandbox: true` 不会让 agent-hub 把它当作已配置沙箱。
+启动配置可增加 `session_meta`、`require_mode`、`rate_limit_meta_key`，分别指定会话扩展、必需的 ACP 权限模式和额度信息在 `_meta` 里的键。agent 没有声明所要求的权限模式时，本轮不会发送任务。启动配置里的 `allowed_domains` 是放行的域名，`home_paths` 是补充的可写目录，`sandbox: false` 表示无沙箱运行。
 
 **额度信息**：agent 可以在 `usage_update` 的 `_meta["agent-hub/rateLimit"]` 里报告额度用完，值为 `{"status":"rejected","resetsAt":<Unix秒>}`，也支持 `retryAfter` 秒；结构化错误支持 `errorKind: "rate_limit"`、`rateLimit`，以及 429 错误码。用其他键报告的 agent，用 `rate_limit_meta_key` 指定。只在输出文字里给出额度的 agent，由它的适配器识别。
 
@@ -360,6 +361,7 @@ python -m agent_hub.server --db /path/to/.agent-hub/board.db --name be-2 --role 
 | `AGENT_HUB_MAX_REJECTS` | `3` | 打回上限，达到后升级给主 agent |
 | `AGENT_HUB_HEARTBEAT_TIMEOUT` | `1800` | agent 多少秒没动静算离线，手上的任务会被收回 |
 | `AGENT_HUB_ACP_REGISTRY` | ACP 官方清单 | 另一个清单地址或本地文件（离线环境、测试用） |
+| `AGENT_HUB_SRT` | PATH 上的 `srt` | 沙箱 srt 的启动命令（支持 JSON 数组） |
 | `AGENT_HUB_CLAUDE` | `claude` | Claude Code 适配器使用的 `claude` 可执行文件 |
 
 ## 开发
@@ -377,7 +379,9 @@ src/agent_hub/
   server.py      MCP 服务，按角色暴露工具
   cli.py         人用的命令行工具
   workspace.py   任务工作区：代替 agent 执行 git 写操作（建 worktree、提交、同步、合并）
-  permissions.py 安全策略（policy.json）；Claude Code 适配器用的沙箱和权限配置（#30 第 2 步换成统一沙箱）
+  permissions.py 安全策略（policy.json）
+  sandbox.py     统一沙箱：按角色生成 srt 配置；沙箱启动器（运行中同步放行的域名）
+  mcp_bridge.py  沙箱里的 MCP 转发程序（经 srt 的代理连到沙箱外的 MCP 服务）
   runtime.py     运行一个实例：按启动配置和适配器生成 ACP 运行命令（守护进程、start、doctor 共用）
   adapters/      agent 适配器：通用适配器，以及需要额外步骤的 agent（目前是 Claude Code）
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动

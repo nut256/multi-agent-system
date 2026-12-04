@@ -14,6 +14,9 @@ spec 字段：
   session_meta  新建会话时的 _meta（由适配器提供，例如某个 agent 的扩展选项）
   require_mode  会话必须处于的权限模式（例如 "default"）；切换不过去就放弃本轮
   rate_limit_meta_key  usage_update 的 _meta 里额度信息的键（由适配器提供；公共键 agent-hub/rateLimit 总是读取）
+  sandbox       {"settings", "srt", "tmp"}：在 agent-hub 的沙箱（srt）里运行 agent。MCP 服务留在沙箱外，
+                运行器开一个只给本轮用的转发口，沙箱里的 agent 经 mcp_bridge 连回来；需要授权的操作一律允许
+                （沙箱才是边界）。没有这一项时 agent 无沙箱运行，需要授权的操作一律拒绝。
 
 退出码：0 正常结束（end_turn）；1 运行失败；2 agent 未登录；3 agent 拒绝或达到上限；
 130 被取消（收到 SIGTERM / SIGINT）。
@@ -57,12 +60,14 @@ class _QuietUnknownNotifications(logging.Filter):
 
 
 class RunnerClient:
-    """ACP 客户端一侧：记录 agent 的过程，拒绝所有授权请求。
+    """ACP 客户端一侧：记录 agent 的过程，回答授权请求。
 
-    不声明文件和终端能力，agent 用自己的工具；需要授权的操作一律拒绝，效果等同 dontAsk。
+    不声明文件和终端能力，agent 用自己的工具。在沙箱里运行时（approve=True）授权请求一律允许，
+    写入和网络由沙箱限制；无沙箱运行时一律拒绝，效果等同 dontAsk。
     """
 
-    def __init__(self, rate_limit_meta_key: str | None = None) -> None:
+    def __init__(self, rate_limit_meta_key: str | None = None, approve: bool = False) -> None:
+        self.approve = approve
         self._text: list[str] = []
         self.tool_titles: dict[str, str] = {}
         self.rate_limit: dict[str, Any] | None = None
@@ -80,7 +85,14 @@ class RunnerClient:
         from acp.schema import AllowedOutcome, DeniedOutcome, RequestPermissionResponse
 
         self.flush_text()
-        out(f"[拒绝授权] {tool_call.title or self.tool_titles.get(tool_call.tool_call_id, tool_call.tool_call_id)}")
+        title = tool_call.title or self.tool_titles.get(tool_call.tool_call_id, tool_call.tool_call_id)
+        if self.approve:
+            allow = next((o for o in options if o.kind == "allow_once"), None) or \
+                next((o for o in options if o.kind == "allow_always"), None)
+            if allow is not None:
+                out(f"[允许（沙箱内）] {title}")
+                return RequestPermissionResponse(outcome=AllowedOutcome(option_id=allow.option_id))
+        out(f"[拒绝授权] {title}")
         reject = next((o for o in options if o.kind == "reject_once"), None) or \
             next((o for o in options if o.kind == "reject_always"), None)
         if reject is None:
@@ -149,6 +161,76 @@ def _on_stop_request(loop: asyncio.AbstractEventLoop, callback: Any) -> None:
         loop.add_signal_handler(sig, callback)
 
 
+class McpRelay:
+    """宿主机上的 MCP 转发口：只监听 127.0.0.1，凭本轮的随机令牌接受连接，每个连接启动一个真正的 MCP 服务（在沙箱外）。"""
+
+    def __init__(self, mcp: dict[str, Any]) -> None:
+        import secrets
+
+        self.mcp = mcp
+        self.token = secrets.token_hex(16)
+        self.port = 0
+        self._server: asyncio.base_events.Server | None = None
+        self._procs: list[asyncio.subprocess.Process] = []
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        import hmac
+
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=15)
+        except (asyncio.TimeoutError, OSError):
+            writer.close()
+            return
+        if not hmac.compare_digest(line.strip(), self.token.encode()):
+            out("# agent-hub: MCP 转发口收到令牌不对的连接，已断开")
+            writer.close()
+            return
+        proc = await asyncio.create_subprocess_exec(
+            self.mcp["command"], *self.mcp["args"], env={**os.environ, **self.mcp.get("env", {})},
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        self._procs.append(proc)
+
+        async def pump(src: asyncio.StreamReader, dst: Any) -> None:
+            try:
+                while data := await src.read(65536):
+                    dst.write(data)
+                    await dst.drain()
+            except (OSError, ConnectionError):
+                pass
+            finally:
+                try:
+                    dst.close()
+                except (OSError, RuntimeError):
+                    pass
+
+        await asyncio.gather(pump(reader, proc.stdin), pump(proc.stdout, writer))
+        if proc.returncode is None:
+            proc.terminate()
+        await proc.wait()
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+        for proc in self._procs:
+            if proc.returncode is None:
+                proc.terminate()
+
+    def bridge(self) -> dict[str, Any]:
+        """交给 agent 的 MCP 服务：沙箱里的转发程序。"""
+        return {"name": self.mcp["name"], "command": sys.executable, "args": ["-m", "agent_hub.mcp_bridge"],
+                "env": {"AGENT_HUB_RELAY": f"127.0.0.1:{self.port}", "AGENT_HUB_RELAY_TOKEN": self.token}}
+
+
+def sandboxed_command(sandbox: dict[str, Any], command: list[str], relay: McpRelay) -> list[str]:
+    return [sys.executable, "-m", "agent_hub.sandbox", "--settings", sandbox["settings"],
+            "--extra-domain", f"127.0.0.1:{relay.port}", "--srt", json.dumps(sandbox["srt"]),
+            "--tmp", sandbox["tmp"], "--", *command]
+
+
 def _report_auth(error: Exception) -> int:
     out(AUTH_REQUIRED_MARK)
     out(f"# agent-hub: agent 未登录或登录已失效，请先在这台机器上登录该 agent：{error}")
@@ -156,23 +238,39 @@ def _report_auth(error: Exception) -> int:
 
 
 async def run(spec: dict[str, Any]) -> int:
-    import acp
-    from acp.exceptions import RequestError
-    from acp.schema import ClientCapabilities, EnvVariable, Implementation, McpServerStdio, TextContentBlock
-
-    from . import __version__
-
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
-    client = RunnerClient(spec.get("rate_limit_meta_key"))
+    sandbox = spec.get("sandbox")
+    client = RunnerClient(spec.get("rate_limit_meta_key"), approve=bool(sandbox))
     agent = spec["agent"]
     env = {**os.environ, **agent.get("env", {})}
     mcp = spec["mcp"]
     cancelled = asyncio.Event()
     _on_stop_request(asyncio.get_running_loop(), cancelled.set)
 
-    out(f"# agent-hub: ACP agent {' '.join(agent['command'])}")
+    out(f"# agent-hub: ACP agent {' '.join(agent['command'])}{'（沙箱内）' if sandbox else '（无沙箱）'}")
     command = resolve_command(agent["command"])
+    relay = None
+    if sandbox:
+        relay = McpRelay(mcp)
+        await relay.start()
+        mcp = relay.bridge()
+        command = sandboxed_command(sandbox, command, relay)
+    try:
+        return await _run_session(spec, client, command, env, mcp, cancelled)
+    finally:
+        if relay is not None:
+            await relay.close()
+
+
+async def _run_session(spec: dict[str, Any], client: RunnerClient, command: list[str], env: dict[str, str],
+                       mcp: dict[str, Any], cancelled: asyncio.Event) -> int:
+    import acp
+    from acp.exceptions import RequestError
+    from acp.schema import ClientCapabilities, EnvVariable, Implementation, McpServerStdio, TextContentBlock
+
+    from . import __version__
+
     async with acp.spawn_agent_process(client, command[0], *command[1:], env=env, cwd=spec["cwd"],
                                        transport_kwargs={"stderr": None}) as (conn, _proc):
         await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=ClientCapabilities(),

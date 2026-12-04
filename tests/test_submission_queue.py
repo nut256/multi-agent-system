@@ -20,7 +20,7 @@ from agent_hub.server import build_server
 from agent_hub.submissions import SubmissionStore
 from agent_hub.supervisor import recover_review_runs
 from agent_hub.workspace import Workspace
-from conftest import FakeClock, acp_calls, add_agents, mcp_arg
+from conftest import FakeClock, acp_calls, add_agents
 from test_server import data
 
 
@@ -440,9 +440,11 @@ def sup_env(env, monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_HUB_CLAUDE", sys.executable)
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     cli_main(["init"])
-    # 用 Claude Code 适配器的实例：验证按每次验收运行生成的 agent 专属配置（启动命令是假的 ACP agent）
+    # 在沙箱里运行（假的 srt 只记录配置，不做隔离）：验证按每次验收运行生成的沙箱配置
+    monkeypatch.setenv("AGENT_HUB_SRT", json.dumps([sys.executable, str(Path(__file__).with_name("fake_srt.py"))]))
+    monkeypatch.setenv("FAKE_SRT_LOG", str(tmp_path / "srt.jsonl"))
     add_agents(root, (("boss", "orchestrator", ""), ("w", "worker", "backend"), ("r", "reviewer", ""),
-                      ("r2", "reviewer", "")), agent="claude-acp")
+                      ("r2", "reviewer", "")), sandbox=True)
     calls = tmp_path / "calls.jsonl"
     monkeypatch.setenv("FAKE_ACP_LOG", str(calls))
     return env, None, calls
@@ -461,8 +463,9 @@ def wait_procs(sup):
             s.proc.wait(30)
 
 
-def test_supervisor_claims_before_launch_with_exact_paths(sup_env):
+def test_supervisor_claims_before_launch_with_exact_paths(sup_env, monkeypatch):
     (root, board, ws, store, clock), wrapper, calls = sup_env
+    monkeypatch.setenv("FAKE_ACP_MCP_CALL", "get_review_assignment")
     tid = new_task(board)
     sid = publish(sup_env[0], tid, "v1\n")
     sup = make_sup(sup_env, ["r"])
@@ -471,15 +474,14 @@ def test_supervisor_claims_before_launch_with_exact_paths(sup_env):
     run = slot.run
     assert run is not None and board.get_submission(sid)["status"] == "reviewing"
     run_dir = Path(run["run_dir"])
-    settings_file = root / ".agent-hub" / "claude" / "runs" / f"r-R{run['run_id']}.json"
-    settings = json.loads(settings_file.read_text())
-    fs = settings["sandbox"]["filesystem"]
-    assert fs["allowWrite"] == [str(run_dir)] and not any("*" in p for p in fs["allowWrite"] + fs["denyWrite"])
+    settings_file = root / ".agent-hub" / "sandbox" / f"r-R{run['run_id']}.json"
+    fs = json.loads(settings_file.read_text())["filesystem"]
+    assert fs["allowWrite"][0] == str(run_dir) and not any(p.startswith(str(root / ".worktrees" / "agents")) for p in fs["allowWrite"])
+    assert not any("*" in p for p in fs["allowWrite"] + fs["denyWrite"])
     wait_procs(sup)
     call = acp_calls(calls)[-1]
     assert call["cwd"] == str(run_dir) and call["process_cwd"] == str(run_dir)
-    assert mcp_arg(call, "--run-id") == str(run["run_id"])
-    assert call["meta"]["claudeCode"]["options"]["settings"] == str(settings_file)
+    assert f'"run_id": {run["run_id"]}' in call["mcp_call"]  # 经转发口拿到的就是绑定的这次运行
     sup.tick(1)  # 假 agent 没提交结果就结束：撤销领取，退回队列
     assert board.get_submission(sid)["status"] == "queued"
     assert board.get_run(run["run_id"])["status"] == "abandoned"

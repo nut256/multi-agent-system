@@ -46,10 +46,15 @@ FAKE_ACP_COMMAND = json.dumps([sys.executable, str(FAKE_ACP)])
 TRIO = (("orchestrator", "orchestrator", ""), ("reviewer", "reviewer", ""), ("worker", "worker", "backend,frontend"))
 
 
-def add_agents(project: Path, agents=TRIO, agent: str | None = None) -> Path:
+FAKE_SRT = Path(__file__).with_name("fake_srt.py")
+
+
+def add_agents(project: Path, agents=TRIO, agent: str | None = None, sandbox: bool = False,
+               domains: str = "api.example.com") -> Path:
     """在已初始化的项目里接入 agent（默认三个角色各一个），都用假的 ACP agent 运行。
 
     agent：同时指定 agent 种类（例如 claude-acp，测试它的适配器）；不指定时为自定义命令。
+    sandbox：在沙箱里运行（测试里配合 AGENT_HUB_SRT 指向假的 srt）；默认无沙箱，和沙箱无关的测试不依赖 srt。
     返回 .agent-hub 目录。
     """
     from agent_hub.cli import main
@@ -58,7 +63,8 @@ def add_agents(project: Path, agents=TRIO, agent: str | None = None) -> Path:
     for name, role, types in agents:
         argv = ["--db", str(hub / "board.db"), "add-agent", name, "--role", role, "--command", FAKE_ACP_COMMAND]
         argv += ["--types", types] if types else []
-        argv += (["--agent", agent] if agent else []) + ["--allow-unsandboxed"]
+        argv += ["--agent", agent] if agent else []
+        argv += ["--domains", domains] if sandbox else ["--no-sandbox"]
         main(argv)
     return hub
 

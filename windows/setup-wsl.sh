@@ -67,12 +67,10 @@ need=()
 command -v git >/dev/null || need+=(git)
 command -v python3 >/dev/null || need+=(python3)
 python3 -c 'import venv, ensurepip' 2>/dev/null || need+=(python3-venv)
-if ! command -v bwrap >/dev/null || ! command -v socat >/dev/null; then
-    if ask "安装 agent 沙箱需要的 bubblewrap 和 socat 吗（不需要沙箱的 agent 可以跳过）？"; then
-        command -v bwrap >/dev/null || need+=(bubblewrap)
-        command -v socat >/dev/null || need+=(socat)
-    fi
-fi
+# agent 的沙箱（srt）在 Linux 上需要 bubblewrap、socat、ripgrep
+command -v bwrap >/dev/null || need+=(bubblewrap)
+command -v socat >/dev/null || need+=(socat)
+command -v rg >/dev/null || need+=(ripgrep)
 if ! node_ready; then
     command -v curl >/dev/null || need+=(curl)
     command -v tar >/dev/null || need+=(tar)
@@ -96,7 +94,7 @@ if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)';
     echo "需要 Python 3.11 以上（当前 $(python3 --version)）。建议使用 Ubuntu 24.04 或更新的发行版。"; exit 1
 fi
 
-say "检查 Node.js（以 npx 方式启动的 agent 需要 22 以上）"
+say "检查 Node.js（agent 的沙箱 srt 和以 npx 方式启动的 agent 需要 22 以上）"
 if ! node_ready; then
     echo "当前 Node.js：$(node --version 2>/dev/null || echo 未安装)，npx：$(command -v npx || echo 未安装)"
     if ask "现在从 nodejs.org 下载并校验 Node.js 22，安装到用户目录吗？"; then
@@ -107,7 +105,18 @@ if ! node_ready; then
             echo "Node.js 或 npx 仍不满足要求，安装未完成。"; exit 1
         fi
     else
-        echo "跳过 Node.js。以 npx 方式启动的 agent（例如一些 ACP 适配器）需要 Node.js 22 以上。"
+        echo "跳过 Node.js。没有 Node.js 就装不了沙箱（srt），agent 只能无沙箱运行。"
+    fi
+fi
+
+SRT_PACKAGE="@anthropic-ai/sandbox-runtime@0.0.83"
+if node_ready && ! command -v srt >/dev/null; then
+    say "安装 agent 的沙箱（srt）"
+    if ask "现在用 npm 把 $SRT_PACKAGE 安装到用户目录吗？"; then
+        npm install -g --prefix "$HOME/.local" "$SRT_PACKAGE"
+        hash -r
+    else
+        echo "请稍后自行安装：npm install -g $SRT_PACKAGE"
     fi
 fi
 

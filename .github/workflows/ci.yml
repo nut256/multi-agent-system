@@ -23,8 +23,16 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: 安装
         run: pip install -e ".[dev]"
-      - name: 测试
-        run: python -m pytest -q
+      - name: 安装沙箱（srt 和它在 Linux 上的依赖）
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap socat ripgrep
+          # Ubuntu 24.04 默认限制非特权用户命名空间，bubblewrap 需要放开
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          npm install -g @anthropic-ai/sandbox-runtime@0.0.83
+          srt -- true && echo "srt 可用" || echo "::warning::srt 在这台机器上不可用，真实沙箱的测试会跳过"
+      - name: 测试（包括真实沙箱里的写入边界和 MCP 转发）
+        run: python -m pytest -q -rs
       - name: 检查 bash 脚本语法
         run: for f in windows/setup-wsl.sh scripts/build-release.sh; do bash -n "$f"; done
 

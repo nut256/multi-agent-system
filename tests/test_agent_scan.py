@@ -80,7 +80,7 @@ def test_scan_lists_local_agents_with_launch_commands(machine):
     assert claude.command == ["npx", "-y", CLAUDE_ACP_PACKAGE]  # 用 agent-hub 锁定的版本，不跟清单的 9.9.9
     gemini = found["gemini"]  # 原生 ACP agent，本机装了：直接用本机命令加清单里的参数
     assert gemini.command == [str(bin_dir / "gemini"), "--acp"] and gemini.auth_hint.endswith("oauth_creds.json")
-    assert not gemini.sandboxed
+    assert gemini.sandboxed  # 所有 agent 都能在 agent-hub 的沙箱里运行
     fake = found["fake-bin"]  # 二进制分发：按命令名在 PATH 上找到
     assert fake.command == [str(bin_dir / "fake-acp"), "--acp"] and fake.env == {"FAKE_FLAG": "1"}
     assert fake.status() == "已安装"
@@ -137,16 +137,17 @@ def project(machine, monkeypatch):
     return proj / ".agent-hub", bin_dir
 
 
-def test_add_agent_requires_explicit_consent_for_unsandboxed(project, capsys):
+def test_add_agent_is_sandboxed_unless_told_otherwise(project, capsys):
     hub, bin_dir = project
-    with pytest.raises(SystemExit, match="--allow-unsandboxed"):
-        cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "gemini"])
-    assert not (hub / "mcp" / "g1.json").exists()  # 被拒绝时不生成任何配置
-    cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "gemini", "--allow-unsandboxed"])
+    cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "gemini"])
     launch = read_launch(hub, "g1")
     assert launch["agent"] == "gemini" and launch["command"] == [str(bin_dir / "gemini"), "--acp"]
-    assert launch["sandbox"] is False
-    assert "无沙箱方式运行" in capsys.readouterr().out
+    assert launch["sandbox"] is True and launch["allowed_domains"] == []  # 域名由用户选
+    out = capsys.readouterr().out
+    assert "沙箱放行的域名：无" in out and "generativelanguage.googleapis.com" in out  # 给出建议，不自动放行
+    cli_main(["add-agent", "g1", "--role", "worker", "--types", "backend", "--agent", "gemini", "--no-sandbox"])
+    assert read_launch(hub, "g1")["sandbox"] is False
+    assert "无沙箱运行" in capsys.readouterr().out
     Board(hub / "board.db").register_agent("g1", "worker", ["backend"])  # agents 列出黑板上登记过的 agent
     capsys.readouterr()
     cli_main(["agents"])

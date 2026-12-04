@@ -4,6 +4,16 @@
 
 ### 变化
 
+- **统一沙箱**（#30 第 2 步）：所有 agent 都运行在 agent-hub 提供的沙箱里，规则对每种 agent 都一样。
+  - 用开源的 srt（Anthropic Sandbox Runtime，锁定 0.0.83）包住整个 agent 进程：Linux / WSL2 上是 bubblewrap，macOS 上是 sandbox-exec。不再使用 Claude Code 自带的沙箱和权限规则（Claude Code 的 settings 生成已删除）。
+  - 写入边界按角色不变（执行 agent 只写自己的工作区、主 agent 只读、验收 agent 只写本次运行目录），另外可写临时目录、agent 自己的配置和登录目录、启动器缓存；`.git` 和 `.agent-hub/` 不可写。`~/.ssh` 等和**其他 agent 的登录文件**不可读。
+  - 网络默认全部禁止，只放行用户为每个实例选择的域名：`add-agent --domains`、新命令 `agent-hub network <名字> [add/remove]`；`suggested` 展开为建议域名（只是选项，不会自动放行）。增删经 srt 的控制通道**立即同步**到运行中的实例，下一个连接就按新列表判断，不用重启；`policy apply` 同步共用域名。
+  - agent-hub 的 MCP 服务留在沙箱外：每一轮在 127.0.0.1 上开一个随机端口和令牌的转发口，沙箱里的 agent 启动转发程序 `mcp_bridge`，经 srt 的代理连回来。
+  - 沙箱里的授权请求一律允许（沙箱是边界）；`--no-sandbox`（原 `--allow-unsandboxed`）接入的实例无沙箱运行，授权请求一律拒绝。
+  - `doctor` 检查 srt、bubblewrap、socat、ripgrep，并提示没有放行任何域名的实例；WSL 安装脚本安装这些依赖和 srt。
+  - `policy.json` 简化为 `sandbox`、`network_allowed_domains`、`read_deny`；旧的 `roles`（Claude Code 的工具权限）不再使用。
+  - 升级：已有的 Claude Code 实例自动放行 `api.anthropic.com`，保持能用。以前用 `--allow-unsandboxed` 接入的实例仍然无沙箱，重新接入即可改为沙箱运行。
+  - 已在本机真实的 srt 里验证：工作区可写，项目根目录、`.agent-hub/`、`.git` 不可写，MCP 经转发口可用，运行中移除域名后新连接被拒绝；Claude Code 只放行 `api.anthropic.com` 即可在沙箱里调用模型。
 - **核心不再绑定任何 agent**（#30 第 1 步）：
   - 每个实例都必须有明确的启动配置（`.agent-hub/launch/<名字>.json`），去掉“没有配置就是 Claude Code”的默认值；`init` 只建黑板，不再生成任何 agent，`add-agent` 必须用 `--agent` 或 `--command` 指定 agent。
   - agent 之间的差异移到适配器（`src/agent_hub/adapters/`）：通用适配器适用于大多数 agent；Claude Code 的锁定版本适配器、settings 文件、会话扩展、额度键和文字形式的额度提示都在它的适配器里。守护进程、前台 `start`、`doctor` 共用 `runtime.py` 的同一条路径。

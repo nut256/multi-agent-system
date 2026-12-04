@@ -168,6 +168,10 @@ def recover_review_runs(board: Board, hub_dir: Path, reviewers: list[str]) -> li
 
 
 def _cleanup_run(hub_dir: Path, name: str, run_id: int) -> None:
+    """一次验收运行结束后，清理按运行生成的沙箱配置和适配器的文件。"""
+    from .sandbox import remove_run_settings
+
+    remove_run_settings(hub_dir, name, run_id)
     try:
         adapter_for(read_launch(hub_dir, name)).cleanup_run(hub_dir, name, run_id)
     except LaunchMissing:
@@ -414,7 +418,7 @@ class Supervisor:
                 self.store.write_review_index(slot.name, self.board.get_submission(run["submission"]["id"]),
                                               self.board.get_run(run_id), None)
         finally:
-            self.runtime(slot).adapter.cleanup_run(self.hub_dir, slot.name, run_id)
+            _cleanup_run(self.hub_dir, slot.name, run_id)
         return no_result
 
     def _maybe_launch(self, slot: Slot, now: float) -> None:

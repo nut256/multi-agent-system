@@ -34,6 +34,10 @@ jobs:
           srt -- true && echo "srt 可用" || echo "::warning::srt 在这台机器上不可用，真实沙箱的测试会跳过"
       - name: 测试（包括真实沙箱里的写入边界和 MCP 转发）
         run: python -m pytest -q -rs
+      - name: 诊断：以 root 运行 srt（普通用户建不了 seccomp 辅助程序要的嵌套用户命名空间时）
+        run: |
+          sudo -E env "PATH=$PATH" srt -- true && echo "root 下 srt 可用" || echo "root 下 srt 也不可用"
+          sudo -E env "PATH=$PATH" "AGENT_HUB_TEST_SRT=[\"$(command -v srt)\"]" "$(command -v python)" -m pytest -q -rs tests/test_sandbox.py -k real || true
       - name: 检查 bash 脚本语法
         run: for f in windows/setup-wsl.sh scripts/build-release.sh; do bash -n "$f"; done
 

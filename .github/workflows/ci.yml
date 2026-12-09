@@ -27,8 +27,9 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap socat ripgrep
-          # Ubuntu 24.04 默认限制非特权用户命名空间，bubblewrap 需要放开
+          # Ubuntu 24.04 默认限制非特权用户命名空间：bubblewrap 和 srt 的 seccomp 辅助程序（嵌套的用户命名空间）都需要放开
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0 || true
           npm install -g @anthropic-ai/sandbox-runtime@0.0.83
           srt -- true && echo "srt 可用" || echo "::warning::srt 在这台机器上不可用，真实沙箱的测试会跳过"
       - name: 测试（包括真实沙箱里的写入边界和 MCP 转发）

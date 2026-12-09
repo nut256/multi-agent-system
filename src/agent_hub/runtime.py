@@ -1,6 +1,7 @@
 """运行一个实例：按启动配置和适配器生成 ACP 运行命令。守护进程、前台 start、doctor 共用这一条路径。
 
 所有 agent 都通过 ACP 运行（agent_hub.acp_runner 作为客户端）；agent 之间的差异只来自启动配置和适配器。
+沙箱对所有 agent 一样（sandbox.py）：启动配置里 sandbox 为 true 的实例在 srt 里运行。
 """
 
 from __future__ import annotations
@@ -22,17 +23,30 @@ class AgentRuntime:
 
     @property
     def sandboxed(self) -> bool:
-        return self.adapter.native_sandbox
+        """启动配置要求在沙箱里运行（接入时没有用 --allow-unsandboxed）。"""
+        return bool(self.launch.get("sandbox", True))
+
+    def uses_sandbox(self, hub: Path) -> bool:
+        """这一轮是否真的在沙箱里运行：启动配置要求，且 policy.json 没有关闭沙箱。"""
+        from .permissions import load_policy
+
+        return self.sandboxed and bool(load_policy(hub).get("sandbox", True))
 
     def needs_platform_sandbox(self, hub: Path) -> bool:
-        return self.adapter.needs_platform_sandbox(hub)
+        """需要只在 Linux、macOS、WSL2 上才有的沙箱（决定原生 Windows、WSL1 上能否运行）。"""
+        return self.uses_sandbox(hub)
 
     def context(self, hub: Path, name: str, role: Role | None, cwd: Path, run_id: int | None = None,
                 probe: bool = False) -> RunContext:
         return RunContext(hub.resolve(), name, role, cwd, run_id, probe)
 
     def prepare(self, ctx: RunContext) -> None:
+        """每轮启动前：适配器自己的准备，以及本轮的沙箱配置。"""
         self.adapter.prepare(ctx)
+        if not ctx.probe and self.uses_sandbox(ctx.hub):
+            from .sandbox import write_settings
+
+            write_settings(ctx.hub, ctx.name, ctx.role, ctx.cwd, self.launch, ctx.run_id)
 
     def agent_command(self) -> list[str]:
         return list(self.launch["command"])
@@ -57,6 +71,11 @@ class AgentRuntime:
         meta_key = self.launch.get("rate_limit_meta_key") or self.adapter.rate_limit_meta_key
         if meta_key:
             result["rate_limit_meta_key"] = meta_key
+        if not ctx.probe and self.uses_sandbox(ctx.hub):
+            from .sandbox import instance_tmp, settings_path, srt_command
+
+            result["sandbox"] = {"settings": str(settings_path(ctx.hub, ctx.name, ctx.run_id)),
+                                 "srt": srt_command() or ["srt"], "tmp": str(instance_tmp(ctx.hub, ctx.name))}
         return result
 
     def command(self, ctx: RunContext, mcp: dict[str, Any], prompt: str) -> list[str]:
@@ -70,8 +89,24 @@ class AgentRuntime:
         out = [Requirement("启动命令", bool(path), path or f"找不到 {command[0] if command else '（空）'}")]
         return out + self.adapter.requirements(self.launch, which)
 
-    def problems(self, which: Callable[[str], str | None] | None = None) -> list[str]:
-        return [f"{r.what}：{r.detail}" for r in self.requirements(which) if not r.ok]
+    def sandbox_requirements(self, hub: Path, which: Callable[[str], str | None] | None = None) -> list[Requirement]:
+        """在沙箱里运行需要的条件：srt 可用，放行了至少一个域名（否则 agent 连不上模型服务）。"""
+        if not self.uses_sandbox(hub):
+            return []
+        from .sandbox import SRT_PACKAGE, srt_command
+
+        srt = srt_command()
+        out = [Requirement("沙箱（srt）", bool(srt), " ".join(srt) if srt else
+                           f"没有找到 srt。安装：npm install -g {SRT_PACKAGE}（或用 AGENT_HUB_SRT 指定）")]
+        domains = self.launch.get("allowed_domains", [])
+        out.append(Requirement("放行的域名", bool(domains), "、".join(domains) if domains else
+                               "没有放行任何域名，agent 在沙箱里连不上模型服务（agent-hub network <名字> add <域名>）"))
+        return out
+
+    def problems(self, hub: Path | None = None, which: Callable[[str], str | None] | None = None) -> list[str]:
+        reqs = self.requirements(which) + ([r for r in self.sandbox_requirements(hub, which) if r.what != "放行的域名"]
+                                           if hub is not None else [])
+        return [f"{r.what}：{r.detail}" for r in reqs if not r.ok]
 
     def limit_from_text(self, text: str) -> float | None:
         return self.adapter.limit_from_text(text)

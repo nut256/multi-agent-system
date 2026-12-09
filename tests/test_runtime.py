@@ -54,12 +54,13 @@ def test_init_creates_no_agents_and_offline_agents_need_no_registry(tmp_path, mo
     assert not (hub / "claude").exists()  # 没有任何 agent 专属的文件
 
 
-def test_custom_command_requires_explicit_consent_before_writing(tmp_path, monkeypatch):
+def test_custom_command_runs_in_the_sandbox_unless_told_otherwise(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cli.main(["init"])
-    with pytest.raises(SystemExit, match="allow-unsandboxed"):
-        cli.main(["add-agent", "w", "--role", "worker", "--types", "backend", "--command", FAKE_ACP_COMMAND])
-    assert not (tmp_path / ".agent-hub" / "mcp" / "w.json").exists()
+    cli.main(["add-agent", "w", "--role", "worker", "--types", "backend", "--command", FAKE_ACP_COMMAND])
+    assert read_launch(tmp_path / ".agent-hub", "w")["sandbox"] is True
+    cli.main(["add-agent", "w", "--role", "worker", "--types", "backend", "--command", FAKE_ACP_COMMAND, "--no-sandbox"])
+    assert read_launch(tmp_path / ".agent-hub", "w")["sandbox"] is False
     with pytest.raises(SystemExit, match="--agent"):  # 没有默认 agent
         cli.main(["add-agent", "w", "--role", "worker", "--types", "backend"])
 
@@ -86,6 +87,7 @@ def test_up_checks_selected_instances_only(generic_project, monkeypatch):
     assert calls == [{"require_sandbox": False}]  # 未选中的实例（需要沙箱的那个）不参与平台检查
     calls.clear()
     monkeypatch.setenv("AGENT_HUB_CLAUDE", sys.executable)
+    monkeypatch.setenv("AGENT_HUB_SRT", json.dumps([sys.executable, str(Path(__file__).with_name("fake_srt.py"))]))
     cli.main(["up", "lead2"])
     assert calls == [{}]  # 需要沙箱：按完整规则检查平台
     assert read_launch(hub, "lead2")["agent"] == "claude-acp"

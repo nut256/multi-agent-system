@@ -14,7 +14,8 @@ import pytest
 from mcp import Client
 
 from agent_hub.board import Board, BoardError
-from agent_hub.permissions import abs_rule, build_settings, load_policy
+from agent_hub.models import Role
+from agent_hub.sandbox import build_settings
 from agent_hub.server import build_server
 from agent_hub.workspace import Workspace, WorkspaceError, worker_root
 from conftest import acp_calls, add_agents
@@ -303,25 +304,19 @@ def test_cli_shows_unlinked_legacy_records(tmp_path, capsys):
 # 6. worker 隔离
 # ======================================================================
 
+GENERIC = {"agent": "x", "command": ["x"], "allowed_domains": []}
+
+
 def test_worker_settings_are_scoped_to_own_dir(tmp_path):
     hub = tmp_path / ".agent-hub"
     hub.mkdir()
-    policy = load_policy(hub)
     own = worker_root(tmp_path, "w")
-    s = build_settings("worker", tmp_path, hub, policy, name="w")
-    allow, deny = s["permissions"]["allow"], s["permissions"]["deny"]
-    assert f"Edit({abs_rule(own)}/**)" in allow  # Edit 规则覆盖所有编辑工具
-    # .git 指针的保护不用中间带 ** 的禁令（会让沙箱启动失败），改由 workspace 在执行 git 前校验
-    assert not any("**/.git" in r for r in allow + deny)
-    assert not any(r.startswith("Edit(") and "agents/w2" in r for r in allow)
-    fs = s["sandbox"]["filesystem"]
-    assert fs["allowWrite"] == [str(own)]
+    fs = build_settings(hub, "w", Role.WORKER, own, GENERIC, {})["filesystem"]
+    assert str(own) in fs["allowWrite"] and not any("agents/w2" in p for p in fs["allowWrite"])
     assert str(tmp_path.resolve() / ".git") in fs["denyWrite"] and str(hub.resolve()) in fs["denyWrite"]
-    assert f"Read({abs_rule(tmp_path / '.env')})" in deny
-    # 没有名字的 worker 拿不到编辑权限
-    assert "Edit" in build_settings("worker", tmp_path, hub, policy)["permissions"]["deny"]
-    for role in ("orchestrator", "reviewer"):
-        assert build_settings(role, tmp_path, hub, policy)["sandbox"]["filesystem"]["denyWrite"] == [str(tmp_path.resolve())]
+    for role in (Role.ORCHESTRATOR, Role.REVIEWER):  # 其他角色在项目里都不可写（reviewer 只写本次运行的目录）
+        allow = build_settings(hub, "x", role, tmp_path, GENERIC, {})["filesystem"]["allowWrite"]
+        assert not any(p.startswith(str(tmp_path.resolve())) for p in allow), allow
 
 
 def test_worker_root_rejects_bad_names_and_symlinks(tmp_path):
@@ -409,21 +404,13 @@ def test_supervisor_launches_worker_from_own_dir(tmp_path, monkeypatch):
 # 本次修复：沙箱启动失败、.git 指针保护
 # ======================================================================
 
-def test_no_mid_path_globs_reach_the_sandbox(tmp_path):
-    """中间带 ** 的路径会被 bubblewrap 当成真实文件名，导致沙箱启动失败（实测）。"""
+def test_no_globs_reach_the_sandbox_write_paths(tmp_path):
+    """Linux 上 srt 的写入路径只接受确切路径，通配符会被跳过（不生效）。"""
     hub = tmp_path / ".agent-hub"
     hub.mkdir()
-    policy = load_policy(hub)
-    for role, name in (("worker", "w"), ("orchestrator", None), ("reviewer", None)):
-        s = build_settings(role, tmp_path, hub, policy, name=name)
-        fs = s["sandbox"]["filesystem"]
+    for role, name in ((Role.WORKER, "w"), (Role.ORCHESTRATOR, "o"), (Role.REVIEWER, "r")):
+        fs = build_settings(hub, name, role, tmp_path, GENERIC, {})["filesystem"]
         assert not any("*" in p for p in fs["allowWrite"] + fs["denyWrite"]), fs
-        for rule in s["permissions"]["allow"] + s["permissions"]["deny"]:
-            if rule.startswith(("Edit(", "Write(", "NotebookEdit(")):
-                inner = rule[rule.index("(") + 1:-1]
-                assert "**/" not in inner, rule  # 只允许末尾的 /**
-        # Claude Code 只认 Edit(path)，路径型 Write/NotebookEdit 规则不生效
-        assert not any(r.startswith(("Write(", "NotebookEdit(")) for r in s["permissions"]["allow"] + s["permissions"]["deny"])
 
 
 def test_tampered_gitfile_is_restored_before_git_runs(repo):

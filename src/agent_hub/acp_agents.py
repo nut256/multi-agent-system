@@ -27,24 +27,34 @@ from .adapters import adapter_for_id
 REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
 LAUNCH_DIR = "launch"
 
-# 常见 agent 的本机线索：命令名、登录或配置文件；native=True 表示清单里的 npx 包就是 agent 本身，
-# 本机装了同名命令时可以直接用它加上清单里的参数启动（适配器类条目不能这样做）
+# 常见 agent 的资料：
+# - exe / auth：本机线索（命令名、登录或配置文件）；
+# - native：清单里的 npx 包就是 agent 本身，本机装了同名命令时可以直接用它加上清单里的参数启动（适配器类条目不能这样做）；
+# - home：agent 自己的配置和登录目录，在 agent-hub 的沙箱里可写；
+# - domains：建议放行的模型服务域名，只是给用户的选项，由用户决定放行哪些（只有 Claude Code 的经过实测）。
 KNOWN: dict[str, dict[str, Any]] = {
-    "claude-acp": {"exe": ["claude"], "auth": ["~/.claude/.credentials.json", "~/.claude.json"], "native": False},
-    "codex-acp": {"exe": ["codex"], "auth": ["$CODEX_HOME/auth.json", "~/.codex/auth.json"], "native": False},
-    "gemini": {"exe": ["gemini"], "auth": ["~/.gemini/oauth_creds.json", "~/.gemini/settings.json"], "native": True},
-    "qwen-code": {"exe": ["qwen"], "auth": ["~/.qwen/oauth_creds.json", "~/.qwen/settings.json"], "native": True},
-    "github-copilot-cli": {"exe": ["copilot"], "auth": ["~/.copilot"], "native": True},
-    "cline": {"exe": ["cline"], "auth": ["~/.cline"], "native": True},
-    "auggie": {"exe": ["auggie"], "auth": ["~/.augment"], "native": True},
-    "kimi-code": {"exe": ["kimi"], "auth": ["~/.kimi"], "native": True},
+    "claude-acp": {"exe": ["claude"], "auth": ["~/.claude/.credentials.json", "~/.claude.json"], "native": False,
+                   "home": ["~/.claude", "~/.claude.json"], "domains": ["api.anthropic.com"]},
+    "codex-acp": {"exe": ["codex"], "auth": ["$CODEX_HOME/auth.json", "~/.codex/auth.json"], "native": False,
+                  "home": ["~/.codex"], "domains": ["api.openai.com", "chatgpt.com", "auth.openai.com"]},
+    "gemini": {"exe": ["gemini"], "auth": ["~/.gemini/oauth_creds.json", "~/.gemini/settings.json"], "native": True,
+               "home": ["~/.gemini"],
+               "domains": ["generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com", "oauth2.googleapis.com"]},
+    "qwen-code": {"exe": ["qwen"], "auth": ["~/.qwen/oauth_creds.json", "~/.qwen/settings.json"], "native": True,
+                  "home": ["~/.qwen"]},
+    "github-copilot-cli": {"exe": ["copilot"], "auth": ["~/.copilot"], "native": True, "home": ["~/.copilot"]},
+    "cline": {"exe": ["cline"], "auth": ["~/.cline"], "native": True, "home": ["~/.cline"]},
+    "auggie": {"exe": ["auggie"], "auth": ["~/.augment"], "native": True, "home": ["~/.augment"]},
+    "kimi-code": {"exe": ["kimi"], "auth": ["~/.kimi"], "native": True, "home": ["~/.kimi"]},
     "kilo": {"exe": ["kilo"], "auth": [], "native": True},
-    "factory-droid": {"exe": ["droid"], "auth": ["~/.factory"], "native": True},
-    "opencode": {"exe": ["opencode"], "auth": ["~/.local/share/opencode/auth.json"], "native": True},
-    "goose": {"exe": ["goose"], "auth": ["~/.config/goose"], "native": True},
-    "cursor": {"exe": ["cursor-agent"], "auth": ["~/.cursor"], "native": True},
+    "factory-droid": {"exe": ["droid"], "auth": ["~/.factory"], "native": True, "home": ["~/.factory"]},
+    "opencode": {"exe": ["opencode"], "auth": ["~/.local/share/opencode/auth.json"], "native": True,
+                 "home": ["~/.local/share/opencode", "~/.config/opencode"]},
+    "goose": {"exe": ["goose"], "auth": ["~/.config/goose"], "native": True,
+              "home": ["~/.config/goose", "~/.local/share/goose"]},
+    "cursor": {"exe": ["cursor-agent"], "auth": ["~/.cursor"], "native": True, "home": ["~/.cursor"]},
     "kiro": {"exe": ["kiro-cli"], "auth": [], "native": True},
-    "amp-acp": {"exe": ["amp"], "auth": ["~/.config/amp"], "native": False},
+    "amp-acp": {"exe": ["amp"], "auth": ["~/.config/amp"], "native": False, "home": ["~/.config/amp"]},
 }
 HIDDEN = {"opencode-v2"}  # 清单里重复的旧 ID
 
@@ -144,8 +154,8 @@ class Candidate:
 
     @property
     def sandboxed(self) -> bool:
-        """agent-hub 能为它配置沙箱（目前只有自带沙箱、由适配器生成配置的 agent；第 2 步统一提供沙箱）。"""
-        return adapter_for_id(self.id).native_sandbox
+        """能在 agent-hub 的沙箱里运行（几乎所有 agent 都可以；适配器声明不能的除外）。"""
+        return adapter_for_id(self.id).sandbox_supported
 
     def status(self) -> str:
         if self.installed and self.auth_hint:
@@ -241,11 +251,18 @@ def launch_path(hub_dir: Path, name: str) -> Path:
     return hub_dir / LAUNCH_DIR / f"{name}.json"
 
 
-def write_launch(hub_dir: Path, name: str, c: Candidate) -> Path:
+def write_launch(hub_dir: Path, name: str, c: Candidate, *, sandbox: bool = True,
+                 allowed_domains: list[str] | None = None, home_paths: list[str] | None = None) -> Path:
+    data = {"agent": c.id, "name": c.name, "version": c.version, "command": c.command, "env": c.env,
+            "sandbox": sandbox, "via": c.via, "allowed_domains": list(allowed_domains or [])}
+    if home_paths:
+        data["home_paths"] = list(home_paths)
+    return save_launch(hub_dir, name, data)
+
+
+def save_launch(hub_dir: Path, name: str, data: dict[str, Any]) -> Path:
     path = launch_path(hub_dir, name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"agent": c.id, "name": c.name, "version": c.version, "command": c.command, "env": c.env,
-            "sandbox": c.sandboxed, "via": c.via}
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -262,19 +279,29 @@ def remove_launch(hub_dir: Path, name: str) -> None:
 
 
 def migrate_legacy_launches(hub_dir: Path) -> list[str]:
-    """旧项目：没有启动配置的实例当时都是 Claude Code（以前的默认值），补写一份明确的配置。
+    """旧项目：没有启动配置的实例当时都是 Claude Code（以前的默认值），补写一份明确的配置；
+    第 2 步之前就在沙箱里运行的实例补上放行的模型服务域名。
 
-    只在这里认这个旧默认值；补写之后，核心代码只按启动配置运行。返回补写了配置的实例。
+    只在这里认这个旧默认值；补写之后，核心代码只按启动配置运行。返回补写或更新了配置的实例。
     """
+    from .adapters import adapter_for
     from .adapters.claude import legacy_launch
 
     migrated = []
     for cfg in sorted((hub_dir / "mcp").glob("*.json")):
         path = launch_path(hub_dir, cfg.stem)
         if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("sandbox") and "allowed_domains" not in data:
+                # 第 2 步之前的沙箱实例（Claude Code 自带的沙箱）：agent 本身访问模型服务不受限制。
+                # 改为统一沙箱后整个进程受限，补上 agent 资料里的模型服务域名，保持原来能用（之后由用户增删）。
+                data["allowed_domains"] = adapter_for(data).suggested_domains(data)
+                save_launch(hub_dir, cfg.stem, data)
+                migrated.append(cfg.stem)
             continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(legacy_launch(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        data = legacy_launch()
+        data["allowed_domains"] = adapter_for(data).suggested_domains(data)
+        save_launch(hub_dir, cfg.stem, data)
         migrated.append(cfg.stem)
     return migrated
 

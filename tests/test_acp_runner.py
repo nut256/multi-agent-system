@@ -200,7 +200,7 @@ def test_launch_config_is_written_as_given(hub):
     hub_dir, _ = hub
     launch = json.loads((hub_dir / "launch" / "worker.json").read_text(encoding="utf-8"))
     assert launch["agent"] == "claude-acp" and launch["command"] == json.loads(FAKE_ACP_COMMAND)
-    assert launch["sandbox"] is True  # 这个适配器能配置沙箱：接入时不需要 --allow-unsandboxed
+    assert launch["sandbox"] is False and launch["allowed_domains"] == []  # 这里用 --no-sandbox 接入，测适配器本身
 
 
 def test_acp_command_carries_security_settings(hub):
@@ -212,7 +212,7 @@ def test_acp_command_carries_security_settings(hub):
     assert s["cwd"].endswith(".worktrees/agents/worker") and "check_inbox" in s["prompt"]
     assert s["mcp"]["args"][-2:] == ["--mode", "cycle"]
     opts = s["session_meta"]["claudeCode"]["options"]
-    assert opts["settings"].endswith("claude/worker.json")
+    assert "settings" not in opts  # 不再生成 Claude Code 自己的 settings（沙箱由 agent-hub 统一提供）
     assert opts["allowDangerouslySkipPermissions"] is False and "strict-mcp-config" in opts["extraArgs"]
     assert s["require_mode"] == "default" and s["rate_limit_meta_key"] == "_claude/rateLimit"
     assert s["agent"]["env"]["CLAUDE_CODE_EXECUTABLE"] == "/opt/claude"
@@ -238,7 +238,6 @@ def test_supervisor_runs_worker_then_reviewer_over_acp(hub, monkeypatch):
     args = rev["mcp"][0]["args"]
     assert args[args.index("--mode") + 1] == "review" and args[args.index("--run-id") + 1] == str(run["run_id"])
     assert rev["cwd"] == run["run_dir"]  # 会话在本次验收运行的目录里
-    assert "runs" in rev["meta"]["claudeCode"]["options"]["settings"]  # 按运行单独生成的配置
     # 没有提交验收结果就结束：撤销领取，版本退回队列
     assert board.get_run(run["run_id"])["status"] == "abandoned"
     assert board.get_submission(run["submission"]["id"])["status"] == "queued"

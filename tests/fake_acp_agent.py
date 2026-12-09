@@ -13,6 +13,9 @@ FAKE_ACP_LIMIT_ERROR  设置时 prompt 以结构化限额错误结束（errorKin
 FAKE_ACP_OTHER_ERROR  非空时 prompt 以其他结构化错误结束
 FAKE_ACP_AUTH_MIDTURN 非空时 prompt 返回“需要登录”（本轮进行中登录失效）
 FAKE_ACP_OUTPUT       本轮回复的文字（默认“假 ACP agent 完成了这一轮”）
+FAKE_ACP_MCP_CALL     非空时按会话给的 MCP 服务启动它并调用这个工具（无参数），结果记在 mcp_call
+FAKE_ACP_WRITE        逗号分隔的路径：逐个尝试写入，结果记在 writes（检查沙箱的写入边界）
+FAKE_ACP_HOLD         prompt 期间等这个文件出现再结束（测试运行中修改放行的域名）
 """
 
 from __future__ import annotations
@@ -66,6 +69,23 @@ class FakeAgent:
         return NewSessionResponse(session_id="fake-session", modes=SessionModeState(
             current_mode_id=os.environ.get("FAKE_ACP_MODE", "default"), available_modes=modes))
 
+    async def _call_mcp(self, tool: str) -> str:
+        """像真正的 agent 那样，按会话给的配置启动 MCP 服务并调用一个工具。"""
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        server = self.record["mcp"][0]
+        env = {**os.environ, **{e["name"]: e["value"] for e in server.get("env", [])}}
+        params = StdioServerParameters(command=server["command"], args=server["args"], env=env)
+        try:
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool(tool, {})
+                    return "".join(getattr(c, "text", "") for c in result.content)
+        except Exception as e:  # noqa: BLE001 — 把失败原因记下来给测试看
+            return f"失败：{type(e).__name__}: {e}"
+
     async def set_session_mode(self, session_id: str, mode_id: str, **kwargs: Any) -> None:
         self.record["set_mode"] = mode_id
 
@@ -88,6 +108,24 @@ class FakeAgent:
             if task["status"] != "in_progress":
                 board.start_task(name, task["id"])
             board.submit_task(name, task["id"], "假 ACP agent 提交")
+        if os.environ.get("FAKE_ACP_MCP_CALL"):
+            self.record["mcp_call"] = await self._call_mcp(os.environ["FAKE_ACP_MCP_CALL"])
+        if os.environ.get("FAKE_ACP_WRITE"):
+            writes = {}
+            for path in os.environ["FAKE_ACP_WRITE"].split(","):
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("x")
+                    writes[path] = "ok"
+                except OSError as e:
+                    writes[path] = type(e).__name__
+            self.record["writes"] = writes
+        hold = os.environ.get("FAKE_ACP_HOLD")
+        if hold:
+            for _ in range(300):
+                if os.path.exists(hold):
+                    break
+                await asyncio.sleep(0.1)
         if os.environ.get("FAKE_ACP_ASK"):
             answer = await self.conn.request_permission(
                 session_id=session_id,

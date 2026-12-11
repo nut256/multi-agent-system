@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 from .acp_agents import LaunchMissing, migrate_legacy_launches, read_launch
 from .adapters import Adapter, adapter_for
-from .compat import IS_WINDOWS, kill_tree, new_group_kwargs, pid_alive, request_stop
+from .compat import IS_WINDOWS, kill_tree, new_group_kwargs, pid_alive, request_stop, safe_python_env
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .models import Role
 from .runtime import AgentRuntime
@@ -258,7 +258,7 @@ class Supervisor:
             log.flush()
             try:
                 slot.proc = subprocess.Popen(
-                    self.command(slot, run), cwd=cwd, stdin=subprocess.DEVNULL,
+                    self.command(slot, run), cwd=cwd, stdin=subprocess.DEVNULL, env=safe_python_env(cwd=cwd),
                     stdout=log, stderr=subprocess.STDOUT, **new_group_kwargs(),
                 )
                 if run is not None:

@@ -80,7 +80,9 @@ class AgentRuntime:
 
     def command(self, ctx: RunContext, mcp: dict[str, Any], prompt: str) -> list[str]:
         spec = self.spec(ctx, mcp, prompt)
-        return [sys.executable, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec, ensure_ascii=False)]
+        from .compat import SAFE_PYTHON
+
+        return [sys.executable, *SAFE_PYTHON, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec, ensure_ascii=False)]
 
     def requirements(self, which: Callable[[str], str | None] | None = None) -> list[Requirement]:
         which = which or shutil.which  # 调用时再取，方便测试替换

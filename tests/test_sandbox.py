@@ -263,7 +263,7 @@ def test_sandboxed_round_reaches_mcp_through_the_relay_and_approves_requests(pro
     monkeypatch.setenv("FAKE_ACP_ASK", "1")
     _run_round(hub, "dev")
     record = acp_calls(tmp_path / "acp.jsonl")[-1]
-    assert record["mcp"][0]["args"] == ["-m", "agent_hub.mcp_bridge"]  # agent 拿到的是沙箱里的转发程序
+    assert record["mcp"][0]["args"] == ["-P", "-m", "agent_hub.mcp_bridge"]  # agent 拿到的是沙箱里的转发程序
     assert '"has_work": true' in record["mcp_call"].replace("'", '"') or "has_work" in record["mcp_call"]
     assert "my_tasks" in record["mcp_call"]  # 真正的 MCP 服务在沙箱外，按 dev 的身份回答
     assert record["permission_answer"]["optionId"] == "yes"  # 沙箱里的授权请求一律允许
@@ -312,6 +312,73 @@ def test_domain_change_reaches_a_running_round(project, tmp_path, monkeypatch):
     finally:
         hold.write_text("1")
         sup.board.close()
+
+
+# ----------------------------------------------------------------------
+# 沙箱外的进程不能从 agent 可写的目录导入模块（#35 F01）
+# ----------------------------------------------------------------------
+
+def _plant(directory: Path, marker: Path) -> None:
+    """在 agent 可写的目录里放一个同名的 agent_hub 包：被导入就写下标记文件。"""
+    pkg = directory / "agent_hub"
+    pkg.mkdir(parents=True, exist_ok=True)
+    code = f"open({str(marker)!r}, 'a').write('loaded\\n')\n"
+    for name in ("__init__.py", "acp_runner.py", "sandbox.py", "server.py", "mcp_bridge.py"):
+        (pkg / name).write_text(code, encoding="utf-8")
+
+
+@POSIX
+@pytest.mark.parametrize("pythonpath", ["{src}", ".{sep}{src}", "{src}{sep}", "{sep}{src}"],
+                         ids=["absolute", "dot", "trailing-empty", "leading-empty"])
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_host_processes_ignore_packages_planted_in_the_workspace(project, tmp_path, monkeypatch, sandbox, pythonpath):
+    """agent 在自己的工作区里写了 agent_hub 包：下一轮的运行器、沙箱启动器、MCP 服务（都在沙箱外）都不能加载它。
+
+    继承的 PYTHONPATH 里有相对路径或空项时也一样：它们会按工作目录解析，绕过 -P（#36 评审）。
+    """
+    monkeypatch.setenv("PYTHONPATH", pythonpath.format(src=SRC, sep=os.pathsep))
+    hub = add_agents(project, (("lead", "orchestrator", ""), ("dev", "worker", "backend")), sandbox=sandbox)
+    _one_task(hub)
+    marker = tmp_path / "PLANTED-CODE-RAN"
+    _plant(worker_root(project, "dev"), marker)
+    monkeypatch.setenv("FAKE_ACP_MCP_CALL", "check_inbox")  # 让 MCP 服务也启动（有沙箱时经转发口在沙箱外启动）
+    _run_round(hub, "dev")
+    assert not marker.exists(), "沙箱外的进程加载了工作区里的同名包"
+    record = acp_calls(tmp_path / "acp.jsonl")[-1]
+    assert "my_tasks" in record["mcp_call"], record["mcp_call"]  # 这一轮正常完成，MCP 照常可用
+
+
+@POSIX
+def test_foreground_review_ignores_packages_planted_in_the_run_dir(project, tmp_path, monkeypatch):
+    """验收运行目录也是 agent 可写的：前台验收启动的运行器同样不能加载里面的同名包。"""
+    from agent_hub.board import Board
+    from agent_hub.supervisor import Supervisor
+
+    hub = add_agents(project, (("lead", "orchestrator", ""), ("dev", "worker", "backend"), ("qa", "reviewer", "")))
+    tid = _one_task(hub)
+    board = Board(hub / "board.db")
+    board.start_task("dev", tid)
+    board.submit_task("dev", tid, "done")
+    marker = tmp_path / "PLANTED-CODE-RAN"
+    original = Supervisor.command
+
+    def plant_then_command(self, slot, run=None, prompt=None):
+        if run is not None:
+            _plant(Path(run["run_dir"]), marker)  # 运行目录建好之后、运行器启动之前放进去
+        return original(self, slot, run, prompt)
+
+    monkeypatch.setattr(Supervisor, "command", plant_then_command)
+    close = Supervisor._close_run
+
+    def finish_one(self, *args, **kwargs):
+        close(self, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Supervisor, "_close_run", finish_one)
+    cli.main(["start", "qa"])
+    assert not marker.exists(), "前台验收的运行器加载了运行目录里的同名包"
+    assert acp_calls(tmp_path / "acp.jsonl"), "验收会话没有启动"
+    board.close()
 
 
 # ----------------------------------------------------------------------

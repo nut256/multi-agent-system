@@ -35,7 +35,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from .compat import IS_WINDOWS, resolve_command
+from .compat import IS_WINDOWS, SAFE_PYTHON, resolve_command, safe_python_env
 
 EXIT_OK, EXIT_FAILED, EXIT_AUTH, EXIT_STOPPED, EXIT_CANCELLED = 0, 1, 2, 3, 130
 STOP_EXIT = {"end_turn": EXIT_OK, "cancelled": EXIT_CANCELLED,
@@ -189,8 +189,12 @@ class McpRelay:
             out("# agent-hub: MCP 转发口收到令牌不对的连接，已断开")
             writer.close()
             return
+        # MCP 服务在沙箱外运行，而运行器的工作目录是 agent 可写的目录：不能从当前目录导入模块（见 compat.SAFE_PYTHON）
+        args = list(self.mcp["args"])
+        if args[:1] == ["-m"]:
+            args = [*SAFE_PYTHON, *args]
         proc = await asyncio.create_subprocess_exec(
-            self.mcp["command"], *self.mcp["args"], env={**os.environ, **self.mcp.get("env", {})},
+            self.mcp["command"], *args, env=safe_python_env({**os.environ, **self.mcp.get("env", {})}),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         self._procs.append(proc)
 
@@ -221,12 +225,12 @@ class McpRelay:
 
     def bridge(self) -> dict[str, Any]:
         """交给 agent 的 MCP 服务：沙箱里的转发程序。"""
-        return {"name": self.mcp["name"], "command": sys.executable, "args": ["-m", "agent_hub.mcp_bridge"],
+        return {"name": self.mcp["name"], "command": sys.executable, "args": [*SAFE_PYTHON, "-m", "agent_hub.mcp_bridge"],
                 "env": {"AGENT_HUB_RELAY": f"127.0.0.1:{self.port}", "AGENT_HUB_RELAY_TOKEN": self.token}}
 
 
 def sandboxed_command(sandbox: dict[str, Any], command: list[str], relay: McpRelay) -> list[str]:
-    return [sys.executable, "-m", "agent_hub.sandbox", "--settings", sandbox["settings"],
+    return [sys.executable, *SAFE_PYTHON, "-m", "agent_hub.sandbox", "--settings", sandbox["settings"],
             "--extra-domain", f"127.0.0.1:{relay.port}", "--srt", json.dumps(sandbox["srt"]),
             "--tmp", sandbox["tmp"], "--", *command]
 
@@ -256,6 +260,7 @@ async def run(spec: dict[str, Any]) -> int:
         await relay.start()
         mcp = relay.bridge()
         command = sandboxed_command(sandbox, command, relay)
+        env = safe_python_env(env, spec["cwd"])  # 沙箱启动器也是沙箱外的 Python 进程，工作目录是 agent 可写的目录
     try:
         return await _run_session(spec, client, command, env, mcp, cancelled)
     finally:

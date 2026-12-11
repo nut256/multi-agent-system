@@ -4,7 +4,7 @@
 
 ### 变化
 
-- **安全修复：沙箱外的进程不再从 agent 可写的目录导入模块**（#35 F01）。ACP 运行器、沙箱启动器和 MCP 服务在沙箱外运行，工作目录却是 agent 可写的目录（执行 agent 的工作区、验收运行目录）；`python -m` 默认把当前目录排在模块搜索路径最前面，agent 在里面放一个同名的 `agent_hub` 包，下一轮就会在沙箱外执行。现在这些进程都用 `python -P`（并设置 `PYTHONSAFEPATH=1`）启动；旧项目里 MCP 配置没有 `-P` 的，转发口启动 MCP 服务时自动补上。新增回归测试：在工作区和验收运行目录里放同名包，运行一轮后确认没有被加载。
+- **安全修复：沙箱外的进程不再从 agent 可写的目录导入模块**（#35 F01）。ACP 运行器、沙箱启动器和 MCP 服务在沙箱外运行，工作目录却是 agent 可写的目录（执行 agent 的工作区、验收运行目录）；`python -m` 默认把当前目录排在模块搜索路径最前面，agent 在里面放一个同名的 `agent_hub` 包，下一轮就会在沙箱外执行。现在这些进程都用 `python -P`（并设置 `PYTHONSAFEPATH=1`）启动，继承的 `PYTHONPATH` 只保留绝对路径（相对路径和空项会按工作目录解析、绕过 `-P`，一并清理）；旧项目里 MCP 配置没有 `-P` 的，转发口启动 MCP 服务时自动补上。新增回归测试：在工作区和验收运行目录里放同名包，运行一轮后确认没有被加载。
 - **统一沙箱**（#30 第 2 步）：所有 agent 都运行在 agent-hub 提供的沙箱里，规则对每种 agent 都一样。
   - 用开源的 srt（Anthropic Sandbox Runtime，锁定 0.0.83）包住整个 agent 进程：Linux / WSL2 上是 bubblewrap，macOS 上是 sandbox-exec。不再使用 Claude Code 自带的沙箱和权限规则（Claude Code 的 settings 生成已删除）。
   - 写入边界按角色不变（执行 agent 只写自己的工作区、主 agent 只读、验收 agent 只写本次运行目录），另外可写临时目录、agent 自己的配置和登录目录、启动器缓存；`.git` 和 `.agent-hub/` 不可写。`~/.ssh` 等和**其他 agent 的登录文件**不可读。

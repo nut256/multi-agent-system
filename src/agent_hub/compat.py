@@ -6,13 +6,6 @@ agent 的沙箱只在 Linux、macOS 和 WSL2 上可用；只有需要沙箱的�
 
 from __future__ import annotations
 
-# agent-hub 在沙箱外启动的 Python 进程（ACP 运行器、沙箱启动器、MCP 服务）都用安全的模块搜索路径：
-# 它们的工作目录常常是 agent 可写的目录（执行 agent 的工作区、验收运行目录），而 `python -m` 默认把
-# 当前目录排在搜索路径最前面——agent 在里面放一个同名的 agent_hub 包，下一轮就会在沙箱外被执行。
-# -P / PYTHONSAFEPATH=1（Python 3.11+）不把当前目录或脚本目录加进搜索路径。
-SAFE_PYTHON = ["-P"]
-SAFE_PYTHON_ENV = {"PYTHONSAFEPATH": "1"}
-
 import os
 import shutil
 import signal
@@ -22,6 +15,42 @@ from pathlib import Path
 from typing import Any
 
 IS_WINDOWS = sys.platform == "win32"
+
+# agent-hub 在沙箱外启动的 Python 进程（ACP 运行器、沙箱启动器、MCP 服务）都用安全的模块搜索路径：
+# 它们的工作目录常常是 agent 可写的目录（执行 agent 的工作区、验收运行目录），而 `python -m` 默认把
+# 当前目录排在搜索路径最前面——agent 在里面放一个同名的 agent_hub 包，下一轮就会在沙箱外被执行。
+# -P / PYTHONSAFEPATH=1（Python 3.11+）不把当前目录或脚本目录加进搜索路径。
+SAFE_PYTHON = ["-P"]
+SAFE_PYTHON_ENV = {"PYTHONSAFEPATH": "1"}
+
+
+def safe_python_env(env: dict[str, str] | None = None, cwd: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    """沙箱外启动 Python 子进程用的环境：设置 PYTHONSAFEPATH，并清理 PYTHONPATH。
+
+    -P 只管当前目录和脚本目录；PYTHONPATH 里的相对路径（如 .）和空项（开头、结尾的分隔符，或连续两个分隔符）
+    仍会按子进程的工作目录解析，绕过 -P（#36 评审）。这里只保留绝对路径，并去掉指向子进程工作目录内的路径
+    （那是 agent 可写的目录）。cwd 默认取当前进程的工作目录。
+    """
+    out = dict(os.environ if env is None else env)
+    out.update(SAFE_PYTHON_ENV)
+    raw = out.get("PYTHONPATH")
+    if raw is None:
+        return out
+    base = Path(cwd if cwd is not None else os.getcwd()).resolve()
+    keep = []
+    for item in raw.split(os.pathsep):
+        if not item or not os.path.isabs(item):
+            continue
+        resolved = Path(item).resolve()
+        if resolved == base or base in resolved.parents:
+            continue
+        keep.append(item)
+    if keep:
+        out["PYTHONPATH"] = os.pathsep.join(keep)
+    else:
+        out.pop("PYTHONPATH")
+    return out
+
 WSL_GUIDE = "README 的“在 Windows 上使用（WSL2）”一节"
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -245,3 +246,29 @@ def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
     out = capsys.readouterr().out
     assert f"{'✓' if ok else '✗'} lead Node.js 版本：{version}" in out
     assert bool(probed) == ok  # 版本不够时不启动适配器
+
+
+def test_safe_python_env_drops_relative_and_empty_pythonpath_entries(tmp_path):
+    """-P 不管 PYTHONPATH：相对路径和空项会按子进程的工作目录解析，必须清理掉（#36 评审）。"""
+    from agent_hub.compat import safe_python_env
+
+    sep = os.pathsep
+    trusted = str(tmp_path / "trusted")
+    workdir = tmp_path / "agent-writable"
+    inside = str(workdir / "lib")
+    env = safe_python_env({"PYTHONPATH": sep.join(["", ".", "sub", trusted, inside, ""]), "OTHER": "1"}, workdir)
+    assert env["PYTHONPATH"] == trusted and env["PYTHONSAFEPATH"] == "1" and env["OTHER"] == "1"
+    assert "PYTHONPATH" not in safe_python_env({"PYTHONPATH": "."}, workdir)
+    assert "PYTHONPATH" not in safe_python_env({"PYTHONPATH": sep}, workdir)
+    assert "PYTHONPATH" not in safe_python_env({}, workdir)
+
+
+def test_safe_python_env_really_keeps_the_workdir_out_of_sys_path(tmp_path):
+    from agent_hub.compat import SAFE_PYTHON, safe_python_env
+
+    (tmp_path / "planted_mod.py").write_text("print('PLANTED')\n", encoding="utf-8")
+    for value in (".", os.pathsep + str(tmp_path / "x"), str(tmp_path / "x") + os.pathsep):
+        env = safe_python_env({**os.environ, "PYTHONPATH": value}, tmp_path)
+        r = subprocess.run([sys.executable, *SAFE_PYTHON, "-c", "import planted_mod"], cwd=tmp_path, env=env,
+                           capture_output=True, text=True)
+        assert "PLANTED" not in r.stdout and r.returncode != 0, (value, r.stdout)

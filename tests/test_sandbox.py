@@ -328,9 +328,15 @@ def _plant(directory: Path, marker: Path) -> None:
 
 
 @POSIX
+@pytest.mark.parametrize("pythonpath", ["{src}", ".{sep}{src}", "{src}{sep}", "{sep}{src}"],
+                         ids=["absolute", "dot", "trailing-empty", "leading-empty"])
 @pytest.mark.parametrize("sandbox", [False, True])
-def test_host_processes_ignore_packages_planted_in_the_workspace(project, tmp_path, monkeypatch, sandbox):
-    """agent 在自己的工作区里写了 agent_hub 包：下一轮的运行器、沙箱启动器、MCP 服务（都在沙箱外）都不能加载它。"""
+def test_host_processes_ignore_packages_planted_in_the_workspace(project, tmp_path, monkeypatch, sandbox, pythonpath):
+    """agent 在自己的工作区里写了 agent_hub 包：下一轮的运行器、沙箱启动器、MCP 服务（都在沙箱外）都不能加载它。
+
+    继承的 PYTHONPATH 里有相对路径或空项时也一样：它们会按工作目录解析，绕过 -P（#36 评审）。
+    """
+    monkeypatch.setenv("PYTHONPATH", pythonpath.format(src=SRC, sep=os.pathsep))
     hub = add_agents(project, (("lead", "orchestrator", ""), ("dev", "worker", "backend")), sandbox=sandbox)
     _one_task(hub)
     marker = tmp_path / "PLANTED-CODE-RAN"

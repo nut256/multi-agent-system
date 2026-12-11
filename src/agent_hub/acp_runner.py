@@ -35,7 +35,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from .compat import IS_WINDOWS, SAFE_PYTHON, SAFE_PYTHON_ENV, resolve_command
+from .compat import IS_WINDOWS, SAFE_PYTHON, resolve_command, safe_python_env
 
 EXIT_OK, EXIT_FAILED, EXIT_AUTH, EXIT_STOPPED, EXIT_CANCELLED = 0, 1, 2, 3, 130
 STOP_EXIT = {"end_turn": EXIT_OK, "cancelled": EXIT_CANCELLED,
@@ -194,7 +194,7 @@ class McpRelay:
         if args[:1] == ["-m"]:
             args = [*SAFE_PYTHON, *args]
         proc = await asyncio.create_subprocess_exec(
-            self.mcp["command"], *args, env={**os.environ, **self.mcp.get("env", {}), **SAFE_PYTHON_ENV},
+            self.mcp["command"], *args, env=safe_python_env({**os.environ, **self.mcp.get("env", {})}),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         self._procs.append(proc)
 
@@ -260,6 +260,7 @@ async def run(spec: dict[str, Any]) -> int:
         await relay.start()
         mcp = relay.bridge()
         command = sandboxed_command(sandbox, command, relay)
+        env = safe_python_env(env, spec["cwd"])  # 沙箱启动器也是沙箱外的 Python 进程，工作目录是 agent 可写的目录
     try:
         return await _run_session(spec, client, command, env, mcp, cancelled)
     finally:

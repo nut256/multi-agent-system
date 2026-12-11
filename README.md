@@ -174,6 +174,23 @@ agent-hub goal accept 1
 
 从旧版本升级：以前没有启动配置的实例默认是 Claude Code。第一次运行任何命令时，agent-hub 会为它们补写一份明确的 Claude Code 启动配置，之后只按配置运行。`AGENT_HUB_LAUNCHER`（直接运行 `claude -p`）和 `AGENT_HUB_ACP_AGENT` 已不再使用，要改启动命令请编辑启动配置的 `command`，或用 `add-agent --command` 重新接入。
 
+## 用量和额度
+
+每一轮结束后，agent-hub 记下 agent 经 ACP 报告的用量：本轮的 token 数（输入、输出、推理、缓存读写）、会话累计费用、上下文占用和模型。数据都来自 agent 自己；agent 没有报告的项记为未知，不估算。
+
+```bash
+agent-hub usage                 # 按 agent 汇总，以及各账号的额度窗口
+agent-hub usage --by task       # 按任务（只涉及一个任务的轮次归到那个任务）
+agent-hub usage --by account    # 按账号
+agent-hub usage --runs          # 最近几轮的明细；--days 7 只看最近 7 天
+```
+
+看板的 agent 卡片显示每个 agent 的用量和费用，“额度”一栏显示每个账号的额度窗口（例如 Claude 的 5 小时、7 天窗口）的占用和重置时间。
+
+**额度**：agent 报告的额度信息（Claude Code 的 `_claude/rateLimit`，或公共的 `agent-hub/rateLimit`，见“接入 agent”）按账号保存。同一个账号的多个实例共用一份额度：任何一个实例报告某个窗口已用完，这个账号的所有实例都等到重置时间再启动，只通知一次；额度记在黑板上，重启守护进程也一样。agent 没有报告额度时显示“未知”，只在它真的因为额度结束一轮后才等待。
+
+**账号**：agent 报告的账号信息只保存一个不可逆的标识（用来判断哪些实例共用额度）和套餐名，不保存邮箱。
+
 ## 多个主 agent 分管
 
 目标多了以后，一个主 agent 的上下文会越来越长。可以增加主 agent，按目标的分类分管：
@@ -302,6 +319,7 @@ agent-hub web
 | `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
 | `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入 agent”） |
 | `agent-hub msg "..." --task 3` / `--to worker` | 给 agent 留言 |
+| `agent-hub usage [--by agent/task/account] [--days N] [--runs]` | 用量和费用，以及各账号的额度窗口 |
 | `agent-hub events [-f]` | 事件流水 |
 | `agent-hub add-agent be-2 --role worker --types backend --agent <ID>` | 接入一个 agent 实例并指定角色；必须用 `--agent` 或 `--command` 指定用哪个 agent（没有默认值） |
 
@@ -340,7 +358,7 @@ agent-hub add-agent be-2 --role worker --types backend --agent my-agent --comman
 
 启动配置可增加 `session_meta`、`require_mode`、`rate_limit_meta_key`，分别指定会话扩展、必需的 ACP 权限模式和额度信息在 `_meta` 里的键。agent 没有声明所要求的权限模式时，本轮不会发送任务。启动配置里的 `allowed_domains` 是放行的域名，`home_paths` 是补充的可写目录，`sandbox: false` 表示无沙箱运行。
 
-**额度信息**：agent 可以在 `usage_update` 的 `_meta["agent-hub/rateLimit"]` 里报告额度用完，值为 `{"status":"rejected","resetsAt":<Unix秒>}`，也支持 `retryAfter` 秒；结构化错误支持 `errorKind: "rate_limit"`、`rateLimit`，以及 429 错误码。用其他键报告的 agent，用 `rate_limit_meta_key` 指定。只在输出文字里给出额度的 agent，由它的适配器识别。
+**额度信息**：agent 可以在 `usage_update` 的 `_meta["agent-hub/rateLimit"]` 里报告额度，值为 `{"status":"rejected","resetsAt":<Unix秒>}`，也支持 `retryAfter` 秒；带 `windows`（列表，或 `{名字: {utilization, resetsAt, status}}`）时按窗口显示占用；结构化错误支持 `errorKind: "rate_limit"`、`rateLimit`，以及 429 错误码。用其他键报告的 agent，用 `rate_limit_meta_key` 指定。只在输出文字里给出额度的 agent，由它的适配器识别。
 
 ### 直接接入 MCP 服务
 

@@ -493,8 +493,10 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
                 sup.board.set_run_dir(claim["run_id"], claim["run_dir"])
                 runtime.prepare(sup.context(slot, claim))
                 print(f"\n验收 S{sub['id']}（运行 R{claim['run_id']}），目录 {paths['run_dir']}", flush=True)
+                _foreground_result(sup, slot, sub["task_id"])
                 # 单独的进程组：Ctrl-C 只交给这里，再由 _terminate 先请求运行器取消本轮
-                slot.proc = subprocess.Popen(sup.command(slot, claim), cwd=paths["run_dir"], stdin=subprocess.DEVNULL,
+                slot.proc = subprocess.Popen(sup.command(slot, claim, result_path=slot.result_path),
+                                             cwd=paths["run_dir"], stdin=subprocess.DEVNULL,
                                              env=safe_python_env(cwd=paths["run_dir"]), **new_group_kwargs())
                 sup.board.set_run_process(claim["run_id"], slot.proc.pid)
                 slot.proc.wait()
@@ -502,6 +504,7 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
                 sup._terminate(slot)
                 code = slot.proc.returncode if slot.proc is not None else -1
                 slot.proc = None
+                sup._record_usage(slot, claim)
                 sup._close_run(slot, code if code is not None else -1, False, None)
     finally:
         sup.board.close()
@@ -587,6 +590,19 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     print("\n环境检查通过。")
 
 
+def _foreground_result(sup: Any, slot: Any, task_id: int | None) -> None:
+    """前台运行也记录用量：结果文件放在实例的日志目录里，结束后记进黑板。"""
+    from datetime import datetime
+
+    from .supervisor import LOG_DIR
+
+    log_dir = sup.hub_dir / LOG_DIR / slot.name
+    log_dir.mkdir(parents=True, exist_ok=True)
+    slot.result_path = log_dir / f"{datetime.now():%Y%m%d-%H%M%S}-foreground.result.json"
+    slot.started_iso = sup.board._now()
+    slot.task_at_start = task_id
+
+
 def _sigterm_as_interrupt() -> None:
     """前台运行被 kill / timeout 结束时，和 Ctrl-C 一样先取消本轮、退回验收领取。"""
     import signal
@@ -622,7 +638,8 @@ def cmd_start(args: argparse.Namespace) -> None:
     try:
         slot = sup.slots[args.name]
         runtime = sup.runtime(slot)
-        cmd = sup.command(slot, prompt=args.prompt)
+        _foreground_result(sup, slot, None)
+        cmd = sup.command(slot, prompt=args.prompt, result_path=slot.result_path)
         if args.print:
             print(subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
             return
@@ -647,6 +664,11 @@ def cmd_start(args: argparse.Namespace) -> None:
                 kill_tree(proc)
                 proc.wait()
             raise
+        finally:
+            # 正常结束和取消收尾都完成之后统一记一次：运行器在取消时也会写出用量（#39 评审）。
+            # _record_usage 记过之后就清掉结果路径，不会重复入库。
+            if proc.poll() is not None:
+                sup._record_usage(slot, None)
         if code:
             raise SystemExit(code)
     finally:
@@ -796,6 +818,73 @@ def cmd_agents(board: Board, args: argparse.Namespace) -> None:
               f"最后活动 {a['last_seen']}")
 
 
+def _num(n: Any) -> str:
+    if n is None:
+        return "-"
+    return f"{n / 1_000_000:.1f}M" if n >= 1_000_000 else f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _costs(row: dict[str, Any]) -> str:
+    """费用按币种分开汇总；agent 没有报告费用的轮次不估算。"""
+    if not row["costs"]:
+        return "未报告"
+    text = " + ".join(f"{c['amount']:.2f} {c['currency']}" for c in row["costs"])
+    return text + ("（部分轮次未报告）" if row["cost_reported"] < row["runs"] else "")
+
+
+def quota_lines(q: dict[str, Any]) -> list[str]:
+    from datetime import datetime
+
+    name = q["label"] or ("未知账号" if not q["source"].startswith("agent:") else q["source"][6:])
+    head = f"  {name}（{', '.join(q['agents'])}）"
+    if q.get("blocked_until") and q["blocked_until"] > time.time():
+        head += f"  已用完，约 {datetime.fromtimestamp(q['blocked_until']):%m-%d %H:%M} 重置"
+    lines = [head]
+    if not q["windows"]:
+        lines.append("    额度：agent 没有提供")
+    for w in q["windows"]:
+        used = f"{w['utilization'] * 100:.0f}%" if w.get("utilization") is not None else "占用未知"
+        reset = f"，{datetime.fromtimestamp(w['resets_at']):%m-%d %H:%M} 重置" if w.get("resets_at") else ""
+        lines.append(f"    {w['name']}：{used}{reset}" + ("" if w.get("status") in (None, "allowed", "allowed_warning")
+                                                         else f"（{w['status']}）"))
+    return lines
+
+
+def cmd_usage(board: Board, args: argparse.Namespace) -> None:
+    """用量（#30 第 3 步）：按 agent / 任务 / 账号汇总 token 和费用，以及各账号的额度窗口。"""
+    from datetime import datetime, timedelta, timezone
+
+    since = (datetime.now(timezone.utc) - timedelta(days=args.days)).isoformat(timespec="seconds") if args.days else None
+    if args.runs:
+        for r in board.usage_records(since=since, limit=args.runs):
+            task = f"T{r['task_id']}" if r["task_id"] else "-"
+            cost = f"{r['cost_amount']:.2f} {r['cost_currency']}" if r["cost_amount"] is not None else "-"
+            print(f"  {r['finished_at']}  {r['agent']:<14} {r['kind']:<6} {task:<6} {_num(r['total_tokens']):>7}  {cost:<12} "
+                  f"{r['stop_reason'] or ('退出码 ' + str(r['exit_code']))}")
+        return
+    rows = board.usage_summary(args.by, since)
+    label = {"agent": "agent", "task": "任务", "account": "账号"}[args.by]
+    print(f"按{label}汇总{f'（最近 {args.days} 天）' if args.days else ''}：")
+    if not rows:
+        print("  还没有用量记录。")
+    for r in rows:
+        key = r["key"] if args.by != "task" else (f"T{r['key']}" if r["key"] is not None else "（多个任务或无任务）")
+        if args.by == "account" and r["key"]:
+            q = board.quota(r["key"])
+            key = (q or {}).get("label") or r["key"]
+        elif args.by == "account":
+            key = "（agent 没有报告账号）"
+        reported = "" if r["reported"] == r["runs"] else f"（{r['runs'] - r['reported']} 轮没有报告用量）"
+        print(f"  {str(key):<16} {r['runs']:>3} 轮  输入 {_num(r['input_tokens'])}  输出 {_num(r['output_tokens'])}  "
+              f"缓存 读 {_num(r['cache_read_tokens'])} / 写 {_num(r['cache_write_tokens'])}  合计 {_num(r['total_tokens'])}  "
+              f"费用 {_costs(r)}{'  失败 ' + str(r['failed']) + ' 轮' if r['failed'] else ''}{reported}")
+    quotas = board.list_quotas()
+    print("\n额度：" if quotas else "\n额度：还没有 agent 报告过额度信息（没有报告的显示为未知）。")
+    for q in quotas:
+        for line in quota_lines(q):
+            print(line)
+
+
 def cmd_msg(board: Board, args: argparse.Namespace) -> None:
     m = board.post_message(HUMAN, args.text, task_id=args.task, goal_id=args.goal, recipient=args.to)
     print(f"已留言（#{m['id']}）。")
@@ -925,6 +1014,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--refresh", action="store_true", help="重新获取 ACP agent 清单（默认缓存 24 小时）")
     s.add_argument("--check", action="store_true", help="实际启动 agent 握手并新建会话，确认能否使用、是否已登录")
 
+    s = sub.add_parser("usage", help="用量：按 agent / 任务 / 账号汇总 token 和费用，以及额度")
+    s.add_argument("--by", choices=["agent", "task", "account"], default="agent")
+    s.add_argument("--days", type=int, help="只看最近几天")
+    s.add_argument("--runs", type=int, nargs="?", const=30, help="列出最近几轮的明细（默认 30）")
+
     m = sub.add_parser("msg", help="给 agent 留言")
     m.add_argument("text")
     m.add_argument("--task", type=int)
@@ -985,7 +1079,7 @@ def main(argv: list[str] | None = None) -> None:
         {
             "status": cmd_status, "goal": cmd_goal, "task": cmd_task,
             "agents": cmd_agents, "msg": cmd_msg, "events": cmd_events, "set-types": cmd_set_types, "web": cmd_web,
-            "ps": cmd_ps, "logs": cmd_logs, "queue": cmd_queue,
+            "ps": cmd_ps, "logs": cmd_logs, "queue": cmd_queue, "usage": cmd_usage,
         }[args.cmd](board, args)
     except BoardError as e:
         raise SystemExit(f"错误：{e}") from None

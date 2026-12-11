@@ -118,14 +118,18 @@ def test_usage_limit_waits_for_reset_without_counting_failures(hub, monkeypatch)
     for i in range(3):  # 远超 max_failures 次，也不会被暂停
         slot = sup.slots["orchestrator"]
         slot.next_allowed = 0
+        board.conn.execute("UPDATE quotas SET blocked_until=NULL")  # 模拟额度已重置，下一轮才能启动
         sup.tick(i * 100)
         wait_done(sup, "orchestrator", i * 100 + 1)
         rt = board.list_runtime()["orchestrator"]
         assert rt["state"] == "rate_limited" and rt["failures"] == 0 and not slot.paused
         assert slot.next_allowed > i * 100 + 60  # 要等到重置时间之后
-    notes = [m for m in board.human_messages() if "用量上限" in m["content"]]
+    notes = [m for m in board.human_messages() if "用量上限" in m["content"] or "额度已用完" in m["content"]]
     assert len(notes) == 1  # 只通知一次
     assert calls_for(calls, "orchestrator") == 3
+    slot.next_allowed = 0  # 退避时间到了，但额度还没重置：仍然不启动（额度记在黑板上，重启守护进程也一样）
+    sup.tick(1000)
+    assert slot.proc is None and calls_for(calls, "orchestrator") == 3
 
 
 def test_usage_limit_delay_parsing():

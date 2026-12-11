@@ -91,6 +91,17 @@ class ClaudeAdapter(Adapter):
         return {"claudeCode": {"options": {"allowDangerouslySkipPermissions": False,
                                            "extraArgs": {"strict-mcp-config": None}}}}
 
+    def quota_domain(self, launch: dict[str, Any]) -> str:
+        return "anthropic"  # Claude Code 的额度按 Anthropic 账号计算
+
+    def parse_quota(self, raw: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Claude 的额度在 _claude/rateLimit 里：unifiedWindows 按窗口（five_hour、seven_day 等）给出占用和重置时间。"""
+        from . import _window
+
+        if isinstance(raw, dict) and isinstance(raw.get("unifiedWindows"), dict):
+            return [_window(name, w) for name, w in raw["unifiedWindows"].items() if isinstance(w, dict)]
+        return super().parse_quota(raw)
+
     def limit_from_text(self, text: str, now: datetime | None = None) -> float | None:
         if not LIMIT_RE.search(text):
             return None

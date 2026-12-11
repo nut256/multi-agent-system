@@ -370,3 +370,13 @@ a { color: var(--accent); }
   font-size: 13.5px; max-width: 90vw;
 }
 .toast.error { background: var(--red); color: #fff; }
+
+/* 额度（#30 第 3 步） */
+.quota-list { list-style: none; }
+.quota { padding: 8px 0; border-bottom: 1px dashed var(--border); }
+.quota .name { font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.quota .line { font-size: 12px; color: var(--text-3); margin-top: 3px; display: flex; flex-wrap: wrap; gap: 6px; }
+.quota-window { margin-top: 4px; }
+.quota .bar { height: 5px; border-radius: 3px; background: var(--border); overflow: hidden; margin-top: 3px; }
+.quota .bar .fill { height: 100%; background: var(--green); }
+.quota .bar .fill.high { background: var(--amber); }

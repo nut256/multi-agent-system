@@ -16,6 +16,10 @@ FAKE_ACP_OUTPUT       本轮回复的文字（默认“假 ACP agent 完成了�
 FAKE_ACP_MCP_CALL     非空时按会话给的 MCP 服务启动它并调用这个工具（无参数），结果记在 mcp_call
 FAKE_ACP_WRITE        逗号分隔的路径：逐个尝试写入，结果记在 writes（检查沙箱的写入边界）
 FAKE_ACP_HOLD         prompt 期间等这个文件出现再结束（测试运行中修改放行的域名）
+FAKE_ACP_USAGE        "输入,输出[,缓存读,缓存写]"：本轮结束时在 PromptResponse.usage 里报告 token 数
+FAKE_ACP_COST         会话累计费用（美元），连同上下文占用和模型名在 usage_update 里报告
+FAKE_ACP_ACCOUNT      账号（邮箱）：发一条 auth/status_update，套餐名 Fake Pro
+FAKE_ACP_QUOTA        JSON：在 usage_update 的 _meta["agent-hub/rateLimit"] 里报告的额度信息
 """
 
 from __future__ import annotations
@@ -152,6 +156,19 @@ class FakeAgent:
             await self.conn.session_update(session_id=session_id, update=UsageUpdate(
                 used=1, size=10, field_meta={os.environ.get("FAKE_ACP_LIMIT_KEY", "_claude/rateLimit"): {
                     "status": "rejected", "resetsAt": int(os.environ["FAKE_ACP_RATE_LIMIT"])}}))
+        if os.environ.get("FAKE_ACP_ACCOUNT"):
+            await self.conn.ext_notification("auth/status_update", {"authStatus": {
+                "kind": "account", "label": "Fake Pro",
+                "account": {"plan": "Fake Pro", "email": os.environ["FAKE_ACP_ACCOUNT"]}}})
+        if os.environ.get("FAKE_ACP_COST") or os.environ.get("FAKE_ACP_QUOTA"):
+            from acp.schema import Cost
+
+            meta: dict[str, Any] = {"fake/model": "fake-model-1"}
+            if os.environ.get("FAKE_ACP_QUOTA"):
+                meta["agent-hub/rateLimit"] = json.loads(os.environ["FAKE_ACP_QUOTA"])
+            cost = Cost(amount=float(os.environ["FAKE_ACP_COST"]), currency="USD") if os.environ.get("FAKE_ACP_COST") else None
+            await self.conn.session_update(session_id=session_id, update=UsageUpdate(
+                used=1200, size=200000, cost=cost, field_meta=meta))
         sleep = float(os.environ.get("FAKE_ACP_SLEEP", "0"))
         if sleep:
             try:
@@ -161,7 +178,14 @@ class FakeAgent:
         self._write()
         if self.cancelled.is_set():
             return PromptResponse(stop_reason="cancelled")
-        return PromptResponse(stop_reason=os.environ.get("FAKE_ACP_STOP", "end_turn"))
+        usage = None
+        if os.environ.get("FAKE_ACP_USAGE"):
+            from acp.schema import Usage
+
+            n = [int(x) for x in os.environ["FAKE_ACP_USAGE"].split(",")] + [0, 0]
+            usage = Usage(input_tokens=n[0], output_tokens=n[1], cached_read_tokens=n[2], cached_write_tokens=n[3],
+                          total_tokens=sum(n[:4]))
+        return PromptResponse(stop_reason=os.environ.get("FAKE_ACP_STOP", "end_turn"), usage=usage)
 
 
 def main() -> None:

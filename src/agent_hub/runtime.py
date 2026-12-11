@@ -48,6 +48,14 @@ class AgentRuntime:
 
             write_settings(ctx.hub, ctx.name, ctx.role, ctx.cwd, self.launch, ctx.run_id)
 
+    def secret_scope(self) -> str:
+        """钥匙串里 API key 的归属：同一种 agent 的实例共用。"""
+        return str(self.launch.get("agent") or "custom")
+
+    def secret_env(self) -> list[str]:
+        """要从系统钥匙串读出来交给 agent 的环境变量名（agent-hub login --api-key 记下的）。"""
+        return list(self.launch.get("secret_env", []))
+
     def agent_command(self) -> list[str]:
         return list(self.launch["command"])
 
@@ -68,6 +76,8 @@ class AgentRuntime:
         if result_path:
             result["result_path"] = result_path
         result["quota_domain"] = self.adapter.quota_domain(self.launch)
+        if self.secret_env():
+            result["secret_env"], result["secret_scope"] = self.secret_env(), self.secret_scope()
         require_mode = self.launch.get("require_mode") or self.adapter.require_mode
         if require_mode:
             result["require_mode"] = require_mode

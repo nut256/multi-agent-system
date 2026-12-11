@@ -142,6 +142,15 @@ class RunnerClient:
                 self.raw_limit = limit
                 self.rate_limit = _normalize_limit(limit)
 
+    async def auth_status_update(self, state: str, accounts: list[Any] | None = None, **kwargs: Any) -> None:
+        """标准的登录状态通知（ACP auth/status_update）：取当前使用的账号做额度标识。"""
+        active = [a for a in (accounts or []) if getattr(a, "active", None) is not False]
+        if active:
+            a = active[0]
+            self.account = _account({"authStatus": {"label": a.label, "account": {
+                "id": (getattr(a, "field_meta", None) or {}).get("id"), "email": getattr(a, "email", None),
+                "organization": getattr(a, "organization", None), "plan": a.label}}}, self.quota_domain) or self.account
+
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         if method.endswith("auth/status_update"):  # 账号信息：只保留不可逆的标识（判断共用额度）和套餐名，不存邮箱
             self.account = _account(params, self.quota_domain) or self.account
@@ -290,6 +299,16 @@ async def run(spec: dict[str, Any], state: dict[str, Any] | None = None) -> int:
         state["client"] = client
     agent = spec["agent"]
     env = {**os.environ, **agent.get("env", {})}
+    if spec.get("secret_env"):
+        # API key 从系统钥匙串读出来交给 agent（运行器在沙箱外）；不经过命令行参数、日志或配置文件
+        from .auth import load_secrets
+
+        secrets, missing = load_secrets(spec.get("secret_scope", ""), spec["secret_env"])
+        if missing:
+            out(AUTH_REQUIRED_MARK)
+            out(f"# agent-hub: 系统钥匙串里没有 {'、'.join(missing)}，用 agent-hub login <名字> --api-key {missing[0]} 保存")
+            return EXIT_AUTH
+        env.update(secrets)
     mcp = spec["mcp"]
     cancelled = asyncio.Event()
     _on_stop_request(asyncio.get_running_loop(), cancelled.set)
@@ -318,8 +337,9 @@ async def _run_session(spec: dict[str, Any], client: RunnerClient, command: list
 
     from . import __version__
 
+    # use_unstable_protocol：接收标准的 auth/status_update 等通知（账号标识用）
     async with acp.spawn_agent_process(client, command[0], *command[1:], env=env, cwd=spec["cwd"],
-                                       transport_kwargs={"stderr": None}) as (conn, _proc):
+                                       transport_kwargs={"stderr": None}, use_unstable_protocol=True) as (conn, _proc):
         await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=ClientCapabilities(),
                               client_info=Implementation(name="agent-hub", version=__version__))
         try:

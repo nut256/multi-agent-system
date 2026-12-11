@@ -381,7 +381,8 @@ class Supervisor:
             if not slot.auth_notified:
                 slot.auth_notified = True
                 self._notify_human(
-                    f"{slot.name} 的 agent 未登录或登录已失效。请在运行 agent-hub 的机器上登录（使用该 agent 自己的登录命令），"
+                    f"{slot.name} 的 agent 未登录或登录已失效。请在运行 agent-hub 的机器上运行 agent-hub login {slot.name}"
+                    "（或在看板的 agent 栏点“登录”），"
                     f"守护进程每 {AUTH_RETRY_S // 60} 分钟重试一次，登录后会自动继续。日志：{slot.log_path}"
                 )
             return

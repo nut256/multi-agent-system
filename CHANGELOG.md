@@ -4,6 +4,13 @@
 
 ### 变化
 
+- **登录**（#30 第 4 步）：
+  - `agent-hub login`：查看登录状态（优先用 ACP 的 `auth/status`，只显示账号名；不支持时按能否新建会话判断），按 agent 在 initialize 里给出的方式登录：agent 类型调用 `authenticate`；terminal 类型（声明了 `auth.terminal` 能力后 agent 才会给出）在终端里运行 agent 的启动命令加上方法的参数和环境变量；完成后自动重新检查。
+  - API key：`--api-key` 存进系统钥匙串（`keyring`，新依赖），启动配置只记变量名；每一轮由运行器在沙箱外读出来交给 agent，不经过命令行参数、日志或配置文件；钥匙串里没有时这一轮记为“等待登录”。钥匙串不可用时报错，不退回明文。
+  - 看板 agent 栏新增“登录”（等待登录时醒目显示）：选择登录方式，终端登录在新的终端窗口里打开（WSL、macOS、Linux 桌面），打不开时给出命令。
+  - `doctor --check` 显示登录状态和账号名；等待登录的通知改为提示 `agent-hub login <名字>`。
+  - 运行器接收标准的 `auth/status_update` 通知（账号标识）；`auth/status` 等不稳定的 ACP 方法显式打开。
+  - 已用真实的 Claude Code 验证：状态“已登录（Claude Pro）”，列出“Claude 订阅”“Anthropic Console”两种终端登录方式。
 - **用量和额度**（#30 第 3 步）：
   - ACP 运行器每轮结束时写出结构化结果（结束原因、退出码、本轮 token、会话费用、上下文占用、模型、额度信息、账号标识），守护进程记进黑板（新表 `usage_records`、`quotas`）；前台 `start` 和前台验收也记录。
   - `agent-hub usage`：按 agent / 任务 / 账号汇总 token 和费用（按币种分开，未报告的不估算），列出最近几轮明细和各账号的额度窗口；看板的 agent 卡片显示用量，新增“额度”一栏。

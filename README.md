@@ -186,8 +186,8 @@ agent-hub login dev --remove-key ANTHROPIC_API_KEY
 
 登录方式以 agent 自己通过 ACP 给出的为准，agent-hub 不写死任何 agent：
 - **agent 自己处理**（例如打开浏览器）：agent-hub 交给它，等它完成。
-- **在终端里登录**：运行 agent 的启动命令加上它给出的参数（例如 Claude Code 的“Claude 订阅”“Anthropic Console”两种方式），在当前终端里完成；看板上点“登录”时，在新的终端窗口里打开（WSL 里打开 Windows 控制台窗口；打不开时给出要运行的命令）。
-- **API key**：存进系统钥匙串（Windows 凭据管理器、macOS 钥匙串、Linux 的 Secret Service），启动配置只记下环境变量名；每一轮由运行器在沙箱外读出来交给 agent，不写进黑板、日志、配置文件或命令行参数。钥匙串不可用时直接报错，不会存成明文。WSL 里没有 Secret Service 时，可以自行安装 `keyring-wincred` 存进 Windows 凭据管理器。
+- **在终端里登录**：运行 agent 的启动命令加上它给出的参数（例如 Claude Code 的“Claude 订阅”“Anthropic Console”两种方式），在当前终端里完成；看板上点“登录”时，在新的终端窗口里运行 `agent-hub login 名字 --method ID`（WSL 里打开 Windows 控制台窗口；打不开时给出这条命令）。
+- **API key**：存进系统钥匙串（Windows 凭据管理器、macOS 钥匙串、Linux 的 Secret Service），启动配置只记下环境变量名；每一轮由运行器在沙箱外读出来交给 agent，不写进黑板、日志、配置文件或命令行参数；守护进程运行中保存的 key 下一轮就会用上。配置了的 key 不在钥匙串里时，即使 agent 自己有别的凭据，也显示为未登录（这一轮不会启动）。钥匙串不可用时直接报错，不会存成明文。WSL 里没有 Secret Service 时，可以自行安装 `keyring-wincred` 存进 Windows 凭据管理器。
 
 登录状态优先用 agent 的 `auth/status`（显示账号名，不显示邮箱）；agent 不支持时按能否新建会话判断。`agent-hub doctor --check` 也会检查。运行中登录失效时，守护进程把它标为“等待登录”，留言提示运行 `agent-hub login <名字>`，看板的 agent 栏会显示醒目的“登录”按钮；登录后自动继续。登录命令在沙箱外运行（它要打开浏览器、写 agent 自己的凭据）。
 

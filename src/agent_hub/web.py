@@ -177,7 +177,7 @@ def build_routes(d: Dashboard) -> list[Route]:
         """按 agent 给出的方式登录：terminal 类型在新的终端窗口里运行登录命令；agent 类型交给 agent 自己处理（后台进行）。"""
         import threading
 
-        from .auth import authenticate, display_command, login_status as status, open_terminal, terminal_command
+        from .auth import authenticate, login_cli_command, login_status as status, open_terminal
 
         method_id = text(body, "method_id")
         runtime, ctx, hub = login_runtime(name)
@@ -185,9 +185,9 @@ def build_routes(d: Dashboard) -> list[Route]:
         if method is None:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{name} 没有登录方式 {method_id}")
         if method["type"] == "terminal":
-            command, env = terminal_command(runtime, ctx, method)
-            opened = open_terminal(command, env, cwd=str(hub.parent))
-            return {"type": "terminal", "opened": opened, "command": display_command(command, method)}
+            # 新窗口里运行 agent-hub 自己的 login 命令：它在窗口里读钥匙串，key 不经过任何命令行参数
+            opened = open_terminal(login_cli_command(str(hub / "board.db"), name, method_id), cwd=str(hub.parent))
+            return {"type": "terminal", "opened": opened, "command": f"agent-hub login {name} --method {method_id}"}
         threading.Thread(target=lambda: authenticate(runtime, ctx, method_id), daemon=True).start()
         return {"type": "agent", "started": True}
 

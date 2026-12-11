@@ -179,11 +179,107 @@ def test_dashboard_login_opens_a_terminal_or_returns_the_command(hub, monkeypatc
     status = get({}, "dev")
     assert status["state"] == "unauthenticated" and status["methods"][0]["id"] == "term-login"
     opened = []
-    monkeypatch.setattr(auth, "open_terminal", lambda cmd, env, cwd=None: opened.append((cmd, env)) or None)
+    monkeypatch.setattr(auth, "open_terminal", lambda cmd, cwd=None: opened.append((cmd, cwd)) or None)
     result = post({"method_id": "term-login"}, "dev")
-    assert result["type"] == "terminal" and result["opened"] is None and "--login" in result["command"]
-    assert opened and opened[0][0][-1] == "--login" and opened[0][1]["FAKE_LOGIN_VIA"] == "terminal"
+    assert result["type"] == "terminal" and result["opened"] is None
+    assert result["command"] == "agent-hub login dev --method term-login"
+    cmd, cwd = opened[0]
+    assert cmd[-4:] == ["login", "dev", "--method", "term-login"] and cwd == str(hub.parent)
     board.close()
+
+
+def test_new_terminal_window_runs_the_cli_and_never_puts_the_key_in_argv(hub, keyring_backend, monkeypatch):
+    """#40 评审：看板打开的登录窗口运行 agent-hub login，由它自己读钥匙串；各平台的 argv 里都没有 key。"""
+    from agent_hub.web import Dashboard, build_routes
+
+    auth.store_secret("custom", "FAKE_API_KEY", "sk-secret-456")
+    launch_path = hub / "launch" / "dev.json"
+    launch = json.loads(launch_path.read_text(encoding="utf-8"))
+    launch["secret_env"] = ["FAKE_API_KEY"]
+    launch_path.write_text(json.dumps(launch), encoding="utf-8")
+    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", "terminal")
+    calls = []
+
+    class FakePopen:
+        def __init__(self, args, **kw):
+            calls.append((args, kw.get("env")))
+
+    real_open, real_popen = auth.open_terminal, auth.subprocess.Popen
+
+    def open_with_fake_popen(command, cwd=None):  # 只在打开窗口时替换 Popen，探测登录状态仍用真的子进程
+        auth.subprocess.Popen = FakePopen
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(auth.shutil, "which", lambda name: f"/usr/bin/{name}")
+                return real_open(command, cwd)
+        finally:
+            auth.subprocess.Popen = real_popen
+
+    monkeypatch.setattr(auth, "open_terminal", open_with_fake_popen)
+    board = Board(hub / "board.db")
+    post = next(fn for m, p, fn in build_routes(Dashboard(board)) if m == "POST" and "login" in p.pattern)
+    for platform, wsl, display in (("linux", None, ":0"), ("linux", 2, None), ("darwin", None, None)):
+        monkeypatch.setattr(sys, "platform", platform)
+        monkeypatch.setattr("agent_hub.compat.wsl_version", lambda *a, _v=wsl, **k: _v)
+        if display:
+            monkeypatch.setenv("DISPLAY", display)
+        else:
+            monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        assert post({"method_id": "term-login"}, "dev")["opened"]
+    board.close()
+    assert len(calls) == 3
+    for args, env in calls:
+        assert not any("sk-secret" in a for a in args) and not any("sk-secret" in v for v in (env or {}).values())
+        assert any("agent_hub.cli" in a and "--method term-login" in a for a in args)
+
+
+def test_authenticated_agent_with_a_missing_key_is_not_reported_as_logged_in(hub, keyring_backend, monkeypatch, capsys):
+    """#40 评审：agent 自己有凭据，但配置的 key 不在钥匙串里时，运行器不会启动这一轮；诊断也要显示未登录。"""
+    Path(os.environ["FAKE_ACP_AUTH_FILE"]).write_text("x")  # agent 本身已登录
+    launch_path = hub / "launch" / "dev.json"
+    launch = json.loads(launch_path.read_text(encoding="utf-8"))
+    launch["secret_env"] = ["FAKE_API_KEY"]
+    launch_path.write_text(json.dumps(launch), encoding="utf-8")
+    capsys.readouterr()
+    cli_main(["login", "dev", "--status"])
+    out = capsys.readouterr().out
+    assert "dev：未登录" in out and "FAKE_API_KEY" in out
+    monkeypatch.setattr("agent_hub.cli.platform_problems", lambda project, **kw: (None, []))
+    with pytest.raises(SystemExit, match="dev 登录"):
+        cli_main(["doctor", str(hub.parent), "--check"])
+
+
+def test_key_saved_while_the_daemon_runs_is_used_on_the_next_round(hub, keyring_backend, monkeypatch):
+    """#40 评审：守护进程先启动，之后才第一次保存 key；同一个守护进程的下一轮就能拿到 key。"""
+    monkeypatch.delenv("FAKE_ACP_AUTH_FILE")
+    monkeypatch.setenv("FAKE_ACP_NEED_KEY", "FAKE_API_KEY")
+    b = Board(hub / "board.db")
+    g = b.create_goal("x")
+    b.create_task("lead", g["id"], "t", "backend", "", ["ok"], assignee="dev")
+    b.submit_plan(g["id"], "lead")
+    b.approve_plan(g["id"])
+    b.close()
+    sup = Supervisor(hub, ["dev"], SupervisorConfig(max_resume=0))  # 启动时还没有 secret_env
+    sup.tick(0)
+    sup.slots["dev"].proc.wait(timeout=60)
+    sup.tick(1)
+    assert sup.board.list_runtime()["dev"]["state"] == "auth_required"
+
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "sk-test-789")
+    cli_main(["login", "dev", "--api-key", "FAKE_API_KEY"])
+    sup.board.post_message("human", "继续", recipient="dev")  # 唤醒 dev
+    sup.board.set_runtime("dev", state="idle", detail="")
+    for t in range(2, 6):
+        sup.tick(t * 1000)
+        if sup.slots["dev"].proc is not None:
+            break
+    assert sup.slots["dev"].proc is not None
+    assert "FAKE_API_KEY" in sup.slots["dev"].launch.get("secret_env", [])
+    sup.slots["dev"].proc.wait(timeout=60)
+    sup.tick(10_000)
+    assert sup.board.list_runtime()["dev"]["state"] in ("idle", "running")
+    sup.board.close()
 
 
 def test_open_terminal_returns_none_without_a_desktop(monkeypatch):
@@ -191,4 +287,4 @@ def test_open_terminal_returns_none_without_a_desktop(monkeypatch):
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setattr("agent_hub.compat.wsl_version", lambda *a, **k: None)
     monkeypatch.setattr(sys, "platform", "linux")
-    assert auth.open_terminal(["true"], {}) is None
+    assert auth.open_terminal(["true"]) is None

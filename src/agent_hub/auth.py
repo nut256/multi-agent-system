@@ -193,7 +193,8 @@ def login_status(runtime: Any, ctx: Any, timeout: float = 120) -> dict[str, Any]
     except Exception as e:  # noqa: BLE001 — 探测失败的原因原样告诉用户
         return {"state": "unknown", "accounts": [], "methods": [], "error": f"{type(e).__name__}: {e}",
                 "missing_secrets": missing}
-    if missing and result["state"] != "authenticated":
+    if missing:
+        # 和运行器一致：配置了的 key 缺一个，这一轮就不会启动（即使 agent 还有别的凭据），所以算没登录（#40 评审）
         result["state"] = "unauthenticated"
     result["missing_secrets"] = missing
     return result
@@ -217,16 +218,24 @@ def run_in_this_terminal(command: list[str], env: dict[str, str]) -> int:
     return subprocess.call(resolve_command(command), env={**os.environ, **env})
 
 
-def open_terminal(command: list[str], env: dict[str, str], cwd: str | None = None) -> str | None:
-    """在新的终端窗口里运行登录命令（看板上点“登录”时用）。返回打开方式；打不开时返回 None，由调用方显示命令。
+def login_cli_command(db: str, name: str, method_id: str) -> list[str]:
+    """看板上选了 terminal 类型的登录方式时，在新终端窗口里运行的命令：agent-hub 自己的 login 命令。
+
+    钥匙串里的 key 由这个命令在新窗口里自己读出来、经进程环境交给 agent，不出现在任何命令行参数里（#40 评审）。"""
+    from .compat import SAFE_PYTHON
+
+    return [sys.executable, *SAFE_PYTHON, "-m", "agent_hub.cli", "--db", db, "login", name, "--method", method_id]
+
+
+def open_terminal(command: list[str], cwd: str | None = None) -> str | None:
+    """在新的终端窗口里运行命令（看板上点“登录”时用）。返回打开方式；打不开时返回 None，由调用方显示命令。
 
     WSL：用 Windows 的 cmd.exe 打开一个进入当前发行版的控制台窗口；macOS：Terminal；Linux 桌面：常见的终端程序。
-    环境变量通过 env 命令传给登录命令（只在这台机器上的新窗口里可见）。
+    命令行参数会被同一台机器上的其他进程看到，所以这里不接受环境变量：带密钥的命令不要从这里运行。
     """
     from .compat import wsl_version
 
-    inner = ["env", *[f"{k}={v}" for k, v in env.items() if os.environ.get(k) != v], *command]
-    script = " ".join(shlex.quote(x) for x in inner)
+    script = " ".join(shlex.quote(x) for x in command)
     if cwd:
         script = f"cd {shlex.quote(cwd)} && {script}"
     script += "; echo; read -r -p '登录命令已结束，按回车关闭窗口' _"

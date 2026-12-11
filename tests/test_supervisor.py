@@ -46,7 +46,7 @@ def wait_done(sup: Supervisor, name: str, now: float, timeout: float = 10) -> No
 def test_command_runs_the_configured_agent_over_acp_in_cycle_mode(hub):
     sup = make(hub)
     cmd = sup.command(sup.slots["worker"])
-    assert cmd[1:3] == ["-m", "agent_hub.acp_runner"]  # 所有 agent 都经 ACP 运行
+    assert cmd[1:4] == ["-P", "-m", "agent_hub.acp_runner"]  # 所有 agent 都经 ACP 运行；不从当前目录导入模块
     spec = json.loads(cmd[cmd.index("--spec") + 1])
     assert spec["agent"]["command"] == sup.slots["worker"].launch["command"]
     assert "check_inbox" in spec["prompt"] and spec["mcp"]["args"][-2:] == ["--mode", "cycle"]

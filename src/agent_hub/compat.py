@@ -6,6 +6,13 @@ agent 的沙箱只在 Linux、macOS 和 WSL2 上可用；只有需要沙箱的�
 
 from __future__ import annotations
 
+# agent-hub 在沙箱外启动的 Python 进程（ACP 运行器、沙箱启动器、MCP 服务）都用安全的模块搜索路径：
+# 它们的工作目录常常是 agent 可写的目录（执行 agent 的工作区、验收运行目录），而 `python -m` 默认把
+# 当前目录排在搜索路径最前面——agent 在里面放一个同名的 agent_hub 包，下一轮就会在沙箱外被执行。
+# -P / PYTHONSAFEPATH=1（Python 3.11+）不把当前目录或脚本目录加进搜索路径。
+SAFE_PYTHON = ["-P"]
+SAFE_PYTHON_ENV = {"PYTHONSAFEPATH": "1"}
+
 import os
 import shutil
 import signal

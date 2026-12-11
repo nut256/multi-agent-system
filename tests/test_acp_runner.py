@@ -207,7 +207,7 @@ def test_acp_command_carries_security_settings(hub):
     hub_dir, _ = hub
     sup = make(hub)
     cmd = sup.command(sup.slots["worker"])
-    assert cmd[1:3] == ["-m", "agent_hub.acp_runner"]
+    assert cmd[1:4] == ["-P", "-m", "agent_hub.acp_runner"]
     s = json.loads(cmd[cmd.index("--spec") + 1])
     assert s["cwd"].endswith(".worktrees/agents/worker") and "check_inbox" in s["prompt"]
     assert s["mcp"]["args"][-2:] == ["--mode", "cycle"]

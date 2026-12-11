@@ -17,7 +17,7 @@ from .acp_agents import (Candidate, LaunchMissing, describe, find, load_registry
                          read_launch, scan, split_command, write_launch)
 from .adapters import adapter_for
 from .board import HUMAN, Board, BoardConfig, BoardError
-from .compat import platform_problems
+from .compat import SAFE_PYTHON_ENV, platform_problems
 from .models import GoalStatus, Role
 from .permissions import POLICY_FILE, load_policy
 from .runtime import AgentRuntime
@@ -52,7 +52,7 @@ def zh(status: str) -> str:
 
 
 def write_mcp_config(hub_dir: Path, name: str, role: Role, types: list[str], description: str = "") -> Path:
-    args = ["-m", "agent_hub.server", "--db", str((hub_dir / DB_NAME).resolve()), "--name", name, "--role", role.value]
+    args = ["-P", "-m", "agent_hub.server", "--db", str((hub_dir / DB_NAME).resolve()), "--name", name, "--role", role.value]
     if types:
         args += ["--types", ",".join(types)]
     if description:
@@ -494,8 +494,8 @@ def reviewer_loop(hub: Path, name: str, poll: float = 3.0) -> None:
                 runtime.prepare(sup.context(slot, claim))
                 print(f"\n验收 S{sub['id']}（运行 R{claim['run_id']}），目录 {paths['run_dir']}", flush=True)
                 # 单独的进程组：Ctrl-C 只交给这里，再由 _terminate 先请求运行器取消本轮
-                slot.proc = subprocess.Popen(sup.command(slot, claim), cwd=paths["run_dir"],
-                                             stdin=subprocess.DEVNULL, **new_group_kwargs())
+                slot.proc = subprocess.Popen(sup.command(slot, claim), cwd=paths["run_dir"], stdin=subprocess.DEVNULL,
+                                             env={**os.environ, **SAFE_PYTHON_ENV}, **new_group_kwargs())
                 sup.board.set_run_process(claim["run_id"], slot.proc.pid)
                 slot.proc.wait()
             finally:
@@ -635,7 +635,8 @@ def cmd_start(args: argparse.Namespace) -> None:
         runtime.prepare(sup.context(slot))
         if not runtime.sandboxed:
             print(f"注意：{args.name} 以无沙箱方式运行；agent-hub 无法限制文件和网络访问。", flush=True)
-        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, **new_group_kwargs())
+        proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, env={**os.environ, **SAFE_PYTHON_ENV},
+                                **new_group_kwargs())
         try:
             code = proc.wait()
         except KeyboardInterrupt:

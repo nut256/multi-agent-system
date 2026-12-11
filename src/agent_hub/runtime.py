@@ -78,8 +78,28 @@ class AgentRuntime:
                                  "srt": srt_command() or ["srt"], "tmp": str(instance_tmp(ctx.hub, ctx.name))}
         return result
 
+    def environment_note(self, ctx: RunContext) -> str:
+        """本轮的运行环境说明，按实际配置生成，附在提示词后面（#35 F05）：角色提示词只写职责，不写死环境规则。"""
+        if not self.uses_sandbox(ctx.hub):
+            return ("\n\n## 运行环境\n- 这个 agent 没有在 agent-hub 的沙箱里运行。仍然只在你的工作目录里修改文件，"
+                    "不要改项目根目录、.git、.agent-hub，也不要访问和任务无关的网络。")
+        from .permissions import load_policy
+        from .sandbox import build_settings, instance_tmp
+
+        data = build_settings(ctx.hub, ctx.name, ctx.role, ctx.cwd, self.launch, load_policy(ctx.hub))
+        project = str(ctx.hub.parent)
+        writable = [p for p in data["filesystem"]["allowWrite"] if p.startswith(project)]
+        domains = data["network"]["allowedDomains"]
+        lines = ["", "", "## 运行环境（本轮实际配置）", "- 你在 agent-hub 的沙箱里运行，限制对你的所有工具和命令都有效。",
+                 f"- 项目里可写：{'、'.join(writable)}" if writable else "- 项目里没有可写的目录（只读）。",
+                 f"- 临时文件写到：{instance_tmp(ctx.hub, ctx.name)}（环境变量 TMPDIR）",
+                 "- 不可写：项目的其他位置、.git、.agent-hub 和其他 agent 的目录。",
+                 f"- 网络只能访问：{'、'.join(domains)}；其他地址都会被拒绝。" if domains else "- 不能访问任何网络地址。",
+                 "- 本机服务（127.0.0.1）可以正常启动和访问。"]
+        return "\n".join(lines)
+
     def command(self, ctx: RunContext, mcp: dict[str, Any], prompt: str) -> list[str]:
-        spec = self.spec(ctx, mcp, prompt)
+        spec = self.spec(ctx, mcp, prompt + self.environment_note(ctx))
         from .compat import SAFE_PYTHON
 
         return [sys.executable, *SAFE_PYTHON, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec, ensure_ascii=False)]

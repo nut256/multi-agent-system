@@ -228,16 +228,10 @@ def build_server(
             合并的是这个版本确切的提交 SHA。合并成功后任务标记为已合并，依赖它的任务随之解锁。
             有冲突时自动撤销合并，把任务退回执行 agent 处理冲突（不计入打回次数）。
             """
-            with board.merging_task(task_id, submission_id, name) as t:
-                sha = t["submission"]["sha"]
-                result = ws().merge(task_id, t["title"], name, sha=sha)
-                if result["merged"]:
-                    return {"result": result,
-                            "task": board.mark_merged(name, task_id, submission_id, result["merge_sha"])}
-                reason = (f"把 S{submission_id}（{sha or result['branch']}）合并进 {result['main']} 时这些文件有冲突："
-                          f"{', '.join(result['conflicts'])}。请 start_task 开启新的开发轮次，调用 sync_workspace 把 "
-                          f"{result['main']} 同步进任务分支，解决冲突后重新提交验收")
-                return {"result": result, "task": board.return_for_rework(name, task_id, reason)}
+            from .merging import merge_submission
+
+            # Git 合并在数据库事务外执行；合并期间这个任务的相关操作被拒绝，其他任务照常写入（#35 F06）
+            return merge_submission(board, ws(), name, task_id, submission_id)
 
         @tool
         def mark_merged(task_id: int) -> dict[str, Any]:

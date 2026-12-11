@@ -679,3 +679,56 @@ def test_criteria_unclear_does_not_need_output_files(env):
             assert not res.is_error
 
     anyio.run(run)
+
+
+# ----------------------------------------------------------------------
+# reviewer 心跳超时：按验收运行回收（#35 F03）
+# ----------------------------------------------------------------------
+
+def test_stale_reviewer_run_is_abandoned_so_another_reviewer_can_claim(env):
+    root, board, ws, store, clock = env
+    tid = new_task(board)
+    sid = publish(env, tid, "v1\n")
+    first = board.claim_submission("r")
+    board.touch("r2")
+    clock.advance(board.config.heartbeat_timeout_s + 60)
+    board.touch("r2")
+    board.sweep_stale()  # r 心跳超时；记录的进程是本测试进程自己，按“已不在”处理
+    run = board.get_run(first["run_id"])
+    assert run["status"] == "abandoned" and "心跳超时" in run["detail"]
+    assert board.get_submission(sid)["status"] == "queued" and board.get_task(tid)["status"] == "submitted"
+    second = board.claim_submission("r2")
+    assert second is not None and second["submission"]["id"] == sid  # 另一个 reviewer 能领取
+    with pytest.raises(BoardError):
+        board.submit_review_run("r", first["run_id"], first["token"], "pass", pc())  # 旧凭证不能再提交结果
+
+
+def test_stale_reviewer_with_a_live_process_keeps_its_run(env):
+    root, board, ws, store, clock = env
+    tid = new_task(board)
+    sid = publish(env, tid, "v1\n")
+    claim = board.claim_submission("r")
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        board.set_run_process(claim["run_id"], child.pid)  # 进程还在运行
+        clock.advance(board.config.heartbeat_timeout_s + 60)
+        board.sweep_stale()
+        assert board.get_run(claim["run_id"])["status"] == "running"  # 不回收，避免同一个版本被派发两次
+        assert board.get_submission(sid)["status"] == "reviewing"
+        assert board.claim_submission("r2") is None
+        assert any(e["kind"] == "review_kept" for e in board.list_events(limit=20))
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_stale_reviewer_run_of_a_superseded_version_is_not_requeued(env):
+    root, board, ws, store, clock = env
+    tid = new_task(board)
+    s1 = publish(env, tid, "v1\n")
+    claim = board.claim_submission("r")
+    s2 = publish(env, tid, "v2\n")  # 验收期间发布了新版本
+    clock.advance(board.config.heartbeat_timeout_s + 60)
+    board.sweep_stale()
+    assert board.get_run(claim["run_id"])["status"] == "abandoned"
+    assert board.get_submission(s1)["status"] == "superseded" and board.get_submission(s2)["status"] == "queued"

@@ -64,17 +64,24 @@ def test_launch_only_on_new_work(hub):
     sup.tick(1)
     assert sup.slots["orchestrator"].proc is not None
     assert board.list_runtime()["orchestrator"]["state"] == "running"
+    # 正常结束但目标还在待拆分（没有进展）：回收的同时开始续跑，有限续跑 2 轮，然后停下并通知人（#35 F04）
     wait_done(sup, "orchestrator", 2)
     assert calls_for(calls, "orchestrator") == 1
-    assert board.list_runtime()["orchestrator"]["state"] == "idle"
-
-    sup.tick(3)  # 目标还在待拆分，但这一轮已经看过了：不再拉起
+    for now in (3, 4):
+        assert sup.slots["orchestrator"].proc is not None  # 续跑中
+        wait_done(sup, "orchestrator", now)
     assert sup.slots["orchestrator"].proc is None
+    assert board.list_runtime()["orchestrator"]["state"] == "idle"
+    sup.tick(40)
+    assert sup.slots["orchestrator"].proc is None
+    assert calls_for(calls, "orchestrator") == 3
+    assert any("G1 连续 3 轮都没有进展" in m["content"] for m in board.human_messages())
+    assert "没有进展" in board.list_runtime()["orchestrator"]["detail"]
     board.post_message("human", "补充一点需求", recipient="orchestrator")
-    sup.tick(4)  # 有新留言：再拉起
+    sup.tick(50)  # 有新留言：再拉起
     assert sup.slots["orchestrator"].proc is not None
-    wait_done(sup, "orchestrator", 5)
-    assert calls_for(calls, "orchestrator") == 2
+    wait_done(sup, "orchestrator", 51)
+    assert calls_for(calls, "orchestrator") == 4
 
 
 def test_failure_backoff_and_pause(hub, monkeypatch):
@@ -175,7 +182,7 @@ def test_resume_unfinished_then_notify(hub):
         wait_done(sup, "worker", i * 10 + 1)
     # 第 1 轮因为新待办，第 2、3 轮续跑，之后不再拉起并通知人
     assert calls_for(calls, "worker") == 3
-    assert any("连续 3 轮都没做完" in m["content"] for m in board.human_messages())
+    assert any("T1 连续 3 轮都没有进展" in m["content"] for m in board.human_messages())
 
 
 def test_worker_submits_then_reviewer_wakes(hub, monkeypatch):
@@ -246,3 +253,35 @@ def test_no_agents_means_an_idle_supervisor(tmp_path, monkeypatch):
     assert sup.slots == {}
     sup.tick(0)
     sup.board.close()
+
+
+def test_assigned_task_left_unstarted_is_resumed_then_reported(hub):
+    """worker 正常结束却没有开始指派给它的任务：不能当成处理过，有限续跑后通知人（#35 F04）。"""
+    hub_dir, _, calls = hub
+    sup = make(hub, ["worker"], max_resume=1)
+    board = Board(hub_dir / "board.db")
+    g = board.create_goal("x")
+    board.create_task("orchestrator", g["id"], "t", "backend", "", ["ok"], assignee="worker")
+    board.submit_plan(g["id"], "orchestrator")
+    board.approve_plan(g["id"])
+    for i in range(3):
+        sup.tick(i * 10)
+        wait_done(sup, "worker", i * 10 + 1)
+    assert calls_for(calls, "worker") == 2  # 第 1 轮因为新待办，第 2 轮续跑，之后不再拉起
+    assert any("T1 连续 2 轮都没有进展" in m["content"] for m in board.human_messages())
+
+
+def test_waiting_for_a_human_is_not_resumed(hub):
+    """主 agent 已经提交拆分、等人审批：不是它能推进的事，不续跑。"""
+    hub_dir, _, calls = hub
+    sup = make(hub, ["orchestrator"])
+    board = Board(hub_dir / "board.db")
+    g = board.create_goal("x")
+    board.create_task("orchestrator", g["id"], "t", "backend", "", ["ok"], assignee="worker")
+    board.submit_plan(g["id"], "orchestrator")  # 等人审批
+    sup.tick(0)
+    for i in range(3):
+        sup.tick(10 + i)
+        if sup.slots["orchestrator"].proc is not None:
+            wait_done(sup, "orchestrator", 10 + i)
+    assert calls_for(calls, "orchestrator") <= 1  # 最多因为留言或事件看一次，不会反复拉起

@@ -358,6 +358,30 @@ class Workspace:
                     + (f"：{detail}" if detail else "")
                 )
 
+    def merge_in_progress(self) -> bool:
+        """项目根目录是否停在一个没做完的合并上（例如执行合并的进程被中断）。"""
+        return self._git("rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
+
+    def abort_merge(self) -> None:
+        self._git("merge", "--abort", check=False)
+
+    def is_merged(self, sha: str) -> bool:
+        """这个提交是否已经进入主分支。"""
+        if not re.fullmatch(r"[0-9a-fA-F]{4,64}", sha) or not self._commit_exists(sha):
+            return False
+        return self._git("merge-base", "--is-ancestor", sha, f"refs/heads/{self.main_branch()}",
+                         check=False).returncode == 0
+
+    def merge_commit_for(self, sha: str) -> str | None:
+        """主分支上把这个提交合并进来的那个合并提交（最早的一个）；快进进来的返回 None。"""
+        proc = self._git("rev-list", "--merges", "--ancestry-path", "--reverse",
+                         f"{sha}..refs/heads/{self.main_branch()}", check=False)
+        for line in proc.stdout.splitlines():
+            parents = self._git("rev-list", "--parents", "-n", "1", line, check=False).stdout.split()[1:]
+            if any(self._git("merge-base", "--is-ancestor", sha, p, check=False).returncode == 0 for p in parents[1:]):
+                return line.strip()
+        return None
+
     def merge(self, task_id: int, title: str, actor: str, sha: str | None = None) -> dict[str, Any]:
         """把任务合并进主分支并清理工作区。冲突时撤销合并并返回冲突文件。
 

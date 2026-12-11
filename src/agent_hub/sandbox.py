@@ -191,6 +191,9 @@ def _atomic_write(path: Path, text: str) -> None:
 
 # ---------------------------------------------------------------------- 沙箱启动器
 
+CONTROL_LOST_MARK = "# agent-hub: sandbox-control-lost 沙箱控制通道失效，放行的域名无法再同步："
+
+
 def effective(settings: Path, extra_domains: list[str]) -> dict[str, Any]:
     data = json.loads(settings.read_text(encoding="utf-8"))
     domains = data["network"]["allowedDomains"]
@@ -237,28 +240,32 @@ def launch(argv: list[str] | None = None) -> int:
         signal.signal(sig, forward)
 
     def watch() -> None:
-        last = args.settings.stat().st_mtime_ns if args.settings.exists() else 0
+        """不靠修改时间判断：每次都读一遍内容，和已经发给 srt 的配置比较（#35 F02）。
+
+        按修改时间判断时，启动期间（读初始配置之后、监视开始之前）的修改会被当成基线漏掉；
+        有的文件系统（如 sshfs）修改时间精度只有秒，同一秒内的两次修改也会漏掉。文件很小，每次读一遍代价很低。
+        读不到或格式不对（正在写入）时保留已发送的配置，下一次再读。
+        """
         nonlocal current
-        while not stop.wait(0.5):
+        while True:
             try:
-                mtime = args.settings.stat().st_mtime_ns
-                if mtime == last:
-                    continue
-                last = mtime
                 new = effective(args.settings, args.extra_domain)
             except (OSError, ValueError):
-                continue  # 正在写入或暂时读不到：下一次再看
-            if new == current:
-                continue
-            removed = set(current["network"]["allowedDomains"]) - set(new["network"]["allowedDomains"])
-            added = set(new["network"]["allowedDomains"]) - set(current["network"]["allowedDomains"])
-            try:
-                os.write(write_end, (json.dumps(new, ensure_ascii=False) + "\n").encode())
-            except OSError:
-                return  # srt 已退出
-            current = new
-            print(f"# agent-hub: 沙箱放行的域名已更新（新增 {sorted(added) or '无'}，移除 {sorted(removed) or '无'}）",
-                  file=sys.stderr, flush=True)
+                new = None
+            if new is not None and new != current:
+                removed = set(current["network"]["allowedDomains"]) - set(new["network"]["allowedDomains"])
+                added = set(new["network"]["allowedDomains"]) - set(current["network"]["allowedDomains"])
+                try:
+                    os.write(write_end, (json.dumps(new, ensure_ascii=False) + "\n").encode())
+                except OSError as e:
+                    if child.poll() is None:  # srt 还在运行，控制通道却坏了：放行列表无法再同步，写进日志
+                        print(f"{CONTROL_LOST_MARK} {e}", file=sys.stderr, flush=True)
+                    return
+                current = new
+                print(f"# agent-hub: 沙箱放行的域名已更新（新增 {sorted(added) or '无'}，移除 {sorted(removed) or '无'}）",
+                      file=sys.stderr, flush=True)
+            if stop.wait(0.5):
+                return
 
     threading.Thread(target=watch, daemon=True).start()
     try:

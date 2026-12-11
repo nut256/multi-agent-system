@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .compat import pid_alive
 from .models import (
     ACTIVE_SUBMISSION_STATUSES,
     TERMINAL_TASK_STATUSES,
@@ -33,6 +34,14 @@ HUMAN = "human"
 
 class BoardError(Exception):
     """违反规则或参数错误。信息会原样返回给调用方（agent 或人）。"""
+
+
+class MergeBusy(BoardError):
+    """另一个合并正在进行（同一个仓库一次只合并一个）。"""
+
+    def __init__(self, op: dict) -> None:
+        self.op = op
+        super().__init__(f"另一个合并正在进行（M{op['id']}：T{op['task_id']}，{op['actor']}），稍后再试")
 
 
 @dataclass
@@ -169,6 +178,23 @@ CREATE TABLE IF NOT EXISTS review_runs (
     started_at  TEXT NOT NULL,
     finished_at TEXT
 );
+-- 合并操作（#35 F06）：Git 合并在数据库事务外执行，这张表记下正在进行的合并，
+-- 让相关操作（取消、发布、重开开发轮次等）在合并期间被拒绝，并在中断后按 Git 的实际状态恢复。
+CREATE TABLE IF NOT EXISTS merge_ops (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id       INTEGER NOT NULL REFERENCES tasks(id),
+    submission_id INTEGER,
+    sha           TEXT,
+    actor         TEXT NOT NULL,
+    status        TEXT NOT NULL,          -- running / merged / conflict / failed
+    merge_sha     TEXT,
+    detail        TEXT NOT NULL DEFAULT '',
+    owner_pid     INTEGER,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT
+);
+-- 同一个仓库同一时间只有一个合并在进行
+CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_ops_running ON merge_ops(status) WHERE status='running';
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
@@ -329,29 +355,100 @@ class Board:
         要求版本仍匹配，且 worker 没有开放的开发轮次（docs/submission-review-workflow.md 第 6 节）。
         """
         with self._tx():
-            t = self._task_row(task_id)
-            if self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED:
-                raise BoardError(f"G{t['goal_id']} 已取消，不能合并 T{task_id}")
-            if actor is not None:
-                self._check_goal_owner(t["goal_id"], actor)
-            if t["merged"]:
-                raise BoardError(f"T{task_id} 已经合并过了")
-            if t["dev_open"]:
-                raise BoardError(f"T{task_id} 的执行 agent 正在进行新的开发轮次，等它发布新版本并通过验收后再合并")
-            self._require_status(t, {TaskStatus.DONE}, "合并")
-            task = self._task_dict(t)
-            if submission_id is not None:
-                s = self._submission_row(submission_id)
-                if s["task_id"] != task_id:
-                    raise BoardError(f"S{submission_id} 不属于 T{task_id}")
-                if s["status"] != SubmissionStatus.PASSED:
-                    raise BoardError(f"S{submission_id} 当前状态为 {s['status']}，只有通过验收的版本才能合并")
-                if t["latest_submission_id"] != submission_id:
-                    raise BoardError(f"S{submission_id} 不是 T{task_id} 的最新版本（最新：S{t['latest_submission_id']}），不能合并")
-                if s["req_version"] is not None and s["req_version"] != t["req_version"]:
-                    raise BoardError(f"S{submission_id} 是按旧要求（第 {s['req_version']} 版）验收的，任务要求已更新，不能合并")
-                task["submission"] = self._submission_dict(s)
-            yield task
+            self._merge_guard(task_id, "合并")
+            yield self._check_mergeable(task_id, submission_id, actor)
+
+    def _check_mergeable(self, task_id: int, submission_id: int | None, actor: str | None) -> dict[str, Any]:
+        """在已打开的事务里核对任务和版本可以合并；返回任务（带 submission）。"""
+        t = self._task_row(task_id)
+        if self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED:
+            raise BoardError(f"G{t['goal_id']} 已取消，不能合并 T{task_id}")
+        if actor is not None:
+            self._check_goal_owner(t["goal_id"], actor)
+        if t["merged"]:
+            raise BoardError(f"T{task_id} 已经合并过了")
+        if t["dev_open"]:
+            raise BoardError(f"T{task_id} 的执行 agent 正在进行新的开发轮次，等它发布新版本并通过验收后再合并")
+        self._require_status(t, {TaskStatus.DONE}, "合并")
+        task = self._task_dict(t)
+        if submission_id is not None:
+            s = self._submission_row(submission_id)
+            if s["task_id"] != task_id:
+                raise BoardError(f"S{submission_id} 不属于 T{task_id}")
+            if s["status"] != SubmissionStatus.PASSED:
+                raise BoardError(f"S{submission_id} 当前状态为 {s['status']}，只有通过验收的版本才能合并")
+            if t["latest_submission_id"] != submission_id:
+                raise BoardError(f"S{submission_id} 不是 T{task_id} 的最新版本（最新：S{t['latest_submission_id']}），不能合并")
+            if s["req_version"] is not None and s["req_version"] != t["req_version"]:
+                raise BoardError(f"S{submission_id} 是按旧要求（第 {s['req_version']} 版）验收的，任务要求已更新，不能合并")
+            task["submission"] = self._submission_dict(s)
+        return task
+
+    # ------------------------------------------------------------------ 合并操作（#35 F06）
+
+    def _running_merge(self, task_id: int | None = None) -> sqlite3.Row | None:
+        if task_id is None:
+            return self._q1("SELECT * FROM merge_ops WHERE status='running'")
+        return self._q1("SELECT * FROM merge_ops WHERE status='running' AND task_id=?", task_id)
+
+    def _merge_guard(self, task_id: int, what: str) -> None:
+        """合并进行中，任务的取消、发布、重开开发轮次、修改等操作一律拒绝（合并在数据库事务外执行）。"""
+        op = self._running_merge(task_id)
+        if op is not None:
+            raise BoardError(f"T{task_id} 正在合并（M{op['id']}，{op['actor']}），合并结束后再{what}")
+
+    def begin_merge(self, actor: str, task_id: int, submission_id: int) -> dict[str, Any]:
+        """合并的第一步（短事务）：核对可以合并，登记一条进行中的合并操作。之后由调用方在事务外执行 Git。"""
+        with self._tx():
+            task = self._check_mergeable(task_id, submission_id, actor)
+            other = self._running_merge()
+            if other is not None:
+                raise MergeBusy(dict(other))
+            cur = self.conn.execute(
+                "INSERT INTO merge_ops (task_id, submission_id, sha, actor, status, owner_pid, started_at) "
+                "VALUES (?,?,?,?, 'running', ?, ?)",
+                (task_id, submission_id, task["submission"]["sha"], actor, os.getpid(), self._now()))
+            self._log(actor, "merge_started", f"M{cur.lastrowid}：S{submission_id}", goal_id=task["goal_id"], task_id=task_id)
+            return {"op_id": cur.lastrowid, "task": task}
+
+    def finish_merge(self, op_id: int, outcome: str, merge_sha: str | None = None, detail: str = "",
+                     actor: str | None = None) -> dict[str, Any]:
+        """合并的最后一步（短事务）：核对操作仍在进行，记录结果。
+
+        merged：标记已合并（之后才解锁依赖）；conflict：退回执行 agent 处理冲突；failed：任务保持“待合并”，可以重试。
+        """
+        with self._tx():
+            op = self._q1("SELECT * FROM merge_ops WHERE id=?", op_id)
+            if op is None or op["status"] != "running":
+                raise BoardError(f"M{op_id} 不是进行中的合并操作")
+            self.conn.execute("UPDATE merge_ops SET status=?, merge_sha=?, detail=?, finished_at=? WHERE id=?",
+                              (outcome, merge_sha, detail, self._now(), op_id))
+            who = actor or op["actor"]
+            # 登记时已经核对过负责人；收尾时目标可能已被改派，或由系统恢复，不再按负责人拒绝
+            if outcome == "merged":
+                task = self.mark_merged(who, op["task_id"], op["submission_id"], merge_sha, check_owner=False)
+            elif outcome == "conflict":
+                task = self.return_for_rework(who, op["task_id"], detail, check_owner=False)
+            else:
+                t = self._task_row(op["task_id"])
+                self._log(who, "merge_failed", f"M{op_id}：{detail}", goal_id=t["goal_id"], task_id=op["task_id"])
+                task = self.get_task(op["task_id"])
+            return task
+
+    def running_merge_ops(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._q("SELECT * FROM merge_ops WHERE status='running'")]
+
+    def claim_merge_recovery(self, op_id: int, stale_pid: int | None) -> bool:
+        """原子地领取一条中断的合并操作的恢复权：只有它仍在进行、且仍属于那个已经不在的进程时才成功。
+
+        领取后操作仍是“进行中”（属于恢复者），新的合并登记不进来，恢复者检查和修改 Git 时不会和新合并交错；
+        快照已经过期（别人先收尾或先领取了）时返回 False，调用方不能再碰 Git（#37 评审）。
+        """
+        with self._tx():
+            cur = self.conn.execute(
+                "UPDATE merge_ops SET owner_pid=?, detail='恢复中' WHERE id=? AND status='running' AND owner_pid IS ?",
+                (os.getpid(), op_id, stale_pid))
+            return cur.rowcount == 1
 
     def _q(self, sql: str, *params: Any) -> list[sqlite3.Row]:
         return self.conn.execute(sql, params).fetchall()
@@ -682,8 +779,20 @@ class Board:
                 for t in self._q("SELECT id, goal_id FROM tasks WHERE assignee=? AND status=?", name, TaskStatus.IN_PROGRESS):
                     self._set_task(t["id"], status=TaskStatus.ASSIGNED, assignee=None)
                     self._log("system", "task_reclaimed", f"{name} 离线，任务退回类型池等待重新指派", goal_id=t["goal_id"], task_id=t["id"])
+                # 验收按运行回收（#35 F03）：只改任务状态会让提交和验收运行一直占着“验收中”，别的 reviewer 领不到。
+                # 心跳超时不等于进程已退出：记录的进程还活着时不回收，避免同一个版本被派发两次。
+                for run in self._q("SELECT * FROM review_runs WHERE reviewer=? AND status='running'", name):
+                    alive = sorted(pid for pid in {run["owner_pid"], run["process_pid"]}
+                                   if pid and pid != os.getpid() and pid_alive(pid))
+                    if alive:
+                        self._log("system", "review_kept", f"{name} 心跳超时，但 R{run['id']} 的进程（pid {alive}）仍在运行，暂不回收",
+                                  task_id=run["task_id"])
+                        continue
+                    self._abandon_run(run, f"{name} 心跳超时，运行的进程已不在", "system")
                 for t in self._q("SELECT id, goal_id FROM tasks WHERE reviewer=? AND status=?", name, TaskStatus.REVIEWING):
-                    self._set_task(t["id"], status=TaskStatus.SUBMITTED, reviewer=None)
+                    if self._q1("SELECT 1 FROM review_runs WHERE reviewer=? AND task_id=? AND status='running'", name, t["id"]):
+                        continue  # 进程还在的验收运行：保留
+                    self._set_task(t["id"], status=TaskStatus.SUBMITTED, reviewer=None)  # 没有运行记录的旧版验收
                     self._log("system", "review_reclaimed", f"{name} 离线，验收退回队列", goal_id=t["goal_id"], task_id=t["id"])
         return stale
 
@@ -901,6 +1010,8 @@ class Board:
     def cancel_goal(self, goal_id: int, actor: str = HUMAN) -> dict[str, Any]:
         with self._tx():
             self._goal_row(goal_id)
+            for t in self._q("SELECT id FROM tasks WHERE goal_id=?", goal_id):
+                self._merge_guard(t["id"], "取消目标")
             for t in self._q("SELECT id FROM tasks WHERE goal_id=? AND status NOT IN (?,?)", goal_id, TaskStatus.DONE, TaskStatus.CANCELLED):
                 self._set_task(t["id"], status=TaskStatus.CANCELLED, dev_open=0)
             for t in self._q("SELECT id FROM tasks WHERE goal_id=?", goal_id):
@@ -967,6 +1078,7 @@ class Board:
     ) -> dict[str, Any]:
         with self._tx():
             t = self._task_row(task_id)
+            self._merge_guard(task_id, "修改")
             self._require_status(t, _EDITABLE_STATUSES, "修改")
             self._check_goal_owner(t["goal_id"], actor)
             new = self._task_dict(t)
@@ -1003,6 +1115,7 @@ class Board:
         """指派给具体 agent；assignee 为 None 表示放回该类型的任务池，由同类型空闲 agent 领取。"""
         with self._tx():
             t = self._task_row(task_id)
+            self._merge_guard(task_id, "指派")
             self._require_status(t, _EDITABLE_STATUSES, "重新指派")
             self._check_goal_owner(t["goal_id"], actor)
             self._validate_task_fields(
@@ -1017,6 +1130,7 @@ class Board:
         """处理升级：修改任务或改派之后，把 escalated 的任务重新放回执行队列。"""
         with self._tx():
             t = self._task_row(task_id)
+            self._merge_guard(task_id, "重新激活")
             self._require_status(t, {TaskStatus.ESCALATED}, "重新激活")
             self._check_goal_owner(t["goal_id"], actor)
             if reset_rejects:
@@ -1027,6 +1141,7 @@ class Board:
     def cancel_task(self, actor: str, task_id: int, reason: str = "") -> dict[str, Any]:
         with self._tx():
             t = self._task_row(task_id)
+            self._merge_guard(task_id, "取消")
             self._require_status(t, set(TaskStatus) - TERMINAL_TASK_STATUSES, "取消")
             self._check_goal_owner(t["goal_id"], actor)
             self._set_task(task_id, status=TaskStatus.CANCELLED, dev_open=0)
@@ -1053,12 +1168,14 @@ class Board:
             raise BoardError(f"T{task_id} 不是你正在执行的任务（状态：{t['status']}，执行：{t['assignee'] or '无'}），请先 start_task")
         return self._task_dict(t)
 
-    def return_for_rework(self, actor: str, task_id: int, reason: str) -> dict[str, Any]:
+    def return_for_rework(self, actor: str, task_id: int, reason: str, check_owner: bool = True) -> dict[str, Any]:
         """验收通过但合并时发生冲突：退回执行 agent 解决冲突，不计入打回次数。"""
         with self._tx():
             t = self._task_row(task_id)
+            self._merge_guard(task_id, "退回")
             self._require_status(t, {TaskStatus.DONE}, "退回处理冲突")
-            self._check_goal_owner(t["goal_id"], actor)
+            if check_owner:
+                self._check_goal_owner(t["goal_id"], actor)
             if t["merged"]:
                 raise BoardError(f"T{task_id} 已经合并，不能退回")
             self._set_task(task_id, status=TaskStatus.REJECTED, reviewer=None, dev_open=0)
@@ -1067,9 +1184,9 @@ class Board:
         return self.get_task(task_id)
 
     def mark_merged(self, actor: str, task_id: int, submission_id: int | None = None,
-                    merge_sha: str | None = None) -> dict[str, Any]:
+                    merge_sha: str | None = None, check_owner: bool = True) -> dict[str, Any]:
         """标记已合并。记录实际合并的提交和合并提交 SHA，之后才解锁依赖。"""
-        with self.merging_task(task_id, submission_id, actor):
+        with self.merging_task(task_id, submission_id, actor if check_owner else None):
             t = self._task_row(task_id)
             sid = submission_id if submission_id is not None else t["latest_submission_id"]
             self._set_task(task_id, merged=1, merged_submission_id=sid, merged_sha=merge_sha)
@@ -1165,6 +1282,7 @@ class Board:
         with self._tx():
             a = self._agent_row(actor)
             t = self._task_row(task_id)
+            self._merge_guard(task_id, "开始新的开发轮次")
             if t["status"] == TaskStatus.BLOCKED:
                 raise BoardError(f"T{task_id} 的依赖还没完成，暂时不能开始")
             if t["status"] == TaskStatus.IN_PROGRESS and t["dev_open"] and t["assignee"] == actor:
@@ -1366,25 +1484,30 @@ class Board:
             r = self._run_row(run_id)
             if r["status"] != "running":
                 return self._run_dict(r)
-            self.conn.execute("UPDATE review_runs SET status='abandoned', detail=?, finished_at=? WHERE id=?",
-                              (reason, self._now(), run_id))
-            s = self._submission_row(r["submission_id"])
-            t = self._task_row(s["task_id"])
-            if s["status"] == SubmissionStatus.REVIEWING and s["reviewer"] == r["reviewer"]:
-                cancelled = (t["status"] == TaskStatus.CANCELLED
-                             or self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED)
-                if cancelled:
-                    new = SubmissionStatus.CANCELLED
-                elif s["superseded_by"] is not None:
-                    new = SubmissionStatus.SUPERSEDED
-                else:
-                    new = SubmissionStatus.QUEUED
-                self._set_submission(s["id"], status=new, reviewer=None)
-                if t["latest_submission_id"] == s["id"] and t["status"] == TaskStatus.REVIEWING:
-                    self._set_task(t["id"], status=TaskStatus.SUBMITTED, reviewer=None)
-                self._log(actor, "review_abandoned", f"R{run_id}（S{s['id']} → {new}）：{reason}",
-                          goal_id=t["goal_id"], task_id=t["id"])
+            self._abandon_run(r, reason, actor)
         return self.get_run(run_id)
+
+    def _abandon_run(self, r: sqlite3.Row, reason: str, actor: str) -> None:
+        """在已打开的事务里撤销一次验收运行（abandon_run 和离线回收共用）。"""
+        run_id = r["id"]
+        self.conn.execute("UPDATE review_runs SET status='abandoned', detail=?, finished_at=? WHERE id=?",
+                          (reason, self._now(), run_id))
+        s = self._submission_row(r["submission_id"])
+        t = self._task_row(s["task_id"])
+        if s["status"] == SubmissionStatus.REVIEWING and s["reviewer"] == r["reviewer"]:
+            cancelled = (t["status"] == TaskStatus.CANCELLED
+                         or self._goal_row(t["goal_id"])["status"] == GoalStatus.CANCELLED)
+            if cancelled:
+                new = SubmissionStatus.CANCELLED
+            elif s["superseded_by"] is not None:
+                new = SubmissionStatus.SUPERSEDED
+            else:
+                new = SubmissionStatus.QUEUED
+            self._set_submission(s["id"], status=new, reviewer=None)
+            if t["latest_submission_id"] == s["id"] and t["status"] == TaskStatus.REVIEWING:
+                self._set_task(t["id"], status=TaskStatus.SUBMITTED, reviewer=None)
+            self._log(actor, "review_abandoned", f"R{run_id}（S{s['id']} → {new}）：{reason}",
+                      goal_id=t["goal_id"], task_id=t["id"])
 
     # ------------------------------------------------------------------ 验收：提交结果
 
@@ -1611,32 +1734,38 @@ class Board:
         """只读地查看 agent 的待办，不标记已读、不更新心跳。供守护进程判断是否需要拉起 agent。
 
         keys：每个待办事项的指纹（事项或其状态变化时指纹随之变化），用来判断“有没有新的事”。
-        unfinished：agent 自己做到一半的任务（执行中 / 验收中），一轮结束后还剩着说明没做完。
+        unfinished：一轮正常结束后还摆在这个 agent 面前、只能由它推进的事项（如 "T3"、"G2"）。
+        守护进程据此有限续跑：进程正常退出不等于待办已经处理（#35 F04）。等人决定的事项（待审批、待确认交付）
+        不在这里，不会反复拉起。
         """
         a = self._agent_row(name)
         box, _ = self._work_items(a)
         msgs = self._new_messages_for(a, mark_read=False)
         role = Role(a["role"])
         keys: list[str] = [f"msg:{m['id']}" for m in msgs]
-        unfinished: list[int] = []
+        unfinished: list[str] = []
         if role == Role.WORKER:
             for t in box["my_tasks"]:
                 keys.append(f"task:{t['id']}:{t['status']}:{t['reject_count']}")
-                if t["status"] == TaskStatus.IN_PROGRESS:
-                    unfinished.append(t["id"])
+                # 做到一半的，以及明确指派给它、它还没开始的（指派后或被打回后）；类型池里的任务可能留给别的 worker
+                if t["status"] == TaskStatus.IN_PROGRESS or (
+                        t["assignee"] == name and t["status"] in (TaskStatus.ASSIGNED, TaskStatus.REJECTED)):
+                    unfinished.append(f"T{t['id']}")
         elif role == Role.REVIEWER:
             # 按提交 ID 判断（docs/submission-review-workflow.md 第 8 节）；守护进程实际按领取派发
             for sub in box["review_queue"]:
                 keys.append(f"submission:{sub['id']}:{sub['status']}")
                 if sub["status"] == SubmissionStatus.REVIEWING:
-                    unfinished.append(sub["task_id"])
+                    unfinished.append(f"T{sub['task_id']}")
         else:
             keys += [f"plan:{g['id']}:{g['status']}:{g['updated_at']}" for g in box["goals_needing_plan"]]
             keys += [f"escalated:{t['id']}:{t['updated_at']}" for t in box["escalated_tasks"]]
             keys += [f"merge:{t['id']}:{t['updated_at']}" for t in box["done_unmerged"]]
             keys += [f"assign:{t['id']}:{t['assignee']}:{t['updated_at']}" for t in box["needs_assignment"]]
-            unfinished = [t["id"] for t in box["done_unmerged"]]
-        return {"agent": name, "role": role.value, "keys": sorted(keys), "unfinished": unfinished}
+            # 都只能由主 agent 推进：拆分目标、处理升级、合并、指派
+            unfinished = ([f"G{g['id']}" for g in box["goals_needing_plan"]]
+                          + [f"T{t['id']}" for t in box["escalated_tasks"] + box["done_unmerged"] + box["needs_assignment"]])
+        return {"agent": name, "role": role.value, "keys": sorted(keys), "unfinished": list(dict.fromkeys(unfinished))}
 
     def _work_items(self, a: sqlite3.Row) -> tuple[dict[str, Any], bool]:
         name = a["name"]

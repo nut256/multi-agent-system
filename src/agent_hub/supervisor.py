@@ -433,18 +433,19 @@ class Supervisor:
             self._launch(slot, keys, reason, now)
             return
         if peek["unfinished"]:
+            ids = ", ".join(peek["unfinished"])
             if slot.resume_count < self.config.max_resume:
                 slot.resume_count += 1
-                ids = ", ".join(f"T{i}" for i in peek["unfinished"])
-                self._launch(slot, keys, f"{ids} 还没做完，续跑第 {slot.resume_count} 轮", now)
+                self._launch(slot, keys, f"{ids} 还没有处理完，续跑第 {slot.resume_count} 轮", now)
                 return
             if not slot.stall_notified:
                 slot.stall_notified = True
-                ids = ", ".join(f"T{i}" for i in peek["unfinished"])
                 self._notify_human(
-                    f"{slot.name} 手上的 {ids} 连续 {self.config.max_resume + 1} 轮都没做完，守护进程不再自动续跑。"
+                    f"{slot.name} 手上的 {ids} 连续 {self.config.max_resume + 1} 轮都没有进展，守护进程不再自动续跑。"
                     f"请查看日志 {slot.log_path}；有新的待办或留言时会再拉起它。"
                 )
+            self.board.set_runtime(slot.name, state="idle", detail=f"{ids} 连续几轮没有进展，等待新的待办或人处理")
+            return
         self.board.set_runtime(slot.name, state="idle", detail="等待新的工作")
 
     def run_forever(self) -> None:
@@ -458,7 +459,10 @@ class Supervisor:
                 raise BoardError(f"已经有守护进程在运行（pid {pid}）。用 agent-hub down 停止它")
         reviewers = [slot.name for slot in self.slots.values() if slot.role == Role.REVIEWER]
         restored = recover_review_runs(self.board, self.hub_dir, reviewers)
-        print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行。")
+        from .merging import recover as recover_merges
+
+        merges = recover_merges(self.board, self.ws)
+        print(f"启动自查完成：恢复 {len(restored)} 个中断的验收运行" + (f"，收尾 {len(merges)} 个中断的合并" if merges else "") + "。")
         bare = self.unsandboxed()
         if bare:
             warning = (f"注意：{', '.join(bare)} 以无沙箱方式运行（接入时已明确同意）。agent-hub 无法限制它们能写哪些文件、"

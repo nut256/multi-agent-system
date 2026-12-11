@@ -107,7 +107,8 @@ def test_generic_start_executes_foreground_turn(generic_project, monkeypatch):
     monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     cli.main(["start", "worker", "--prompt", "foreground test"])
     record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
-    assert record["prompt"] == "foreground test" and record["meta"] == {}
+    assert record["prompt"].startswith("foreground test") and record["meta"] == {}
+    assert "## 运行环境" in record["prompt"] and "没有在 agent-hub 的沙箱里运行" in record["prompt"]  # 按本轮实际配置说明
     assert "--mode" in record["mcp"][0]["args"]
     assert not (generic_project / "claude").exists()
 

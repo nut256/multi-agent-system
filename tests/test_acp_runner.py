@@ -293,4 +293,6 @@ def test_supervisor_waits_for_login_without_counting_failures(hub, monkeypatch):
     monkeypatch.delenv("FAKE_ACP_AUTH_MIDTURN")  # 登录后：自动继续
     sup.tick(5000)
     wait_done(sup, "orchestrator", 5001)
-    assert board.list_runtime()["orchestrator"]["state"] == "idle" and not slot.auth_notified
+    # 登录后这一轮正常完成；目标还在待拆分，所以会接着续跑（#35 F04），但不再是“等待登录”
+    assert board.list_runtime()["orchestrator"]["state"] in ("idle", "running") and not slot.auth_notified
+    assert slot.failures == 0

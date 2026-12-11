@@ -429,3 +429,58 @@ def test_real_sandbox_enforces_write_boundaries_and_relays_mcp(project, tmp_path
         assert writes[str(targets[key])] != "ok", (key, writes)
         assert not targets[key].exists()
     assert "my_tasks" in record["mcp_call"], record["mcp_call"]  # 经 srt 的代理连到沙箱外的 MCP 服务
+
+
+def test_environment_note_follows_the_actual_configuration(project):
+    """提示词里的运行环境按本轮实际配置生成（#35 F05）：放行的域名、可写目录、无沙箱。"""
+    from agent_hub.runtime import AgentRuntime
+
+    hub = project / ".agent-hub"
+    launch = {"agent": "x", "command": ["x"], "sandbox": True, "allowed_domains": []}
+    rt = AgentRuntime(launch)
+    worker = rt.environment_note(rt.context(hub, "dev", Role.WORKER, worker_root(project, "dev")))
+    assert "不能访问任何网络地址" in worker and str(worker_root(project, "dev")) in worker
+    assert "每条 Bash 命令" not in worker and "子 shell" not in worker  # 旧的按命令沙箱规则不再出现
+    launch["allowed_domains"] = ["api.example.com"]
+    (hub / "policy.json").write_text(json.dumps({"network_allowed_domains": ["pypi.org"]}), encoding="utf-8")
+    lead = rt.environment_note(rt.context(hub, "lead", Role.ORCHESTRATOR, project))
+    assert "api.example.com、pypi.org" in lead and "项目里没有可写的目录" in lead
+    bare = AgentRuntime({**launch, "sandbox": False}).environment_note(rt.context(hub, "dev", Role.WORKER, project))
+    assert "没有在 agent-hub 的沙箱里运行" in bare
+
+
+def test_role_prompts_no_longer_carry_old_sandbox_rules():
+    from agent_hub.prompts import role_instructions
+
+    for role in ("orchestrator", "worker", "reviewer"):
+        text = role_instructions(role, "x")
+        assert "每条 Bash 命令有独立的网络空间" not in text and "被权限规则拒绝" not in text, role
+        assert "没有编辑文件的工具" not in text and "**不能联网**" not in text, role
+
+
+@POSIX
+def test_launcher_does_not_miss_a_change_with_an_unchanged_mtime(project, tmp_path):
+    """修改没有改变修改时间时（启动窗口内的修改被当成基线、或 sshfs 上同一秒内的修改）也要同步（#35 F02）。"""
+    hub = project / ".agent-hub"
+    launch = claude_launch()
+    settings = write_settings(hub, "lead", Role.ORCHESTRATOR, project, launch)
+    proc = subprocess.Popen([sys.executable, "-P", "-m", "agent_hub.sandbox", "--settings", str(settings),
+                             "--extra-domain", "127.0.0.1:9", "--srt", os.environ["AGENT_HUB_SRT"], "--tmp", str(tmp_path),
+                             "--", sys.executable, "-c", "import time; time.sleep(6)"])
+    log = tmp_path / "srt.jsonl"
+    for _ in range(100):
+        if jsonl(log):
+            break
+        time.sleep(0.05)
+    time.sleep(1)  # 监视已经开始
+    before = settings.stat()
+    launch["allowed_domains"] = ["late.example.com"]
+    refresh_network(hub, "lead", launch)
+    os.utime(settings, ns=(before.st_atime_ns, before.st_mtime_ns))  # 内容变了，修改时间没变
+    for _ in range(60):
+        updates = [e["update"] for e in jsonl(log) if "update" in e]
+        if updates:
+            break
+        time.sleep(0.1)
+    assert updates and updates[-1]["network"]["allowedDomains"] == ["late.example.com", "127.0.0.1:9"]
+    assert proc.wait(timeout=30) == 0

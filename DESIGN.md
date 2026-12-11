@@ -2,6 +2,8 @@
 
 提交和验收按[提交队列和固定版本验收方案](docs/submission-review-workflow.md)运行（见第 8.6 节）。
 
+后续运行可靠性、模块职责和分阶段验收见[运行可靠性与架构改进方案](docs/runtime-architecture-improvement-plan.md)（提案，尚未实施）。
+
 ## 1. 目标
 
 做一个**通用的多 agent 协作层**：任何支持 MCP 的 agent（Claude Code、Codex、自写 agent 等）接入后即可参与协作，无需按某个框架改写 agent。

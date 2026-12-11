@@ -857,6 +857,38 @@ class Board:
             self._log(actor, "agent_types_changed", f"{name}: {', '.join(types)}")
         return self.get_agent(name)
 
+    def remove_agent(self, name: str, actor: str = HUMAN) -> dict[str, Any]:
+        """移除一个 agent（#30 第 5 步，agent 管理页）。正在进行的工作（执行中、已提交、验收中）不能中途丢下，
+        有这些工作时拒绝；还没开始的工作退回：指派给它的任务回到类型池，它负责的目标交给通用主 agent。
+        历史记录（事件、提交、用量）保留。返回退回了哪些任务和目标。"""
+        busy_status = (TaskStatus.IN_PROGRESS, TaskStatus.SUBMITTED, TaskStatus.REVIEWING)
+        with self._tx():
+            self._agent_row(name)
+            busy = self._q(f"SELECT id FROM tasks WHERE (assignee=? OR reviewer=?) AND status IN "
+                           f"({','.join('?' * len(busy_status))})", name, name, *busy_status)
+            runs = self._q("SELECT task_id FROM review_runs WHERE reviewer=? AND status='running'", name)
+            ids = sorted({r["id"] for r in busy} | {r["task_id"] for r in runs})
+            if ids:
+                raise BoardError(f"{name} 手上还有进行中的工作（{', '.join(f'T{i}' for i in ids)}），"
+                                 "等它完成，或先取消这些任务再移除")
+            released = []
+            terminal = tuple(TERMINAL_TASK_STATUSES)
+            for t in self._q(f"SELECT id, goal_id, status FROM tasks WHERE assignee=? AND status NOT IN "
+                             f"({','.join('?' * len(terminal))})", name, *terminal):
+                self._set_task(t["id"], assignee=None, **({"status": TaskStatus.ASSIGNED}
+                                                           if t["status"] == TaskStatus.REJECTED else {}))
+                self._log(actor, "task_reclaimed", f"{name} 被移除，任务退回类型池", goal_id=t["goal_id"], task_id=t["id"])
+                released.append(t["id"])
+            goals = [g["id"] for g in self._q("SELECT id FROM goals WHERE owner=? AND status NOT IN (?, ?)",
+                                              name, GoalStatus.ACCEPTED, GoalStatus.CANCELLED)]
+            for gid in goals:
+                self.conn.execute("UPDATE goals SET owner=NULL WHERE id=?", (gid,))
+                self._log(actor, "goal_assigned", f"{name} 被移除，目标交给通用主 agent", goal_id=gid)
+            self.conn.execute("DELETE FROM agents WHERE name=?", (name,))
+            self.conn.execute("DELETE FROM agent_runtime WHERE name=?", (name,))
+            self._log(actor, "agent_removed", name)
+        return {"name": name, "released_tasks": released, "released_goals": goals}
+
     def type_warnings(self, type_: str) -> list[str]:
         return self._type_warnings(type_)
 

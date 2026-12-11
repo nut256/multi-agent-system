@@ -43,7 +43,7 @@ agent 的沙箱只在 Linux、macOS 和 WSL2 上可用。`up` 只检查本次选
 2. 在 WSL 里安装 git、Python、沙箱依赖（bubblewrap、socat、ripgrep；用 apt 时会要求输入 WSL 用户的密码）、Node.js 和沙箱 srt，以及 agent-hub（`~/.venvs/agent-hub`），最后运行 `agent-hub doctor` 检查环境。不安装任何 agent。
 3. 在桌面创建快捷方式：**agent-hub**（启动上次的项目）、**agent-hub（选择项目）**、**停止 agent-hub**。
 
-装好后，在 WSL 里安装并登录你要用的 agent，再到项目里接入（见“快速开始”第 2 步）。
+装好后，在 WSL 里安装你要用的 agent。第一次双击 agent-hub 打开看板时会进入引导界面：检查环境、选择本机的 agent 并安排角色、放行模型服务、登录，全程不需要命令行（见下文“引导配置和 agent 管理”）。
 
 **使用**：双击桌面上的 agent-hub，第一次会让你选择项目文件夹（必须是 git 仓库）。它会在 WSL2 里启动守护进程和看板（单独的窗口，关闭窗口或双击“停止 agent-hub”即可停止），看板就绪后自动打开浏览器。同一个项目已经在运行时直接打开看板；端口被别的项目占用时自动换一个。
 
@@ -67,7 +67,9 @@ agent-hub init
 
 **2. 接入 agent，安排角色**
 
-先看本机有哪些可接入的 agent、是否已登录：
+最简单的方式是引导：运行 `agent-hub up --web` 打开看板，还没有接入 agent 时会进入引导界面，一步步选择 agent、安排角色、放行域名、登录；没有浏览器的环境用 `agent-hub setup`，步骤相同（见“引导配置和 agent 管理”）。
+
+也可以直接用命令。先看本机有哪些可接入的 agent、是否已登录：
 
 ```bash
 agent-hub agents scan --check
@@ -297,6 +299,22 @@ agent-hub network dev remove api.anthropic.com
 - 执行 agent 能写自己工作区里 worktree 的 `.git` 指针文件。agent-hub 每次在工作区执行 git 前都会按主仓库的登记信息核对它：内容被改就恢复（结果里会返回 `repaired_gitfiles`），被换成目录或符号链接就拒绝执行
 - 已知问题：Claude Code 的登录令牌过期时，在沙箱里没能自动刷新（在沙箱外运行一次 `claude` 刷新后恢复）；#30 第 4 步（登录）会处理
 
+## 引导配置和 agent 管理
+
+项目还没有接入 agent 时，打开看板（`agent-hub up --web`，或在 Windows 上双击 agent-hub）会直接进入引导界面：
+
+1. **环境检查**：`doctor` 的结果，缺什么给出安装说明（Python、Git、沙箱依赖等，不包括任何特定 agent）。
+2. **选择 agent，安排角色**：列出本机扫描到的 agent（是否已安装、能否在沙箱里运行，可以实际启动检查）；按角色接入实例：主 agent（可以有多个，各自分管一些分类）、执行 agent（任务类型）、验收 agent。同一种 agent 可以开多个实例，不同角色可以用不同的 agent；清单里没有的 agent 填 ACP 启动命令。
+3. **放行域名**：agent 在沙箱里只能连接放行的域名。点选建议的域名或自己填，增删立即同步给运行中的 agent。
+4. **登录**：逐个检查登录状态，用 agent 自己给出的方式登录，或把 API key 存进系统钥匙串（只经过本机的请求，不写进配置文件、日志，也不返回给页面）。
+5. **完成**：守护进程没有在运行时在后台启动它（启动失败会说明原因，日志在 `.agent-hub/logs/daemon.log`）。
+
+之后随时可以点看板顶栏的 **Agent 管理**：增删实例、修改任务类型和分管分类、改放行域名、重新登录。守护进程会**自动跟上**这里的增删，不用重启（`agent-hub up` 不指定名字时托管全部实例并跟随配置；指定了名字的只托管那几个）。
+
+移除实例时，它正在进行的工作（执行中、已提交、验收中）要先完成或取消；还没开始的任务退回类型池，它负责的目标交给通用主 agent，历史记录保留。命令行：`agent-hub remove-agent <名字>`。
+
+`agent-hub setup` 在终端里走同样的步骤（还没初始化的目录会先初始化），后端和看板共用同一套函数。用命令行接入过 agent 的项目不会再进入引导。
+
 ## 网页看板
 
 上面的审批、看进度、留言，也可以在网页上完成：
@@ -314,6 +332,7 @@ agent-hub web
 - **中间**：目标详情和任务看板（草稿 / 排队 / 执行中 / 验收 / 需处理 / 完成），可以批准或打回拆分、确认交付、重新打开、取消。
 - **任务详情**：点任务卡片打开，能看到要求、逐条验收标准的结果、每次提交的说明和产出、验收证据和留言，也可以在这里留言或取消任务。
 - **右栏**：agent 状态（空闲 / 忙碌 / 离线，可以修改执行 agent 的任务类型）、给你的留言、实时事件流。
+- **Agent 管理**（顶栏）：增删 agent、改角色和任务类型、放行域名、登录（见“引导配置和 agent 管理”）。
 
 页面每 2 秒自动同步一次，不用手动刷新。
 
@@ -340,6 +359,8 @@ agent-hub web
 | `agent-hub usage [--by agent/task/account] [--days N] [--runs]` | 用量和费用，以及各账号的额度窗口 |
 | `agent-hub events [-f]` | 事件流水 |
 | `agent-hub add-agent be-2 --role worker --types backend --agent <ID>` | 接入一个 agent 实例并指定角色；必须用 `--agent` 或 `--command` 指定用哪个 agent（没有默认值） |
+| `agent-hub remove-agent be-2` | 移除一个实例（进行中的工作要先完成或取消；运行中的守护进程自动停止托管） |
+| `agent-hub setup` | 引导配置：环境检查、选择 agent 和角色、放行域名、登录（和看板的引导界面相同） |
 
 ## 接入 agent
 
@@ -423,6 +444,7 @@ src/agent_hub/
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
   merging.py     按固定版本合并：短事务登记和收尾，Git 合并在事务外执行，中断后恢复
   auth.py        登录：登录状态、agent 自己的登录方式、终端登录、API key 存进系统钥匙串
+  onboarding.py  引导配置和 agent 管理：接入、移除、放行域名、API key、环境检查（看板和 setup 共用）
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式
   compat.py      平台差异：进程存活检查、进程组、结束进程树、WSL 检测

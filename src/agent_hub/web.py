@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .board import HUMAN, Board, BoardError
 from .models import GoalStatus, TaskStatus
+from .onboarding import SetupError, setup_state
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -60,8 +61,11 @@ class Dashboard:
     """看板的业务逻辑：把黑板数据整理成页面需要的形状。所有黑板访问都串行化。"""
 
     def __init__(self, board: Board) -> None:
+        from pathlib import Path
+
         self.board = board
         self.lock = threading.Lock()
+        self.hub = Path(board.path).resolve().parent
 
     def _task_warnings(self, t: dict[str, Any]) -> list[str]:
         if t["assignee"] or t["status"] not in (TaskStatus.DRAFT, TaskStatus.BLOCKED, TaskStatus.ASSIGNED):
@@ -93,6 +97,7 @@ class Dashboard:
             "last_event_id": b.last_event_id(),
             "db_path": b.path,
             "usage": {"by_agent": {r["key"]: r for r in b.usage_summary("agent")}, "quotas": b.list_quotas()},
+            "setup": setup_state(self.hub),
         }
 
     def usage(self, q: dict[str, list[str]]) -> dict[str, Any]:
@@ -152,17 +157,19 @@ def build_routes(d: Dashboard) -> list[Route]:
                               goal_id=opt_int(body, "goal_id"), recipient=recipient)
 
     def login_runtime(name: str):
-        from pathlib import Path
-
         from .acp_agents import LaunchMissing, read_launch
-        from .models import Role
         from .runtime import AgentRuntime
 
-        hub = Path(b.path).resolve().parent
+        from .onboarding import configured_agents
+
+        hub = d.hub
+        roles = dict(configured_agents(hub))  # 只读配置文件，不用共享的黑板连接：登录检查不占看板的锁
+        if name not in roles:
+            raise ApiError(HTTPStatus.NOT_FOUND, f"agent 不存在：{name}")
         try:
-            role = Role(b.get_agent(name)["role"])
+            role = roles[name]
             runtime = AgentRuntime(read_launch(hub, name))
-        except (LaunchMissing, BoardError) as e:
+        except LaunchMissing as e:
             raise ApiError(HTTPStatus.NOT_FOUND, str(e)) from None
         return runtime, runtime.context(hub, name, role, hub.parent, probe=True), hub
 
@@ -209,6 +216,109 @@ def build_routes(d: Dashboard) -> list[Route]:
             raise ApiError(HTTPStatus.BAD_REQUEST, "owner 和 category 必须是字符串")
         return b.reassign_goal(gid, HUMAN, owner=owner, category=category, reason=text(body, "message", False))
 
+    # ---------------------------------------------------------------- 引导界面和 agent 管理（#30 第 5 步）
+
+    def unlocked(fn: Callable[..., Any]) -> Callable[..., Any]:
+        fn.unlocked = True  # type: ignore[attr-defined]
+        return fn
+
+    def flag(q: dict[str, list[str]], key: str) -> bool:
+        return (q.get(key) or ["0"])[0] in ("1", "true", "yes")
+
+    def str_list(body: dict[str, Any], key: str) -> list[str] | None:
+        v = body.get(key)
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return [v]
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是字符串列表")
+        return v
+
+    @unlocked
+    def setup_info(q: dict[str, list[str]]) -> dict[str, Any]:
+        from .onboarding import instances
+
+        return {**setup_state(d.hub), "instances": instances(d.hub)}
+
+    @unlocked
+    def environment(q: dict[str, list[str]]) -> dict[str, Any]:
+        from .onboarding import environment_checks
+
+        from .onboarding import configured_agents
+
+        # 还没有接入时也检查沙箱依赖：新接入的实例默认在沙箱里运行
+        sandbox = True if not configured_agents(d.hub) else None
+        return environment_checks(d.hub.parent, check_login=flag(q, "login"), sandbox=sandbox)
+
+    @unlocked
+    def candidates(q: dict[str, list[str]]) -> dict[str, Any]:
+        from .onboarding import scan_candidates
+
+        return scan_candidates(d.hub, include_all=flag(q, "all"), check=flag(q, "check"), refresh=flag(q, "refresh"))
+
+    @unlocked
+    def add_agent(body: dict[str, Any]) -> dict[str, Any]:
+        from .onboarding import add_agent as add, default_name, mark_setup_started
+
+        mark_setup_started(d.hub)
+
+        role = text(body, "role")
+        name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) else ""
+        command = body.get("command")
+        if command is not None and not isinstance(command, (str, list)):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "command 必须是字符串或字符串列表")
+        types = body.get("types")
+        if types is not None and not isinstance(types, (str, list)):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "types 必须是字符串或字符串列表")
+        agent_id = body.get("agent_id") or None
+        if agent_id is not None and not isinstance(agent_id, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "agent_id 必须是字符串")
+        try:
+            name = name or default_name(d.hub, role)
+        except (KeyError, ValueError):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"没有这个角色：{role}") from None
+        launch = add(d.hub, name, role, agent_id=agent_id, command=command or None, types=types,
+                     description=text(body, "description", False), no_sandbox=body.get("no_sandbox") is True,
+                     domains=str_list(body, "domains"))
+        return {"name": name, "launch": {k: launch.get(k) for k in ("agent", "name", "via", "sandbox", "allowed_domains")}}
+
+    @unlocked
+    def remove_agent(body: dict[str, Any], name: str) -> dict[str, Any]:
+        from .onboarding import remove_agent as remove
+
+        return remove(d.hub, name)
+
+    @unlocked
+    def network(body: dict[str, Any], name: str) -> dict[str, Any]:
+        from .onboarding import set_domains
+
+        return set_domains(d.hub, name, allowed=str_list(body, "allowed"), add=str_list(body, "add"),
+                           remove=str_list(body, "remove"))
+
+    @unlocked
+    def api_key(body: dict[str, Any], name: str) -> dict[str, Any]:
+        """API key 存进系统钥匙串：值只经过这个本机请求，不写进黑板、日志或配置文件，也不返回给页面。"""
+        from .onboarding import set_api_key
+
+        value = body.get("value")
+        if not isinstance(value, str) or not value.strip():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "请填写 API key")
+        launch = set_api_key(d.hub, name, text(body, "env"), value.strip())
+        return {"secret_env": launch.get("secret_env", [])}
+
+    @unlocked
+    def remove_api_key(body: dict[str, Any], name: str) -> dict[str, Any]:
+        from .onboarding import remove_api_key as remove
+
+        return {"removed": remove(d.hub, name, text(body, "env"))}
+
+    @unlocked
+    def finish(body: dict[str, Any]) -> dict[str, Any]:
+        from .onboarding import finish_setup
+
+        return finish_setup(d.hub, start=body.get("start_daemon", True) is not False)
+
     def r(method: str, pattern: str, fn: Callable[..., Any]) -> Route:
         return method, re.compile(f"^{pattern}$"), fn
 
@@ -230,8 +340,17 @@ def build_routes(d: Dashboard) -> list[Route]:
         r("POST", r"/api/tasks/(\d+)/cancel", lambda body, tid: b.cancel_task(HUMAN, int(tid), text(body, "message", False))),
         r("POST", "/api/messages", post_message),
         r("POST", r"/api/agents/([\w.\-]+)/types", lambda body, name: set_types(name, body)),
-        r("GET", r"/api/agents/([\w.\-]+)/login", lambda q, name: login_status(name)),
-        r("POST", r"/api/agents/([\w.\-]+)/login", lambda body, name: login(name, body)),
+        r("GET", r"/api/agents/([\w.\-]+)/login", unlocked(lambda q, name: login_status(name))),
+        r("POST", r"/api/agents/([\w.\-]+)/login", unlocked(lambda body, name: login(name, body))),
+        r("GET", "/api/setup", setup_info),
+        r("GET", "/api/setup/environment", environment),
+        r("GET", "/api/setup/candidates", candidates),
+        r("POST", "/api/setup/finish", finish),
+        r("POST", "/api/agents", add_agent),
+        r("POST", r"/api/agents/([\w.\-]+)/remove", remove_agent),
+        r("POST", r"/api/agents/([\w.\-]+)/network", network),
+        r("POST", r"/api/agents/([\w.\-]+)/api-key", api_key),
+        r("POST", r"/api/agents/([\w.\-]+)/api-key/remove", remove_api_key),
     ]
 
 
@@ -281,8 +400,11 @@ def make_handler(dashboard: Dashboard, allowed_hosts: set[str] | None) -> type[B
                         arg: Any = self._read_json()
                     else:
                         arg = parse_qs(url.query)
-                    with dashboard.lock:
+                    if getattr(fn, "unlocked", False):  # 只读写配置文件、自己开黑板连接的慢操作，不阻塞看板其他请求
                         result = fn(arg, *match.groups())
+                    else:
+                        with dashboard.lock:
+                            result = fn(arg, *match.groups())
                     self._json(HTTPStatus.OK, result)
                     return
                 if any(p.match(url.path) for _, p, _ in routes):
@@ -290,7 +412,7 @@ def make_handler(dashboard: Dashboard, allowed_hosts: set[str] | None) -> type[B
                 raise ApiError(HTTPStatus.NOT_FOUND, "资源不存在")
             except ApiError as e:
                 self._json(e.status, {"error": str(e)})
-            except BoardError as e:
+            except (BoardError, SetupError) as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
             except Exception as e:  # noqa: BLE001 - 看板不能因为单个请求崩掉
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"服务器内部错误：{type(e).__name__}"})

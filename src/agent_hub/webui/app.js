@@ -25,7 +25,7 @@ const EVENT_ZH = {
   task_returned: "因合并冲突退回任务",
   submission_superseded: "版本被替代", submission_cancelled: "取消了待验收版本", submission_failed: "版本发布失败",
   submission_reviewed: "完成版本验收", review_abandoned: "撤销验收领取", task_review_passed: "最新版本通过",
-  agent_registered: "接入", agent_online: "上线", agent_offline: "离线", agent_types_changed: "修改了任务类型",
+  agent_registered: "接入", agent_removed: "移除了 agent", agent_online: "上线", agent_offline: "离线", agent_types_changed: "修改了任务类型",
   message: "留言",
 };
 const COLUMNS = [
@@ -540,7 +540,8 @@ function renderAgents() {
   const list = clear($("agent-list"));
   const agents = state.overview.agents;
   if (!agents.length) {
-    list.append(h("li", { class: "muted-text" }, "还没有 agent 接入。用 agent-hub agents scan --check 查看本机的 agent，再用 agent-hub add-agent 接入。"));
+    list.append(h("li", { class: "muted-text" }, "还没有 agent 接入。",
+      h("button", { class: "btn-link", type: "button", onclick: () => openSetup("wizard") }, "开始配置")));
     return;
   }
   for (const a of agents) {
@@ -828,10 +829,398 @@ function closeTask() {
   writeHash();
 }
 
+// ------------------------------------------------------------------ 引导界面和 agent 管理（#30 第 5 步）
+
+const SETUP_STEPS = ["环境检查", "选择 agent 和角色", "放行域名", "登录", "完成"];
+const CHECK_MARK = { true: "✓", false: "✗", null: "!" };
+const ROLE_HINT = {
+  orchestrator: "把目标拆成任务、分派和协调；可以有多个，各自分管一些分类",
+  worker: "按任务类型领取并完成任务；同一种 agent 可以开多个实例",
+  reviewer: "按验收标准检查提交，决定通过或打回",
+};
+
+const setup = {
+  mode: null, // "wizard" | "manage"
+  step: 0,
+  info: null, // /api/setup
+  env: null,
+  candidates: null,
+  login: {}, // 名字 -> 登录状态（null 表示检查中）
+  dismissed: false,
+  busy: false,
+};
+
+async function openSetup(mode, step = 0) {
+  setup.mode = mode;
+  setup.step = step;
+  $("layout").hidden = true;
+  $("setup").hidden = false;
+  $("manage-btn").hidden = true;
+  await loadSetup();
+}
+
+function closeSetup() {
+  setup.mode = null;
+  setup.dismissed = true;
+  $("setup").hidden = true;
+  $("layout").hidden = false;
+  $("manage-btn").hidden = false;
+  refreshAll().catch(() => {});
+}
+
+async function loadSetup() {
+  try { setup.info = await api("/api/setup"); } catch (e) { toast(e.message, true); }
+  renderSetup();
+}
+
+function goStep(i) {
+  setup.step = Math.max(0, Math.min(i, SETUP_STEPS.length - 1));
+  renderSetup();
+}
+
+function renderSetup() {
+  const root = clear($("setup"));
+  const wizard = setup.mode === "wizard";
+  const steps = wizard ? SETUP_STEPS : SETUP_STEPS.slice(0, 4);
+  root.append(h("div", { class: "setup-head" },
+    h("div", {},
+      h("h1", {}, wizard ? "欢迎使用 agent-hub" : "Agent 管理"),
+      h("p", { class: "muted-text" }, wizard
+        ? "先把要协作的 agent 配置好：检查环境，选择本机的 agent 并安排角色，放行它们的模型服务，再登录。随时可以在“Agent 管理”里修改。"
+        : "增删 agent、修改角色和任务类型、放行域名、重新登录。运行中的守护进程会自动跟上这里的修改。")),
+    wizard ? h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: closeSetup }, "稍后再配置")
+           : h("button", { class: "btn", type: "button", onclick: closeSetup }, "返回看板")));
+  root.append(h("ol", { class: "stepper" }, ...steps.map((name, i) =>
+    h("li", { class: i === setup.step ? "current" : (wizard && i < setup.step ? "done" : "") },
+      h("button", { type: "button", class: "btn-link", disabled: wizard && i > setup.step, onclick: () => goStep(i) },
+        h("span", { class: "num" }, String(i + 1)), name)))));
+  const body = h("div", { class: "setup-body" });
+  root.append(body);
+  [stepEnvironment, stepAgents, stepDomains, stepLogin, stepFinish][setup.step](body);
+  if (wizard && setup.step < 4) {
+    const canNext = setup.step !== 1 || (setup.info && setup.info.instances.length > 0);
+    root.append(h("div", { class: "setup-nav" },
+      setup.step > 0 ? h("button", { class: "btn", type: "button", onclick: () => goStep(setup.step - 1) }, "上一步") : h("span"),
+      h("button", { class: "btn btn-primary", type: "button", disabled: !canNext, onclick: () => goStep(setup.step + 1) },
+        setup.step === 1 && !canNext ? "先接入至少一个 agent" : "下一步")));
+  }
+}
+
+// 第 1 步：环境检查（doctor 的结果）
+function stepEnvironment(body) {
+  body.append(h("div", { class: "section-head" }, h("h2", {}, "环境检查"),
+    h("button", { class: "btn btn-sm", type: "button", onclick: () => { setup.env = null; renderSetup(); } }, "重新检查")));
+  if (!setup.env) {
+    body.append(h("p", { class: "muted-text" }, "检查中…"));
+    api("/api/setup/environment").then((r) => { setup.env = r; renderSetup(); }).catch((e) => toast(e.message, true));
+    return;
+  }
+  // 引导时只看环境本身；“agent”“登录”两行是给命令行的提示，后面几步会处理
+  const checks = setup.env.checks.filter((c) => setup.mode === "manage" ? c.what !== "agent" : !c.agent && !["agent", "登录"].includes(c.what));
+  body.append(h("ul", { class: "check-list" }, ...checks.map((c) =>
+    h("li", { class: `check ok-${c.ok}` }, h("span", { class: "mark" }, CHECK_MARK[c.ok]),
+      h("div", {}, h("b", {}, c.what), c.detail ? h("div", { class: "detail" }, ...inlineCode(c.detail)) : null)))));
+  if (setup.env.problems.length) {
+    body.append(h("p", { class: "banner-text warn" }, `有 ${setup.env.problems.length} 项需要处理（标 ✗ 的）。处理后点“重新检查”；也可以先继续配置。`));
+  } else {
+    body.append(h("p", { class: "banner-text good" }, "环境没有问题。"));
+  }
+}
+
+// 第 2 步：选择 agent 并安排角色
+function stepAgents(body) {
+  const info = setup.info || { instances: [] };
+  body.append(h("div", { class: "section-head" }, h("h2", {}, "已接入的实例")));
+  if (!info.instances.length) body.append(h("p", { class: "muted-text" }, "还没有接入。从下面选择本机的 agent，按角色接入。"));
+  const missing = (info.missing_roles || []);
+  if (info.instances.length && missing.length) {
+    body.append(h("p", { class: "banner-text warn" }, `还没有${missing.map((r) => ROLE_ZH[r]).join("、")}：没有它，相关的工作不会有人处理。`));
+  }
+  body.append(h("ul", { class: "instance-list" }, ...info.instances.map(instanceRow)));
+  body.append(addAgentForm());
+  body.append(candidateList());
+}
+
+function instanceRow(a) {
+  const typesLabel = a.role === "worker" ? "任务类型" : "分管分类";
+  return h("li", { class: "instance" },
+    h("div", { class: "body" },
+      h("div", { class: "name" }, a.name, h("span", { class: "role" }, ROLE_ZH[a.role] || a.role),
+        a.agent_name ? h("span", { class: "tag" }, a.agent_name) : null,
+        a.sandbox === false ? h("span", { class: "tag warn" }, "无沙箱") : null),
+      a.role !== "reviewer" ? h("div", { class: "line" }, `${typesLabel}：`,
+        ...(a.types.length ? a.types.map((t) => h("span", { class: "tag" }, t)) : [h("span", { class: "tag" }, "通用")]),
+        h("button", { class: "btn-link", type: "button", onclick: () => editTypes(a).then(loadSetup) }, "修改")) : null,
+      (a.problems || []).length ? h("div", { class: "line bad-text" }, `无法启动：${a.problems.join("；")}`) : null,
+      a.problem ? h("div", { class: "line bad-text" }, a.problem) : null),
+    h("button", { class: "btn btn-danger btn-sm", type: "button", onclick: () => removeInstance(a) }, "移除"));
+}
+
+async function removeInstance(a) {
+  if (!(await confirmBox(`移除 ${a.name}`, "还没开始的任务退回类型池，它负责的目标交给通用主 agent；进行中的工作要先完成或取消。历史记录保留。", "移除", true))) return;
+  try {
+    const r = await api(`/api/agents/${encodeURIComponent(a.name)}/remove`, {});
+    toast(`已移除 ${a.name}` + (r.released_tasks.length ? `，退回 ${r.released_tasks.length} 个任务` : ""));
+  } catch (e) { toast(e.message, true); }
+  await loadSetup();
+}
+
+function addAgentForm() {
+  const runnable = (setup.candidates ? setup.candidates.agents : []).filter((c) => c.runnable);
+  const role = h("select", { id: "add-role" }, ...Object.entries(ROLE_ZH).map(([v, l]) => h("option", { value: v }, l)));
+  const missing = (setup.info && setup.info.missing_roles) || [];
+  if (missing.length) role.value = missing[0]; // 默认先补上还缺的角色
+  const agent = h("select", { id: "add-agent" },
+    ...runnable.map((c) => h("option", { value: c.id }, `${c.name}（${c.status}）`)),
+    h("option", { value: "" }, "自定义 ACP 启动命令…"));
+  const name = h("input", { id: "add-name", type: "text", placeholder: "留空自动命名（lead、dev、qa…）", autocomplete: "off" });
+  const types = h("input", { id: "add-types", type: "text", placeholder: "例如 backend,frontend", autocomplete: "off" });
+  const command = h("input", { id: "add-command", type: "text", placeholder: "例如 my-agent --acp", autocomplete: "off" });
+  const noSandbox = h("input", { id: "add-nosandbox", type: "checkbox" });
+  const typesField = h("div", { class: "field" }, h("label", { for: "add-types" }, "任务类型（必填）"), types);
+  const commandField = h("div", { class: "field" }, h("label", { for: "add-command" }, "ACP 启动命令"), command);
+  const sandboxField = h("label", { class: "check-inline" }, noSandbox,
+    "这个 agent 不能在沙箱里运行；我确认无沙箱运行（agent-hub 无法限制它能写哪些文件、能否联网）");
+  const roleHint = h("div", { class: "hint" });
+  const sync = () => {
+    const r = role.value;
+    typesField.hidden = r === "reviewer";
+    typesField.querySelector("label").textContent = r === "worker" ? "任务类型（必填，逗号分隔）" : "分管的分类（可不填，表示通用主 agent）";
+    roleHint.textContent = ROLE_HINT[r];
+    const c = runnable.find((x) => x.id === agent.value);
+    commandField.hidden = agent.value !== "";
+    sandboxField.hidden = !(c && !c.sandboxed);
+  };
+  role.onchange = sync;
+  agent.onchange = sync;
+  const submit = h("button", { class: "btn btn-primary", type: "submit" }, "接入");
+  const form = h("form", { class: "add-form card-box" },
+    h("h3", {}, "接入一个实例"),
+    h("div", { class: "grid2" },
+      h("div", { class: "field" }, h("label", { for: "add-role" }, "角色"), role, roleHint),
+      h("div", { class: "field" }, h("label", { for: "add-agent" }, "用哪个 agent"), agent),
+      h("div", { class: "field" }, h("label", { for: "add-name" }, "实例名字"), name),
+      typesField),
+    commandField, sandboxField,
+    h("div", { class: "actions" }, submit));
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    submit.disabled = true;
+    try {
+      const r = await api("/api/agents", {
+        role: role.value, name: name.value.trim(), agent_id: agent.value || null,
+        command: agent.value ? null : command.value.trim(), types: types.value,
+        no_sandbox: noSandbox.checked && !sandboxField.hidden,
+      });
+      toast(`已接入 ${r.name}`);
+      setup.candidates = null;
+      await loadSetup();
+    } catch (err) { toast(err.message, true); submit.disabled = false; }
+  };
+  sync();
+  return form;
+}
+
+function candidateList() {
+  const box = h("div", { class: "card-box" });
+  box.append(h("div", { class: "section-head" }, h("h3", {}, "本机的 agent"),
+    h("div", { class: "actions" },
+      h("button", { class: "btn btn-sm", type: "button", onclick: () => loadCandidates(false) }, "重新扫描"),
+      h("button", { class: "btn btn-sm", type: "button", title: "实际启动每个 agent 握手并新建一个会话（不发送任务）",
+                    onclick: () => loadCandidates(true) }, "检查能否启动"))));
+  if (!setup.candidates) {
+    box.append(h("p", { class: "muted-text" }, "扫描中…"));
+    loadCandidates(false);
+    return box;
+  }
+  const list = setup.candidates.agents;
+  if (!list.length) {
+    box.append(h("p", { class: "muted-text" }, "本机没有发现支持 ACP 的 agent。安装一个后点“重新扫描”，或在上面用自定义启动命令接入。"));
+    return box;
+  }
+  box.append(h("ul", { class: "candidate-list" }, ...list.map((c) => h("li", { class: "candidate" },
+    h("div", { class: "name" }, c.name, h("span", { class: "muted-text" }, ` ${c.id} v${c.version}`)),
+    h("div", { class: "line" },
+      h("span", { class: c.installed ? "tag good" : "tag" }, c.status),
+      c.sandboxed ? h("span", { class: "tag" }, "可在沙箱里运行") : h("span", { class: "tag warn" }, "不能在沙箱里运行"),
+      c.connected.length ? h("span", { class: "tag" }, `已接入：${c.connected.join("、")}`) : null),
+    c.runnable ? h("div", { class: "detail" }, `启动方式：${c.via}`) : h("div", { class: "detail bad-text" }, `无法启动：${c.problem}`),
+    c.check ? h("div", { class: "detail" }, `检查结果：${c.check}`) : null))));
+  return box;
+}
+
+async function loadCandidates(check) {
+  if (check) toast("正在逐个启动 agent 检查，可能要一会儿…");
+  try {
+    setup.candidates = await api(`/api/setup/candidates${check ? "?check=1" : ""}`);
+  } catch (e) {
+    toast(e.message, true);
+    setup.candidates = { agents: [] };
+  }
+  if (setup.mode && setup.step === 1) renderSetup();
+}
+
+// 第 3 步：放行模型服务的域名
+function stepDomains(body) {
+  const list = (setup.info ? setup.info.instances : []).filter((a) => a.agent);
+  body.append(h("p", { class: "muted-text" },
+    "agent 在 agent-hub 的沙箱里运行，只能连接放行的域名。放行它要用的模型服务；之后增删会立即同步给运行中的 agent。"));
+  if (!list.length) { body.append(h("p", { class: "muted-text" }, "还没有接入 agent。")); return; }
+  for (const a of list) {
+    const box = h("div", { class: "card-box" }, h("h3", {}, a.name, h("span", { class: "role" }, a.agent_name || "")));
+    if (!a.sandbox) {
+      box.append(h("p", { class: "muted-text" }, "无沙箱运行，放行列表不起作用。"));
+      body.append(box);
+      continue;
+    }
+    const allowed = a.allowed_domains;
+    box.append(h("div", { class: "line" }, "已放行：",
+      ...(allowed.length ? allowed.map((d) => h("span", { class: "chip" }, d,
+        h("button", { class: "chip-x", type: "button", title: `移除 ${d}`, onclick: () => changeDomains(a.name, { remove: [d] }) }, "×")))
+        : [h("span", { class: "bad-text" }, "无（连不上模型服务）")])));
+    const rest = a.suggested_domains.filter((d) => !allowed.includes(d));
+    if (rest.length) {
+      box.append(h("div", { class: "line" }, "建议：",
+        ...rest.map((d) => h("button", { class: "chip chip-add", type: "button", onclick: () => changeDomains(a.name, { add: [d] }) }, `＋ ${d}`)),
+        rest.length > 1 ? h("button", { class: "btn-link", type: "button", onclick: () => changeDomains(a.name, { add: rest }) }, "全部放行") : null));
+    }
+    const input = h("input", { type: "text", placeholder: "其他域名，例如 api.example.com", autocomplete: "off" });
+    const form = h("form", { class: "inline-form" }, input, h("button", { class: "btn btn-sm", type: "submit" }, "放行"));
+    form.onsubmit = (e) => { e.preventDefault(); if (input.value.trim()) changeDomains(a.name, { add: [input.value.trim()] }); };
+    box.append(form);
+    body.append(box);
+  }
+}
+
+async function changeDomains(name, change) {
+  try {
+    const r = await api(`/api/agents/${encodeURIComponent(name)}/network`, change);
+    toast(r.synced ? "已更新，已同步给运行中的会话" : "已更新");
+  } catch (e) { toast(e.message, true); }
+  await loadSetup();
+}
+
+// 第 4 步：登录
+function stepLogin(body) {
+  const list = (setup.info ? setup.info.instances : []).filter((a) => a.agent);
+  body.append(h("div", { class: "section-head" },
+    h("p", { class: "muted-text" }, "按每个 agent 自己给出的方式登录；也可以把 API key 存进系统钥匙串（不会写进配置文件或日志）。"),
+    h("button", { class: "btn btn-sm", type: "button", onclick: () => { setup.login = {}; renderSetup(); } }, "全部重新检查")));
+  if (!list.length) { body.append(h("p", { class: "muted-text" }, "还没有接入 agent。")); return; }
+  for (const a of list) body.append(loginBox(a));
+}
+
+function checkLogin(name) {
+  setup.login[name] = null;
+  api(`/api/agents/${encodeURIComponent(name)}/login`)
+    .then((st) => { setup.login[name] = st; })
+    .catch((e) => { setup.login[name] = { state: "unknown", error: e.message, methods: [] }; })
+    .finally(() => { if (setup.mode && setup.step === 3) renderSetup(); });
+}
+
+function loginBox(a) {
+  const box = h("div", { class: "card-box" });
+  if (!(a.name in setup.login)) checkLogin(a.name);
+  const st = setup.login[a.name];
+  const ok = st && ["authenticated", "not_required"].includes(st.state);
+  box.append(h("div", { class: "section-head" },
+    h("h3", {}, a.name, h("span", { class: "role" }, a.agent_name || ""),
+      st ? h("span", { class: ok ? "tag good" : (st.state === "unauthenticated" ? "tag bad" : "tag warn") },
+        (LOGIN_STATE_ZH[st.state] || st.state) + (st.accounts && st.accounts.length ? `（${st.accounts.join("、")}）` : ""))
+         : h("span", { class: "tag" }, "检查中…")),
+    h("button", { class: "btn btn-sm", type: "button", disabled: !st, onclick: () => { checkLogin(a.name); renderSetup(); } }, "重新检查")));
+  if (!st) return box;
+  if (st.error) box.append(h("p", { class: "detail bad-text" }, `检查失败：${st.error}`));
+  if (st.missing_secrets && st.missing_secrets.length) {
+    box.append(h("p", { class: "detail bad-text" }, `系统钥匙串里还没有：${st.missing_secrets.join("、")}`));
+  }
+  if (st.methods.length) {
+    box.append(h("div", { class: "line" }, ok ? "换个方式登录：" : "登录方式：",
+      ...st.methods.map((m) => h("button", { class: ok ? "btn btn-sm" : "btn btn-primary btn-sm", type: "button", title: m.description || "",
+                                             onclick: () => startLogin(a.name, m) }, m.name))));
+  } else if (!ok) {
+    box.append(h("p", { class: "muted-text" }, "它没有给出登录方式：按它自己的说明登录，或在下面填 API key。"));
+  }
+  box.append(apiKeyForm(a, st));
+  return box;
+}
+
+async function startLogin(name, m) {
+  try {
+    const r = await api(`/api/agents/${encodeURIComponent(name)}/login`, { method_id: m.id });
+    if (r.type === "agent") toast(`已交给 ${name} 处理登录（可能会打开浏览器）。完成后点“重新检查”`);
+    else if (r.opened) toast(`已在${r.opened}里打开登录命令。完成后点“重新检查”`);
+    else await confirmBox("请在终端里运行登录命令", `这台机器上打不开新的终端窗口。请在运行 agent-hub 的机器上执行：${r.command}`, "知道了");
+  } catch (e) { toast(e.message, true); }
+}
+
+function apiKeyForm(a, st) {
+  const env = h("input", { type: "text", placeholder: "环境变量名，例如 ANTHROPIC_API_KEY", autocomplete: "off",
+                           value: (st.missing_secrets && st.missing_secrets[0]) || "" });
+  const value = h("input", { type: "password", placeholder: "API key", autocomplete: "new-password" });
+  const saved = a.secret_env || [];
+  const form = h("form", { class: "inline-form" }, env, value, h("button", { class: "btn btn-sm", type: "submit" }, "存进钥匙串"));
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!env.value.trim() || !value.value) { toast("请填写变量名和 API key", true); return; }
+    try {
+      await api(`/api/agents/${encodeURIComponent(a.name)}/api-key`, { env: env.value.trim(), value: value.value });
+      value.value = "";
+      toast(`已把 ${env.value.trim()} 存进系统钥匙串`);
+      checkLogin(a.name);
+      await loadSetup();
+    } catch (err) { toast(err.message, true); }
+  };
+  return h("details", { class: "key-box", open: !!(st.missing_secrets && st.missing_secrets.length) },
+    h("summary", {}, "使用 API key", saved.length ? `（已保存：${saved.join("、")}）` : ""),
+    form,
+    saved.length ? h("div", { class: "line" }, ...saved.map((n) => h("button", { class: "btn-link", type: "button",
+      onclick: async () => {
+        if (!(await confirmBox(`删除 ${n}`, `从系统钥匙串删除 ${n}，${a.name} 之后不再使用它。`, "删除", true))) return;
+        try { await api(`/api/agents/${encodeURIComponent(a.name)}/api-key/remove`, { env: n }); toast(`已删除 ${n}`); } catch (err) { toast(err.message, true); }
+        checkLogin(a.name);
+        await loadSetup();
+      } }, `删除 ${n}`))) : null);
+}
+
+// 第 5 步：完成
+function stepFinish(body) {
+  const info = setup.info || { instances: [], missing_roles: [] };
+  const notLogged = info.instances.filter((a) => setup.login[a.name] && !["authenticated", "not_required"].includes(setup.login[a.name].state));
+  body.append(h("h2", {}, "准备就绪"));
+  body.append(h("ul", { class: "check-list" },
+    ...info.instances.map((a) => h("li", { class: "check" }, h("span", { class: "mark" }, "•"),
+      h("div", {}, h("b", {}, a.name), ` ${ROLE_ZH[a.role]} · ${a.agent_name || ""}` +
+        (a.types.length ? ` · ${a.types.join("、")}` : "") +
+        (a.sandbox ? ` · 放行 ${a.allowed_domains.length} 个域名` : " · 无沙箱"))))));
+  if (info.missing_roles.length) body.append(h("p", { class: "banner-text warn" }, `还没有${info.missing_roles.map((r) => ROLE_ZH[r]).join("、")}，相关的工作不会有人处理。`));
+  const noDomains = info.instances.filter((a) => a.sandbox && !a.allowed_domains.length);
+  if (noDomains.length) body.append(h("p", { class: "banner-text warn" }, `${noDomains.map((a) => a.name).join("、")} 没有放行任何域名，在沙箱里连不上模型服务。`,
+    h("button", { class: "btn-link", type: "button", onclick: () => goStep(2) }, "去放行")));
+  if (notLogged.length) body.append(h("p", { class: "banner-text warn" }, `${notLogged.map((a) => a.name).join("、")} 还没有登录：它们的工作会停在“等待登录”，登录后自动继续。`));
+  const btn = h("button", { class: "btn btn-primary", type: "button" }, info.daemon ? "完成" : "完成并启动守护进程");
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      const r = await api("/api/setup/finish", {});
+      if (r.error) {
+        await confirmBox("配置已保存，但守护进程没有启动", `${r.error}。处理后在终端运行 agent-hub up（日志：${r.log}）。`, "知道了");
+      } else {
+        toast(r.started ? `守护进程已在后台启动（pid ${r.daemon}）` : "配置完成，运行中的守护进程会自动托管新接入的 agent");
+      }
+      closeSetup();
+    } catch (e) { toast(e.message, true); btn.disabled = false; }
+  };
+  body.append(h("div", { class: "setup-nav" },
+    h("button", { class: "btn", type: "button", onclick: () => goStep(3) }, "上一步"), btn));
+}
+
 // ------------------------------------------------------------------ 加载与同步
 
 async function loadOverview() {
   state.overview = await api("/api/overview");
+  const st = state.overview.setup;
+  if (st && !st.done && !setup.mode && !setup.dismissed) openSetup("wizard");
   renderAttention();
   renderGoalList();
   renderAgents();
@@ -889,6 +1278,7 @@ async function poll() {
 
 async function init() {
   $("new-goal-btn").onclick = newGoal;
+  $("manage-btn").onclick = () => openSetup("manage", 1);
   $("mark-read-btn").onclick = () => act("/api/inbox/read", {}, "已全部标为已读");
   $("drawer-backdrop").onclick = closeTask;
   document.addEventListener("keydown", (e) => {

@@ -196,21 +196,70 @@ class Supervisor:
         self.clock = clock
         self.migrated = migrate_legacy_launches(self.hub_dir)
         self.board = Board(self.hub_dir / "board.db", BoardConfig.from_env())
-        names = names or configured_names(self.hub_dir)  # 还没有接入 agent 时为空：守护进程空转，等接入后再重启
+        # 没有指定名字时托管全部实例，并跟随配置变化：引导界面或 agent 管理页接入、移除的实例自动增减（#30 第 5 步）
+        self.follow_config = not names
+        names = names or configured_names(self.hub_dir)
         self.slots: dict[str, Slot] = {}
         for name in names:
             if not (self.hub_dir / "mcp" / f"{name}.json").exists():
                 raise BoardError(f"没有名为 {name} 的 agent")
-            role, types, desc, cfg = read_agent_config(self.hub_dir, name)
-            self.board.register_agent(name, role, types, desc)  # 还没启动过的 agent 也能被查询待办
-            try:
-                launch = read_launch(self.hub_dir, name)
-            except LaunchMissing as e:
-                raise BoardError(str(e)) from None
-            self.slots[name] = Slot(name, role, cfg, launch=launch)
+            self.slots[name] = self._make_slot(name)
         self.ws = Workspace(self.root)
         self.store = SubmissionStore(self.hub_dir)
         self._stop = threading.Event()
+
+    def _make_slot(self, name: str) -> Slot:
+        role, types, desc, cfg = read_agent_config(self.hub_dir, name)
+        self.board.register_agent(name, role, types, desc)  # 还没启动过的 agent 也能被查询待办
+        try:
+            launch = read_launch(self.hub_dir, name)
+        except LaunchMissing as e:
+            raise BoardError(str(e)) from None
+        return Slot(name, role, cfg, launch=launch)
+
+    def sync_slots(self) -> tuple[list[str], list[str]]:
+        """跟随配置增减托管的实例。返回（新托管的，停止托管的）。"""
+        if not self.follow_config:
+            return [], []
+        current = set(configured_names(self.hub_dir))
+        added, removed = [], []
+        for name in sorted(current - set(self.slots)):
+            try:
+                # 接入时先在黑板上登记、再写配置文件；黑板上没有的是正在移除的实例，不要重新登记
+                self.board.get_agent(name)
+                slot = self._make_slot(name)
+            except (OSError, ValueError, KeyError, BoardError):
+                continue  # 配置还没写完：下一次再试
+            self.slots[name] = slot
+            added.append(name)
+            problems = self.runtime(slot).problems(self.hub_dir)
+            if self.runtime(slot).needs_platform_sandbox(self.hub_dir):
+                from .compat import platform_problems
+
+                problem, _ = platform_problems(self.root)
+                problems += [problem] if problem else []
+            if problems:
+                slot.paused = True
+                self.board.set_runtime(name, state="failed", pid=None, run_count=0, failures=0,
+                                       detail=f"无法启动：{'；'.join(problems)}")
+                self._notify_human(f"新接入的 {name} 无法启动：{'；'.join(problems)}。处理后重新接入，或重启守护进程。")
+            else:
+                self.board.set_runtime(name, state="idle", pid=None, run_count=0, failures=0, detail="已托管，等待工作")
+        for name in sorted(set(self.slots) - current):
+            self._drop_slot(self.slots[name])
+            removed.append(name)
+        return added, removed
+
+    def _drop_slot(self, slot: Slot) -> None:
+        """实例被移除：停止它正在运行的一轮，不再托管。"""
+        self._terminate(slot)
+        slot.proc = None
+        if slot.run is not None:
+            try:
+                self._close_run(slot, -1, False, "实例已被移除")
+            except BoardError:
+                pass
+        self.slots.pop(slot.name, None)
 
     # ------------------------------------------------------------------ 拉起与回收
 
@@ -430,8 +479,15 @@ class Supervisor:
     def tick(self, now: float | None = None) -> None:
         """检查一遍所有 agent：回收结束的进程，按需拉起新的一轮。"""
         now = self.clock() if now is None else now
-        for slot in self.slots.values():
-            self.board.touch(slot.name)  # 被托管期间保持在线，避免空闲时被判离线、收回任务
+        self.sync_slots()
+        for slot in list(self.slots.values()):
+            try:
+                self.board.touch(slot.name)  # 被托管期间保持在线，避免空闲时被判离线、收回任务
+            except BoardError:
+                if self.follow_config:  # 刚在黑板上移除、配置文件还没删
+                    self._drop_slot(slot)
+                    continue
+                raise
             if slot.proc is not None:
                 code = slot.proc.poll()
                 if code is None:

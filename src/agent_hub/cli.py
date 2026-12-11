@@ -6,16 +6,15 @@ import argparse
 import json
 import os
 import shlex
-import shutil
+import shutil  # noqa: F401 — 测试通过 cli.shutil 替换 which
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .acp_agents import (Candidate, LaunchMissing, describe, find, load_registry, migrate_legacy_launches,
-                         read_launch, scan, split_command, write_launch)
-from .adapters import adapter_for
+from .acp_agents import LaunchMissing, describe, load_registry, migrate_legacy_launches, read_launch, scan
+from .onboarding import configured_agents, write_agent_files, write_mcp_config  # noqa: F401 — 测试和旧代码从这里引用
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .compat import platform_problems, safe_python_env
 from .models import GoalStatus, Role
@@ -49,19 +48,6 @@ def find_db(explicit: str | None) -> Path:
 
 def zh(status: str) -> str:
     return f"{STATUS_ZH.get(status, status)}({status})"
-
-
-def write_mcp_config(hub_dir: Path, name: str, role: Role, types: list[str], description: str = "") -> Path:
-    args = ["-P", "-m", "agent_hub.server", "--db", str((hub_dir / DB_NAME).resolve()), "--name", name, "--role", role.value]
-    if types:
-        args += ["--types", ",".join(types)]
-    if description:
-        args += ["--description", description]
-    cfg = {"mcpServers": {"agent-hub": {"command": sys.executable, "args": args}}}
-    path = hub_dir / "mcp" / f"{name}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return path
 
 
 def print_task_line(t: dict[str, Any]) -> None:
@@ -123,49 +109,6 @@ def print_task_detail(t: dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------------- 命令
 
-def write_agent_files(hub: Path, name: str, role: Role, types: list[str], description: str,
-                      candidate: Candidate, *, sandbox: bool = True, domains: list[str] | None = None,
-                      home_paths: list[str] | None = None) -> dict[str, Any]:
-    """生成实例的 MCP 配置和启动配置，并在黑板上登记（离线），让新目标能按分类分派给还没启动的主 agent。
-
-    domains 为 None 时：同一种 agent 重新接入，沿用原来放行的域名；否则不放行任何域名，由用户之后添加。
-    返回写入的启动配置。
-    """
-
-    def write() -> dict[str, Any]:
-        try:
-            old = read_launch(hub, name)
-        except LaunchMissing:
-            old = None
-        write_mcp_config(hub, name, role, types, description)
-        if old is not None and old.get("agent") != candidate.id:
-            adapter_for(old).forget(hub, name)  # 改用其他 agent：清理原来的 agent 专属文件
-        keep = domains if domains is not None else (
-            old.get("allowed_domains", []) if old is not None and old.get("agent") == candidate.id else [])
-        write_launch(hub, name, candidate, sandbox=sandbox, allowed_domains=keep, home_paths=home_paths)
-        return read_launch(hub, name)
-
-    if (hub / DB_NAME).exists():
-        board = Board(hub / DB_NAME)
-        try:
-            with board._tx():
-                # 先校验并登记角色，再写文件；角色冲突时保留原有配置。
-                board.register_agent(name, role, types, description, online=False)
-                return write()
-        finally:
-            board.close()
-    return write()
-
-
-def configured_agents(hub: Path) -> list[tuple[str, Role]]:
-    """读取 .agent-hub/mcp/ 下已配置的 agent（名字和角色）。"""
-    out = []
-    for cfg in sorted((hub / "mcp").glob("*.json")):
-        args = json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["agent-hub"]["args"]
-        out.append((cfg.stem, Role(args[args.index("--role") + 1])))
-    return out
-
-
 def cmd_init(args: argparse.Namespace) -> None:
     """只建黑板和策略文件；接入哪些 agent、担任什么角色由用户决定（add-agent，或之后的引导界面）。"""
     root = Path(args.dir).resolve()
@@ -194,59 +137,25 @@ def cmd_init(args: argparse.Namespace) -> None:
         print("\n提示：该目录还不是 git 仓库。agent 用 git 分支和 worktree 协作，请先运行 `git init` 并做一次初始提交。")
 
 
-def select_candidate(args: argparse.Namespace) -> Candidate:
-    """按 --agent（ACP 清单里的 ID）或 --command（自定义 ACP 启动命令）决定实例用哪个 agent。没有默认值。"""
+def cmd_add_agent(args: argparse.Namespace) -> None:
+    from .onboarding import SetupError, add_agent
+
+    hub = find_db(args.db).parent
+    role = Role(args.role)
+    if role == Role.WORKER and not [t for t in (args.types or "").split(",") if t.strip()]:
+        raise SystemExit("执行 agent 需要用 --types 指定任务类型")
     if not args.agent and not args.command:
         raise SystemExit("请用 --agent <ID> 指定 agent（agent-hub agents scan 查看本机可接入的 agent），"
                          "或用 --command 指定 ACP 启动命令")
-    if args.command:
-        try:
-            command = split_command(args.command)
-        except (ValueError, TypeError) as e:
-            raise SystemExit(f"启动命令格式不对：{e}") from None
-        agent_id = args.agent or "custom"
-        candidate = Candidate(agent_id, agent_id, "", command=command, via="自定义 ACP 命令")
-    else:
-        registry = load_registry()
-        try:
-            candidate = find(registry, args.agent)
-        except KeyError:
-            raise SystemExit(f"ACP agent 清单里没有 {args.agent}。用 agent-hub agents scan --all 查看可用的 ID，"
-                             "或用 --command 指定启动命令") from None
-        if not candidate.runnable:
-            raise SystemExit(f"{candidate.name} 现在无法启动：{candidate.problem}")
-    if not candidate.sandboxed and not args.no_sandbox:
-        raise SystemExit(
-            f"{candidate.name} 不能在 agent-hub 的沙箱里运行。确认要无沙箱运行（agent-hub 无法限制它能写哪些文件、"
-            "能否联网，只会拒绝它请求授权的操作），请加上 --no-sandbox"
-        )
-    return candidate
-
-
-def parse_domains(values: list[str], launch: dict[str, Any]) -> list[str]:
-    """逗号或空格分隔的域名；suggested 展开为这个 agent 的建议域名。"""
-    from .sandbox import suggested_domains
-
-    out: list[str] = []
-    for value in values:
-        for item in value.replace(",", " ").split():
-            out += suggested_domains(launch) if item == "suggested" else [item.strip().lower()]
-    return list(dict.fromkeys(d for d in out if d))
-
-
-def cmd_add_agent(args: argparse.Namespace) -> None:
-    db = find_db(args.db)
-    role = Role(args.role)
-    types = [t for t in (args.types or "").split(",") if t.strip()]
-    if role == Role.WORKER and not types:
-        raise SystemExit("执行 agent 需要用 --types 指定任务类型")
-    hub = db.parent
-    candidate = select_candidate(args)
-    probe_launch = {"agent": candidate.id, "command": candidate.command}
-    domains = parse_domains(args.domains, probe_launch) if args.domains is not None else None
-    launch = write_agent_files(hub, args.name, role, types, args.description or "", candidate,
-                               sandbox=not args.no_sandbox, domains=domains, home_paths=args.home or None)
-    print(f"已接入 {args.name}（{role.value}，{candidate.name}，{candidate.via}）。托管：agent-hub up")
+    try:
+        launch = add_agent(hub, args.name, role, agent_id=args.agent, command=args.command, types=args.types,
+                           description=args.description or "", no_sandbox=args.no_sandbox, domains=args.domains,
+                           home_paths=args.home or None)
+    except SetupError as e:
+        hint = "，请加上 --no-sandbox" if "沙箱里运行" in str(e) else ""
+        raise SystemExit(f"{e}{hint}") from None
+    print(f"已接入 {args.name}（{role.value}，{launch.get('name') or launch.get('agent')}，{launch.get('via', '')}）。"
+          "托管：agent-hub up")
     if not launch["sandbox"]:
         print("注意：这个 agent 无沙箱运行，agent-hub 无法限制它能写哪些文件、能否联网，只会拒绝它请求授权的操作。")
     else:
@@ -260,6 +169,160 @@ def cmd_add_agent(args: argparse.Namespace) -> None:
             print(f"它在沙箱里还连不上模型服务。{hint}用 agent-hub network {args.name} add <域名>"
                   f"{'（或 suggested）' if missing else ''} 放行它的模型服务")
     print("确认它能启动、已登录：agent-hub doctor --check")
+
+
+def _ask(prompt: str, default: str = "") -> str:
+    try:
+        value = input(f"{prompt}{f'（回车：{default}）' if default else ''}：").strip()
+    except EOFError:
+        value = ""
+    return value or default
+
+
+def _yes(prompt: str, default: bool = True) -> bool:
+    value = _ask(f"{prompt} [{'Y/n' if default else 'y/N'}]").lower()
+    return default if not value else value in ("y", "yes", "是", "好")
+
+
+def cmd_setup(args: argparse.Namespace) -> None:
+    """引导配置（#30 第 5 步）：和看板的引导界面同样的步骤，给没有浏览器的环境用。"""
+    from .onboarding import (SetupError, add_agent, default_name, environment_checks, finish_setup, instances,
+                             mark_setup_started, scan_candidates, set_domains)
+
+    if not sys.stdin.isatty() and not args.yes_tty:
+        raise SystemExit("agent-hub setup 需要在终端里交互运行；没有终端时用 add-agent、network、login 命令配置")
+    try:
+        hub = find_db(args.db).parent
+    except SystemExit:
+        root = Path(args.dir).resolve()
+        cmd_init(argparse.Namespace(dir=str(root)))
+        hub = root / HUB_DIR
+    project = hub.parent
+    mark_setup_started(hub)
+
+    print("\n第 1 步：环境检查")
+    env = environment_checks(project, platform_problems=platform_problems)
+    for c in env["checks"]:
+        if c.get("agent") is None and c["what"] not in ("agent", "登录"):
+            print(f"  {({True: '✓', False: '✗', None: '!'})[c['ok']]} {c['what']}{'：' + c['detail'] if c['detail'] else ''}")
+    if env["problems"] and not _yes("有需要处理的项（见上面的 ✗）。先继续配置？", default=False):
+        raise SystemExit("处理后重新运行 agent-hub setup")
+
+    print("\n第 2 步：选择 agent，安排角色")
+    found = [c for c in scan_candidates(hub)["agents"] if c["runnable"]]
+    if not found:
+        print("  本机没有发现可接入的 agent。安装一个支持 ACP 的 agent 后重新运行；"
+              "或用 agent-hub add-agent <名字> --role <角色> --command '<ACP 启动命令>' 接入自定义命令。")
+    for i, c in enumerate(found, 1):
+        extra = "" if c["sandboxed"] else "，不能在沙箱里运行"
+        print(f"  {i}. {c['name']}（{c['id']}，{c['status']}{extra}）")
+    roles = {"1": "orchestrator", "2": "worker", "3": "reviewer"}
+    role_zh = {"orchestrator": "主 agent", "worker": "执行 agent", "reviewer": "验收 agent"}
+    while found:
+        have = instances(hub)
+        if have:
+            print("  已接入：" + "、".join(f"{a['name']}（{role_zh[a['role']]}，{a.get('agent_name', '?')}）" for a in have))
+        missing = [r for r in ("orchestrator", "worker", "reviewer") if r not in {a["role"] for a in have}]
+        hint = f"还缺 {'、'.join(role_zh[r] for r in missing)}；" if missing else ""
+        choice = _ask(f"  {hint}添加实例：1 主 agent，2 执行 agent，3 验收 agent，回车结束",
+                      "1" if "orchestrator" in missing else ("2" if "worker" in missing else
+                                                             ("3" if "reviewer" in missing else "")))
+        if not choice:
+            break
+        if choice not in roles:
+            print("  请输入 1、2 或 3")
+            continue
+        role = roles[choice]
+        pick = _ask("  用哪个 agent（序号）", "1")
+        if not pick.isdigit() or not 1 <= int(pick) <= len(found):
+            print("  没有这个序号")
+            continue
+        c = found[int(pick) - 1]
+        name = _ask("  实例名字", default_name(hub, role))
+        types = ""
+        if role == "worker":
+            types = _ask("  任务类型（逗号分隔，例如 backend,frontend）", "backend")
+        elif role == "orchestrator":
+            types = _ask("  分管的分类（逗号分隔；回车表示通用主 agent）")
+        no_sandbox = False
+        if not c["sandboxed"]:
+            no_sandbox = _yes(f"  {c['name']} 不能在沙箱里运行。确认无沙箱运行（agent-hub 无法限制它的文件和网络访问）？",
+                              default=False)
+            if not no_sandbox:
+                continue
+        try:
+            add_agent(hub, name, role, agent_id=c["id"], types=types, no_sandbox=no_sandbox)
+            print(f"  已接入 {name}")
+        except SetupError as e:
+            print(f"  没有接入：{e}")
+
+    print("\n第 3 步：放行模型服务的域名（沙箱里只能连接放行的域名）")
+    for a in instances(hub):
+        if not a.get("sandbox"):
+            continue
+        rest = [x for x in a.get("suggested_domains", []) if x not in a.get("allowed_domains", [])]
+        print(f"  {a['name']}：已放行 {'、'.join(a['allowed_domains']) or '无'}")
+        add = []
+        if rest and _yes(f"  放行建议的域名 {'、'.join(rest)}？"):
+            add += rest
+        more = _ask("  其他要放行的域名（逗号分隔，回车跳过）")
+        if more:
+            add.append(more)
+        if add:
+            try:
+                print(f"  已放行：{'、'.join(set_domains(hub, a['name'], add=add)['allowed'])}")
+            except SetupError as e:
+                print(f"  没有修改：{e}")
+
+    print("\n第 4 步：登录")
+    for a in instances(hub):
+        runtime, ctx = _login_runtime(hub, a["name"])
+        from .auth import login_status
+
+        status = login_status(runtime, ctx)
+        _print_status(a["name"], status)
+        if status["state"] in ("authenticated", "not_required"):
+            continue
+        if _yes(f"  现在登录 {a['name']}？"):
+            try:
+                main(["--db", str(hub / DB_NAME), "login", a["name"]])
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    print(f"  {a['name']} 还没有登录{'：' + str(e.code) if isinstance(e.code, str) else ''}。"
+                          f"之后运行 agent-hub login {a['name']}")
+
+    print("\n第 5 步：完成")
+    try:
+        start = _yes("现在在后台启动守护进程？")
+        result = finish_setup(hub, start=start)
+    except SetupError as e:
+        raise SystemExit(f"还没有完成：{e}。重新运行 agent-hub setup") from None
+    if result["missing_roles"]:
+        print(f"提醒：还没有{'、'.join(role_zh[r] for r in result['missing_roles'])}，相关的工作不会有人处理。")
+    if result["error"]:
+        print(f"配置已保存，但守护进程没有启动：{result['error']}。处理后运行 agent-hub up（日志 {result['log']}）。")
+    elif result["started"]:
+        print(f"守护进程已在后台启动（pid {result['daemon']}，日志 {result['log']}）。")
+    elif result["daemon"]:
+        print(f"守护进程已经在运行（pid {result['daemon']}），会自动托管新接入的 agent。")
+    else:
+        print("用 agent-hub up --web 启动守护进程和看板。")
+    print("配置完成。之后可以在看板的 agent 管理页增删 agent、改放行域名、重新登录。")
+
+
+def cmd_remove_agent(args: argparse.Namespace) -> None:
+    from .onboarding import SetupError, remove_agent
+
+    hub = find_db(args.db).parent
+    try:
+        result = remove_agent(hub, args.name)
+    except SetupError as e:
+        raise SystemExit(f"错误：{e}") from None
+    print(f"已移除 {args.name}。" + (f"退回任务：{', '.join(f'T{i}' for i in result['released_tasks'])}。"
+                                    if result["released_tasks"] else "") +
+          (f"交给通用主 agent 的目标：{', '.join(f'G{i}' for i in result['released_goals'])}。"
+           if result["released_goals"] else ""))
+    print("运行中的守护进程会自动停止托管它。")
 
 
 STATE_ZH = {"authenticated": "已登录", "unauthenticated": "未登录", "not_required": "不需要登录", "unknown": "未知"}
@@ -291,9 +354,8 @@ def cmd_login(args: argparse.Namespace) -> None:
     """登录（#30 第 4 步）：查看状态，用 agent 自己给出的方式登录，或把 API key 存进系统钥匙串。"""
     import getpass
 
-    from .acp_agents import save_launch
-    from .auth import (AuthError, authenticate, delete_secret, display_command, login_status, run_in_this_terminal,
-                       store_secret, terminal_command)
+    from .auth import AuthError, authenticate, display_command, login_status, run_in_this_terminal, terminal_command
+    from .onboarding import SetupError, remove_api_key, set_api_key
 
     hub = find_db(args.db).parent
     names = [n for n, _ in configured_agents(hub)] if args.all else [args.name]
@@ -309,20 +371,17 @@ def cmd_login(args: argparse.Namespace) -> None:
     try:
         if args.api_key:
             value = getpass.getpass(f"{args.api_key} 的值（输入时不显示，存进系统钥匙串）：")
-            store_secret(runtime.secret_scope(), args.api_key, value)
-            launch = runtime.launch
-            launch["secret_env"] = sorted(set(launch.get("secret_env", [])) | {args.api_key})
-            save_launch(hub, name, launch)
+            set_api_key(hub, name, args.api_key, value)
             print(f"已把 {args.api_key} 存进系统钥匙串；每一轮运行时交给 {name}（同一种 agent 的实例共用）。")
+            runtime, ctx = _login_runtime(hub, name)
             _print_status(name, login_status(runtime, ctx))
             return
         if args.remove_key:
-            removed = delete_secret(runtime.secret_scope(), args.remove_key)
-            launch = runtime.launch
-            launch["secret_env"] = [e for e in launch.get("secret_env", []) if e != args.remove_key]
-            save_launch(hub, name, launch)
+            removed = remove_api_key(hub, name, args.remove_key)
             print(f"已{'从系统钥匙串删除' if removed else '不再使用'} {args.remove_key}。")
             return
+    except SetupError as e:
+        raise SystemExit(f"错误：{e}") from None
     except AuthError as e:
         raise SystemExit(f"错误：{e}") from None
     status = login_status(runtime, ctx)
@@ -368,8 +427,8 @@ def cmd_login(args: argparse.Namespace) -> None:
 
 def cmd_network(args: argparse.Namespace) -> None:
     """查看、增加、移除一个实例在沙箱里放行的域名。运行中的实例立即同步，下一个连接就按新列表判断。"""
-    from .acp_agents import save_launch
-    from .sandbox import refresh_network, suggested_domains
+    from .onboarding import SetupError, set_domains
+    from .sandbox import suggested_domains
 
     hub = find_db(args.db).parent
     try:
@@ -380,18 +439,15 @@ def cmd_network(args: argparse.Namespace) -> None:
     if args.action in ("add", "remove"):
         if not args.domains:
             raise SystemExit(f"请给出要{'放行' if args.action == 'add' else '移除'}的域名")
-        items = parse_domains(args.domains, launch)
-        if args.action == "add":
-            allowed = list(dict.fromkeys(allowed + items))
-        else:
-            unknown = [d for d in items if d not in allowed]
-            if unknown:
-                print(f"没有放行过：{'、'.join(unknown)}")
-            allowed = [d for d in allowed if d not in items]
-        launch["allowed_domains"] = allowed
-        save_launch(hub, args.name, launch)
-        synced = refresh_network(hub, args.name, launch)
-        print(f"已更新 {args.name} 放行的域名。" + ("已同步到它的沙箱配置，运行中的会话从下一个连接起生效。" if synced else ""))
+        try:
+            result = set_domains(hub, args.name, **{args.action: args.domains})
+        except SetupError as e:
+            raise SystemExit(f"错误：{e}") from None
+        if result["unknown"]:
+            print(f"没有放行过：{'、'.join(result['unknown'])}")
+        allowed = result["allowed"]
+        print(f"已更新 {args.name} 放行的域名。" + ("已同步到它的沙箱配置，运行中的会话从下一个连接起生效。"
+                                             if result["synced"] else ""))
     print(f"{args.name}（{describe(launch)}）放行的域名：{'、'.join(allowed) if allowed else '无'}")
     if not launch.get("sandbox", True):
         print("这个实例无沙箱运行，放行列表不起作用。")
@@ -501,8 +557,10 @@ def cmd_up(args: argparse.Namespace) -> None:
     if sup.slots:
         print(f"已托管 {len(sup.slots)} 个 agent：{', '.join(sup.slots)}")
         print("有待办时自动拉起对应的 agent，处理完自动退出；日志在 .agent-hub/logs/。按 Ctrl-C 或运行 agent-hub down 停止。")
+        if not args.names:
+            print("之后接入或移除的 agent 会自动增减托管，不需要重启。")
     else:
-        print("还没有接入 agent：看板已启动，接入 agent（agent-hub add-agent）后重新运行 agent-hub up。")
+        print("还没有接入 agent：看板已启动，在看板的引导界面里接入 agent（或用 agent-hub setup），接入后自动托管。")
     try:
         sup.run_forever()
     finally:
@@ -626,75 +684,17 @@ def check_platform(project: Path, *, require_sandbox: bool = True) -> None:
 
 def cmd_doctor(args: argparse.Namespace) -> None:
     """检查运行 agent-hub 需要的环境，以及项目里接入的每个 agent 能否启动（Windows 安装脚本也会在 WSL2 里调用）。"""
-    from .compat import IS_WINDOWS, wsl_version
+    from .onboarding import environment_checks
 
     project = Path(args.dir).resolve()
-    hub = project / HUB_DIR
-    problems: list[str] = []
-
-    def line(ok: bool | None, what: str, detail: str = "") -> None:
-        mark = {True: "✓", False: "✗", None: "!"}[ok]
-        print(f"  {mark} {what}{'：' + detail if detail else ''}")
-        if ok is False:
-            problems.append(what)
-
     print(f"agent-hub {__version__} 环境检查（项目目录：{project}）")
-    agents: list[tuple[str, Role, AgentRuntime]] = []
-    if (hub / "mcp").is_dir():
-        migrated = migrate_legacy_launches(hub)
-        if migrated:
-            print(f"  已为旧项目的 {len(migrated)} 个 agent 补写启动配置：{', '.join(migrated)}")
-        for name, role in configured_agents(hub):
-            agents.append((name, role, AgentRuntime(read_launch(hub, name))))
-    require_sandbox = any(rt.needs_platform_sandbox(hub) for _, _, rt in agents)
-    problem, warnings = platform_problems(project, require_sandbox=require_sandbox)
-    wsl = None if IS_WINDOWS else wsl_version()
-    where = "原生 Windows" if IS_WINDOWS else (f"WSL{wsl}" if wsl else sys.platform)
-    line(problem is None, "平台", f"{where}" + (f"。{problem}" if problem else ""))
-    for warning in warnings:
-        line(None, "项目位置", warning)
-    line(sys.version_info >= (3, 11), "Python", sys.version.split()[0] + ("" if sys.version_info >= (3, 11) else "，需要 3.11 以上"))
-    line(bool(shutil.which("git")), "Git", shutil.which("git") or "没有找到")
-    if require_sandbox:
-        from .sandbox import SRT_PACKAGE, srt_command
-
-        srt = srt_command()
-        line(bool(srt), "沙箱（srt）", " ".join(srt) if srt else
-             f"没有找到 srt。安装：npm install -g {SRT_PACKAGE}（或用 AGENT_HUB_SRT 指定）")
-        if not IS_WINDOWS and sys.platform.startswith("linux"):
-            for exe, what in (("bwrap", "bubblewrap（沙箱）"), ("socat", "socat（沙箱网络）"), ("rg", "ripgrep（沙箱）")):
-                path = shutil.which(exe)
-                line(bool(path), what, path or "没有找到，用系统的包管理器安装（例如 sudo apt install bubblewrap socat ripgrep）")
-    if not agents:
-        line(None, "agent", "还没有接入 agent。agent-hub agents scan --check 查看本机可接入的 agent 和登录状态，再用 add-agent 接入")
-    for name, role, rt in agents:
-        requirements = rt.requirements()
-        for r in requirements:
-            line(r.ok, f"{name} {r.what}", r.detail)
-        if rt.uses_sandbox(hub):
-            domains = rt.launch.get("allowed_domains", [])
-            line(True if domains else None, f"{name} 放行的域名", "、".join(domains) if domains else
-                 f"没有放行任何域名，它在沙箱里连不上模型服务（agent-hub network {name} add <域名>）")
-        else:
-            line(None, f"{name} 沙箱", "无沙箱运行（接入时用了 --no-sandbox，或 policy.json 关闭了沙箱）")
-        if not args.check:
-            continue
-        if not all(r.ok for r in requirements):
-            line(None, f"{name} 登录", "启动条件不满足，未检查")
-            continue
-        from .auth import login_status
-
-        status = login_status(rt, rt.context(hub, name, role, project, probe=True))
-        state = status["state"]
-        detail = STATE_ZH.get(state, state) + (f"（{'、'.join(status['accounts'])}）" if status.get("accounts") else "")
-        if status.get("error"):
-            detail += f"：{status['error']}"
-        elif state == "unauthenticated":
-            detail += f"，运行 agent-hub login {name}"
-        line(True if state in ("authenticated", "not_required") else (False if state == "unauthenticated" else None),
-             f"{name} 登录", detail)
-    if agents and not args.check:
-        line(None, "登录", "未检查；加 --check 会实际启动各 agent 握手确认")
+    result = environment_checks(project, check_login=args.check, platform_problems=platform_problems)
+    for note in result["notes"]:
+        print(f"  {note}")
+    for c in result["checks"]:
+        mark = {True: "✓", False: "✗", None: "!"}[c["ok"]]
+        print(f"  {mark} {c['what']}{'：' + c['detail'] if c['detail'] else ''}")
+    problems = result["problems"]
     if problems:
         raise SystemExit(f"\n有 {len(problems)} 项需要处理：{'、'.join(problems)}")
     print("\n环境检查通过。")
@@ -1038,6 +1038,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-sandbox", "--allow-unsandboxed", dest="no_sandbox", action="store_true",
                    help="无沙箱运行（agent-hub 无法限制它的文件和网络访问）")
 
+    s = sub.add_parser("remove-agent", help="移除一个 agent 实例（还没开始的工作退回，进行中的工作要先完成或取消）")
+    s.add_argument("name")
+
+    s = sub.add_parser("setup", help="引导配置：环境检查、选择 agent 和角色、放行域名、登录（和看板的引导界面相同）")
+    s.add_argument("dir", nargs="?", default=".", help="项目目录（还没初始化时先初始化）")
+    s.add_argument("--yes-tty", action="store_true", help=argparse.SUPPRESS)  # 测试用：没有终端也交互
+
     s = sub.add_parser("login", help="查看登录状态，用 agent 自己的方式登录，或把 API key 存进系统钥匙串")
     s.add_argument("name", nargs="?")
     s.add_argument("--all", action="store_true", help="查看所有实例的登录状态")
@@ -1179,6 +1186,10 @@ def main(argv: list[str] | None = None) -> None:
             return cmd_init(args)
         if args.cmd == "add-agent":
             return cmd_add_agent(args)
+        if args.cmd == "remove-agent":
+            return cmd_remove_agent(args)
+        if args.cmd == "setup":
+            return cmd_setup(args)
         if args.cmd == "network":
             return cmd_network(args)
         if args.cmd == "login":

@@ -67,6 +67,7 @@ class AgentRuntime:
         }
         if result_path:
             result["result_path"] = result_path
+        result["quota_domain"] = self.adapter.quota_domain(self.launch)
         require_mode = self.launch.get("require_mode") or self.adapter.require_mode
         if require_mode:
             result["require_mode"] = require_mode

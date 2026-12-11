@@ -541,13 +541,33 @@ class Board:
                 "blocked_until=excluded.blocked_until, updated_at=excluded.updated_at",
                 (source, label or (row["label"] if row else ""), json.dumps(agents), json.dumps(windows, ensure_ascii=False),
                  blocked_until, self._now()))
-            # 同一个实例换了账号时，从旧的额度来源里去掉
-            for other in self._q("SELECT source, agents FROM quotas WHERE source != ?", source):
-                names = json.loads(other["agents"])
-                if agent in names:
-                    self.conn.execute("UPDATE quotas SET agents=? WHERE source=?",
-                                      (json.dumps([n for n in names if n != agent]), other["source"]))
+            self._leave_other_quotas(source, agent)
         return self.quota(source)
+
+    def join_quota(self, source: str, agent: str, label: str = "") -> dict[str, Any]:
+        """只更新实例所属的额度来源（这一轮报告了账号、没有报告额度）：已有的窗口和等待不变（#39 评审）。
+
+        没有报告额度表示未知，不能清掉别的实例报告过、仍然有效的限制。
+        """
+        with self._tx():
+            row = self._q1("SELECT agents, label FROM quotas WHERE source=?", source)
+            agents = sorted(set(json.loads(row["agents"]) if row else []) | {agent})
+            if row is None:
+                self.conn.execute("INSERT INTO quotas (source, label, agents, windows, blocked_until, updated_at) "
+                                  "VALUES (?,?,?, '[]', NULL, ?)", (source, label, json.dumps(agents), self._now()))
+            else:
+                self.conn.execute("UPDATE quotas SET agents=?, label=? WHERE source=?",
+                                  (json.dumps(agents), label or row["label"], source))
+            self._leave_other_quotas(source, agent)
+        return self.quota(source)
+
+    def _leave_other_quotas(self, source: str, agent: str) -> None:
+        """同一个实例换了账号时，从旧的额度来源里去掉。"""
+        for other in self._q("SELECT source, agents FROM quotas WHERE source != ?", source):
+            names = json.loads(other["agents"])
+            if agent in names:
+                self.conn.execute("UPDATE quotas SET agents=? WHERE source=?",
+                                  (json.dumps([n for n in names if n != agent]), other["source"]))
 
     def quota(self, source: str) -> dict[str, Any] | None:
         r = self._q1("SELECT * FROM quotas WHERE source=?", source)

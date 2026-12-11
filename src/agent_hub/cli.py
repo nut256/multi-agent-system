@@ -655,11 +655,7 @@ def cmd_start(args: argparse.Namespace) -> None:
         proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, env=safe_python_env(cwd=cwd),
                                 **new_group_kwargs())
         try:
-            try:
-                code = proc.wait()
-            finally:
-                if proc.poll() is not None:
-                    sup._record_usage(slot, None)
+            code = proc.wait()
         except KeyboardInterrupt:
             request_stop(proc)
             try:
@@ -668,6 +664,11 @@ def cmd_start(args: argparse.Namespace) -> None:
                 kill_tree(proc)
                 proc.wait()
             raise
+        finally:
+            # 正常结束和取消收尾都完成之后统一记一次：运行器在取消时也会写出用量（#39 评审）。
+            # _record_usage 记过之后就清掉结果路径，不会重复入库。
+            if proc.poll() is not None:
+                sup._record_usage(slot, None)
         if code:
             raise SystemExit(code)
     finally:

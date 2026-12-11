@@ -85,6 +85,11 @@ class Adapter:
     def session_meta(self, ctx: RunContext, launch: dict[str, Any]) -> dict[str, Any]:
         return {}
 
+    def quota_domain(self, launch: dict[str, Any]) -> str:
+        """额度属于哪个服务：账号标识按“额度域 + 账号”生成。同一个邮箱在不同厂商是不同的额度（#39 评审）；
+        同一个服务、同一个账号的多个实例共用。默认取 agent 的 ID；同一个服务有多种接入方式时，适配器返回同一个名字。"""
+        return str(launch.get("agent") or "unknown")
+
     def parse_quota(self, raw: dict[str, Any] | None) -> list[dict[str, Any]]:
         """把 agent 报告的额度信息整理成窗口列表 [{name, utilization, resets_at, status}]。
 

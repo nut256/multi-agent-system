@@ -14,6 +14,7 @@ spec 字段：
   session_meta  新建会话时的 _meta（由适配器提供，例如某个 agent 的扩展选项）
   require_mode  会话必须处于的权限模式（例如 "default"）；切换不过去就放弃本轮
   rate_limit_meta_key  usage_update 的 _meta 里额度信息的键（由适配器提供；公共键 agent-hub/rateLimit 总是读取）
+  quota_domain  额度属于哪个服务（由适配器给出）；账号标识按“额度域 + 账号”生成，不同厂商的同一个邮箱不共用额度
   result_path   本轮结束时把结构化结果（结束原因、用量、费用、额度、账号标识）写到这个文件（JSON），供守护进程记录
   sandbox       {"settings", "srt", "tmp"}：在 agent-hub 的沙箱（srt）里运行 agent。MCP 服务留在沙箱外，
                 运行器开一个只给本轮用的转发口，沙箱里的 agent 经 mcp_bridge 连回来；需要授权的操作一律允许
@@ -67,8 +68,9 @@ class RunnerClient:
     写入和网络由沙箱限制；无沙箱运行时一律拒绝，效果等同 dontAsk。
     """
 
-    def __init__(self, rate_limit_meta_key: str | None = None, approve: bool = False) -> None:
+    def __init__(self, rate_limit_meta_key: str | None = None, approve: bool = False, quota_domain: str = "") -> None:
         self.approve = approve
+        self.quota_domain = quota_domain
         self._text: list[str] = []
         self.tool_titles: dict[str, str] = {}
         self.rate_limit: dict[str, Any] | None = None
@@ -142,7 +144,7 @@ class RunnerClient:
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
         if method.endswith("auth/status_update"):  # 账号信息：只保留不可逆的标识（判断共用额度）和套餐名，不存邮箱
-            self.account = _account(params) or self.account
+            self.account = _account(params, self.quota_domain) or self.account
 
     def result(self) -> dict[str, Any]:
         """本轮的结构化结果（不含结束原因和退出码，由 run 补上）。"""
@@ -153,17 +155,18 @@ class RunnerClient:
         return {}
 
 
-def _account(params: dict[str, Any]) -> dict[str, str] | None:
+def _account(params: dict[str, Any], domain: str = "") -> dict[str, str] | None:
+    """不可逆的账号标识：额度域 + 账号（优先用厂商的账号 ID，其次邮箱、组织）。不保存邮箱本身。"""
     import hashlib
 
     status = params.get("authStatus") if isinstance(params, dict) else None
     if not isinstance(status, dict):
         return None
     account = status.get("account") if isinstance(status.get("account"), dict) else {}
-    ident = account.get("email") or account.get("id") or account.get("organization")
+    ident = account.get("id") or account.get("email") or account.get("organization")
     if not ident:
         return None
-    return {"key": hashlib.sha256(str(ident).encode()).hexdigest()[:16],
+    return {"key": hashlib.sha256(f"{domain}\0{ident}".encode()).hexdigest()[:16],
             "label": str(account.get("plan") or status.get("label") or "")}
 
 
@@ -282,7 +285,7 @@ async def run(spec: dict[str, Any], state: dict[str, Any] | None = None) -> int:
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
     sandbox = spec.get("sandbox")
-    client = RunnerClient(spec.get("rate_limit_meta_key"), approve=bool(sandbox))
+    client = RunnerClient(spec.get("rate_limit_meta_key"), approve=bool(sandbox), quota_domain=spec.get("quota_domain", ""))
     if state is not None:
         state["client"] = client
     agent = spec["agent"]

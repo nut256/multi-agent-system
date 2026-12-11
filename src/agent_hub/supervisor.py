@@ -328,9 +328,11 @@ class Supervisor:
                                     started_at=slot.started_iso)
             windows = self.runtime(slot).adapter.parse_quota(result.get("limited") or result.get("rate_limit"))
             account = result.get("account") or {}
-            if windows or account.get("key"):
-                self.board.set_quota(account.get("key") or f"agent:{slot.name}", slot.name, windows,
-                                     label=account.get("label", ""))
+            source = account.get("key") or f"agent:{slot.name}"
+            if windows:
+                self.board.set_quota(source, slot.name, windows, label=account.get("label", ""))
+            elif account.get("key"):  # 只报告了账号：只更新归属，不动别的实例报告过的额度
+                self.board.join_quota(source, slot.name, label=account.get("label", ""))
         finally:
             path.unlink(missing_ok=True)
 

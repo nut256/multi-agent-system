@@ -164,3 +164,83 @@ def test_usage_is_on_the_dashboard(hub, monkeypatch):
     detail = d.usage({})
     assert detail["recent"][0]["agent"] == "dev" and detail["by_task"][0]["key"] is not None
     board.close()
+
+
+# ----------------------------------------------------------------------
+# #39 评审的三个问题
+# ----------------------------------------------------------------------
+
+def test_account_only_report_keeps_an_exhausted_quota(hub, monkeypatch):
+    """A 已报告共享账号额度用完；之前就在运行的 B 稍后结束，只报告了账号、没有额度：不能清掉 A 写下的等待。"""
+    one_task(hub, "dev")
+    reset = int(time.time()) + 3600
+    monkeypatch.setenv("FAKE_ACP_ACCOUNT", "shared@example.com")
+    monkeypatch.setenv("FAKE_ACP_QUOTA", json.dumps({"windows": {"five_hour": {"utilization": 1.0, "resetsAt": reset,
+                                                                            "status": "rejected"}}}))
+    run_round(hub, "dev").board.close()
+    board = Board(hub / "board.db")
+    source = board.quota_for_agent("dev")["source"]
+    assert board.quota(source)["blocked_until"] == reset
+
+    sup = Supervisor(hub, ["dev2"])  # B 这一轮的结果：只有账号
+    slot = sup.slots["dev2"]
+    slot.result_path = hub / "b.result.json"
+    slot.result_path.write_text(json.dumps({"version": 1, "exit_code": 0, "account": {"key": source, "label": "Fake Pro"}}))
+    sup._record_usage(slot, None)
+    quota = board.quota(source)
+    assert quota["blocked_until"] == reset and quota["windows"][0]["status"] == "rejected"  # 限制还在
+    assert quota["agents"] == ["dev", "dev2"]  # 归属照常更新
+    sup.board.close()
+    board.close()
+
+
+def test_same_email_at_different_vendors_does_not_share_a_quota():
+    from agent_hub.acp_runner import _account
+
+    def params(email, account_id=None):
+        account = {"plan": "Pro", "email": email}
+        if account_id:
+            account["id"] = account_id
+        return {"authStatus": {"kind": "account", "account": account}}
+
+    a = _account(params("me@example.com", "acct-1"), "anthropic")
+    b = _account(params("me@example.com", "acct-2"), "openai")
+    assert a["key"] != b["key"]  # 跨厂商同邮箱：不共享
+    assert _account(params("me@example.com"), "anthropic")["key"] != _account(params("me@example.com"), "openai")["key"]
+    assert _account(params("me@example.com", "acct-1"), "anthropic") == a  # 同厂商同账号：仍然共享
+    assert "me@example.com" not in json.dumps(a)
+
+
+def test_quota_domain_comes_from_the_adapter():
+    from agent_hub.runtime import AgentRuntime
+
+    claude = AgentRuntime({"agent": "claude-acp", "command": ["npx"]})
+    other = AgentRuntime({"agent": "codex-acp", "command": ["codex"]})
+    assert claude.adapter.quota_domain(claude.launch) == "anthropic"
+    assert other.adapter.quota_domain(other.launch) == "codex-acp"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 信号")
+def test_foreground_run_records_usage_after_being_cancelled(hub, monkeypatch):
+    """前台运行被中断：运行器取消收尾时写出的用量也要入库，只记一次（#39 评审）。"""
+    import signal
+    import subprocess
+    import sys
+
+    one_task(hub)
+    monkeypatch.setenv("FAKE_ACP_COST", "0.3")  # 在开始等待之前报告费用
+    monkeypatch.setenv("FAKE_ACP_SLEEP", "60")
+    proc = subprocess.Popen([sys.executable, "-c", "from agent_hub.cli import main; main(['start', 'dev'])"],
+                            cwd=hub.parent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(4)  # 等会话进入 prompt
+        proc.send_signal(signal.SIGTERM)  # 和 Ctrl-C 一样处理
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    board = Board(hub / "board.db")
+    records = board.usage_records(agent="dev")
+    assert len(records) == 1 and records[0]["cost_amount"] == 0.3 and records[0]["stop_reason"] in (None, "cancelled")
+    assert not list((hub / "logs" / "dev").glob("*.result.json"))
+    board.close()

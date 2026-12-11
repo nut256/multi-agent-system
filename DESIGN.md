@@ -2,7 +2,7 @@
 
 提交和验收按[提交队列和固定版本验收方案](docs/submission-review-workflow.md)运行（见第 8.6 节）。
 
-后续运行可靠性、模块职责和分阶段验收见[运行可靠性与架构改进方案](docs/runtime-architecture-improvement-plan.md)（提案，尚未实施）。
+后续运行可靠性、模块职责和分阶段验收见[运行可靠性与架构改进方案](docs/runtime-architecture-improvement-plan.md)（阶段 A 已实施，阶段 B–D 为提案）。
 
 ## 1. 目标
 

@@ -1,6 +1,6 @@
 # 运行可靠性与架构改进方案
 
-状态：提案，尚未实施。本文用于安排后续改动和验收，不代表文中问题已经修复。
+状态：阶段 A 的 F01–F06 已实施（2026-12-11，[#36](https://github.com/nut256/multi-agent-system/pull/36) 修复 F01，[#37](https://github.com/nut256/multi-agent-system/pull/37) 修复 F02–F06）；阶段 B–D 仍是提案。第 2 节保留发现问题时的记录，阶段 A 中“真实沙箱作业必须实际执行”一项仍待解决（见 [#34](https://github.com/nut256/multi-agent-system/issues/34)）。
 
 核对日期：2026-12-11。代码基线：`c518a5ad6b9ae53ffdbd67b1b1e43ec605d9bd5b`（main，已合并 #32）。
 此前审查的是 #32 的 `ecd33e3`；两者的文件内容一致，差异为合并提交。

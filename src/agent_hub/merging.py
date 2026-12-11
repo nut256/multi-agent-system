@@ -18,7 +18,7 @@ import os
 import time
 from typing import Any
 
-from .board import Board, BoardError, MergeBusy
+from .board import Board, MergeBusy
 from .compat import pid_alive
 from .workspace import Workspace, WorkspaceError
 
@@ -60,29 +60,39 @@ def recover(board: Board, ws: Workspace | None) -> list[dict[str, Any]]:
     """收尾中断的合并操作：执行它的进程已经不在时，按 Git 的实际状态补记结果。返回处理过的操作。"""
     done = []
     for op in board.running_merge_ops():
-        pid = op.get("owner_pid")
-        if pid and pid != os.getpid() and pid_alive(pid):
-            continue  # 还在合并
-        if pid == os.getpid():
-            continue  # 本进程自己的操作由 merge_submission 收尾
-        outcome, merge_sha, detail = "failed", None, "执行合并的进程已经不在，合并没有完成"
-        if ws is not None and ws.is_repo():
-            try:
-                if ws.merge_in_progress():
-                    ws.abort_merge()  # 合并做了一半：撤销，任务保持“待合并”
-                    detail = "执行合并的进程已经不在，留下的半个合并已撤销"
-                elif op["sha"] and ws.is_merged(op["sha"]):
-                    outcome, merge_sha = "merged", ws.merge_commit_for(op["sha"])
-                    detail = "执行合并的进程已经不在，合并已经进入主分支，补记为已合并"
-                    try:
-                        ws.remove(op["task_id"])
-                    except (WorkspaceError, OSError):
-                        pass
-            except (WorkspaceError, OSError) as e:
-                detail = f"执行合并的进程已经不在，检查 Git 状态失败：{e}"
-        try:
-            board.finish_merge(op["id"], outcome, merge_sha=merge_sha, detail=detail, actor="system")
-        except BoardError:
-            continue  # 被别的进程先收尾了
-        done.append({**op, "status": outcome})
+        result = recover_op(board, ws, op)
+        if result is not None:
+            done.append(result)
     return done
+
+
+def recover_op(board: Board, ws: Workspace | None, op: dict[str, Any]) -> dict[str, Any] | None:
+    """收尾一条中断的合并操作（op 是之前读到的快照）。
+
+    先原子地领取恢复权，领取成功之后才检查和修改 Git：两个恢复者拿到同一份快照时，只有一个能领取，
+    另一个直接跳过；领取期间操作仍是“进行中”，新合并登记不进来，不会把新合并的 MERGE_HEAD 当成残留撤销。
+    """
+    pid = op.get("owner_pid")
+    if pid == os.getpid():
+        return None  # 本进程自己的操作由 merge_submission 收尾
+    if pid and pid_alive(pid):
+        return None  # 还在合并
+    if not board.claim_merge_recovery(op["id"], pid):
+        return None  # 快照已过期：别人先领取或已经收尾
+    outcome, merge_sha, detail = "failed", None, "执行合并的进程已经不在，合并没有完成"
+    if ws is not None and ws.is_repo():
+        try:
+            if ws.merge_in_progress():
+                ws.abort_merge()  # 合并做了一半：撤销，任务保持“待合并”
+                detail = "执行合并的进程已经不在，留下的半个合并已撤销"
+            elif op["sha"] and ws.is_merged(op["sha"]):
+                outcome, merge_sha = "merged", ws.merge_commit_for(op["sha"])
+                detail = "执行合并的进程已经不在，合并已经进入主分支，补记为已合并"
+                try:
+                    ws.remove(op["task_id"])
+                except (WorkspaceError, OSError):
+                    pass
+        except (WorkspaceError, OSError) as e:
+            detail = f"执行合并的进程已经不在，检查 Git 状态失败：{e}"
+    board.finish_merge(op["id"], outcome, merge_sha=merge_sha, detail=detail, actor="system")
+    return {**op, "status": outcome}

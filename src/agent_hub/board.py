@@ -438,6 +438,18 @@ class Board:
     def running_merge_ops(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._q("SELECT * FROM merge_ops WHERE status='running'")]
 
+    def claim_merge_recovery(self, op_id: int, stale_pid: int | None) -> bool:
+        """原子地领取一条中断的合并操作的恢复权：只有它仍在进行、且仍属于那个已经不在的进程时才成功。
+
+        领取后操作仍是“进行中”（属于恢复者），新的合并登记不进来，恢复者检查和修改 Git 时不会和新合并交错；
+        快照已经过期（别人先收尾或先领取了）时返回 False，调用方不能再碰 Git（#37 评审）。
+        """
+        with self._tx():
+            cur = self.conn.execute(
+                "UPDATE merge_ops SET owner_pid=?, detail='恢复中' WHERE id=? AND status='running' AND owner_pid IS ?",
+                (os.getpid(), op_id, stale_pid))
+            return cur.rowcount == 1
+
     def _q(self, sql: str, *params: Any) -> list[sqlite3.Row]:
         return self.conn.execute(sql, params).fetchall()
 

@@ -167,3 +167,51 @@ def test_recover_leaves_a_merge_whose_process_is_alive(env):
     finally:
         child.kill()
         child.wait()
+
+
+def test_concurrent_recoverers_never_abort_a_new_merge(env):
+    """两个恢复者拿到同一份过期快照（#37 评审的交错顺序）：
+
+    A 读到中断的 M1 → B 收尾 M1 → M2 登记并合并到一半 → A 继续。A 必须发现快照已过期，不能把 M2 的
+    MERGE_HEAD 当成 M1 的残留撤销。
+    """
+    from agent_hub.merging import recover_op
+
+    root, board, ws, store, clock = env
+    a, sa = passed_task(env, "A", "a\n")
+    b, sb = passed_task(env, "B", "b\n")
+    m1 = board.begin_merge("boss", a, sa)
+    _interrupt(board, m1["op_id"])
+    snapshot_a = board.running_merge_ops()  # A 读到快照后暂停
+
+    other = Board(root / ".agent-hub" / "board.db")  # B 是另一个进程里的恢复者
+    try:
+        assert [d["status"] for d in recover(other, ws)] == ["failed"]  # B 收尾 M1
+    finally:
+        other.close()
+    m2 = board.begin_merge("boss", b, sb)  # 新的合并登记成功，开始执行 Git
+    r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-ff", "--no-commit",
+                        m2["task"]["submission"]["sha"]], cwd=root, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert ws.merge_in_progress()
+
+    for op in snapshot_a:  # A 恢复执行，拿的还是旧快照
+        assert recover_op(board, ws, op) is None
+    assert ws.merge_in_progress(), "A 撤销了正在进行的新合并"
+    assert [op["id"] for op in board.running_merge_ops()] == [m2["op_id"]]
+
+
+def test_a_claimed_recovery_blocks_new_merges_until_it_finishes(env):
+    """领取恢复权之后操作仍是“进行中”：恢复者检查和修改 Git 期间，新合并登记不进来。"""
+    root, board, ws, store, clock = env
+    a, sa = passed_task(env, "A", "a\n")
+    b, sb = passed_task(env, "B", "b\n")
+    m1 = board.begin_merge("boss", a, sa)
+    _interrupt(board, m1["op_id"])
+    stale = board.running_merge_ops()[0]["owner_pid"]
+    assert board.claim_merge_recovery(m1["op_id"], stale)
+    assert not board.claim_merge_recovery(m1["op_id"], stale)  # 第二个恢复者领取不到
+    with pytest.raises(MergeBusy):
+        board.begin_merge("boss", b, sb)
+    board.finish_merge(m1["op_id"], "failed", detail="恢复完成")
+    assert board.begin_merge("boss", b, sb)["op_id"]

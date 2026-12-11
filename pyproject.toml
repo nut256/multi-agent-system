@@ -8,6 +8,7 @@ dependencies = [
     "mcp>=2.0",
     "agent-client-protocol>=1.1,<2",
     "pydantic>=2",
+    "keyring>=24",  # API key 存进系统钥匙串（#30 第 4 步）
 ]
 
 [project.optional-dependencies]

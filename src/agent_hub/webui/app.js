@@ -557,12 +557,39 @@ function renderAgents() {
         a.role !== "reviewer" ? h("div", { class: "line" },
           ...(a.types.length ? a.types.map((t) => h("span", { class: "tag" }, t)) : [h("span", { class: "tag" }, "通用")]),
           h("button", { class: "btn-link", type: "button", onclick: () => editTypes(a) }, "修改")) : null,
-        h("div", { class: "line" }, ...line),
+        h("div", { class: "line" }, ...line,
+          h("button", { class: a.runtime && a.runtime.state === "auth_required" ? "btn btn-primary btn-sm" : "btn-link",
+                        type: "button", onclick: () => loginAgent(a) }, "登录")),
         runtimeLine(a.runtime),
         usageLine((state.overview.usage || {}).by_agent?.[a.name]),
       )));
   }
   renderQuotas();
+}
+
+const LOGIN_STATE_ZH = { authenticated: "已登录", unauthenticated: "未登录", not_required: "不需要登录", unknown: "未知" };
+
+/** 登录（#30 第 4 步）：按 agent 自己给出的方式。终端登录在新窗口里进行；打不开窗口时给出命令。 */
+async function loginAgent(a) {
+  toast(`正在检查 ${a.name} 的登录状态…`);
+  let st;
+  try { st = await api(`/api/agents/${encodeURIComponent(a.name)}/login`); } catch (e) { toast(e.message, true); return; }
+  const accounts = st.accounts && st.accounts.length ? `（${st.accounts.join("、")}）` : "";
+  const intro = `当前：${LOGIN_STATE_ZH[st.state] || st.state}${accounts}` + (st.error ? `，检查失败：${st.error}` : "") +
+    (st.missing_secrets && st.missing_secrets.length ? `。系统钥匙串里还没有 ${st.missing_secrets.join("、")}，在终端运行 agent-hub login ${a.name} --api-key ${st.missing_secrets[0]}` : "");
+  if (!st.methods.length) { await confirmBox(`${a.name} 的登录`, intro + "。它没有给出登录方式，请按它自己的说明登录。", "知道了"); return; }
+  const v = await modal({
+    title: `${a.name} 的登录`, intro, submitLabel: "登录",
+    fields: [{ name: "method", label: "登录方式", type: "select",
+               options: st.methods.map((m) => [m.id, m.description ? `${m.name}：${m.description}` : m.name]) }],
+  });
+  if (!v) return;
+  try {
+    const r = await api(`/api/agents/${encodeURIComponent(a.name)}/login`, { method_id: v.method });
+    if (r.type === "agent") toast(`已交给 ${a.name} 处理登录（可能会打开浏览器），完成后会自动继续`);
+    else if (r.opened) toast(`已在${r.opened}里打开登录命令，完成后会自动继续`);
+    else await confirmBox("请在终端里运行登录命令", `这台机器上打不开新的终端窗口。请在运行 agent-hub 的机器上执行：${r.command}`, "知道了");
+  } catch (e) { toast(e.message, true); }
 }
 
 function tokens(n) {

@@ -151,6 +151,46 @@ def build_routes(d: Dashboard) -> list[Route]:
         return b.post_message(HUMAN, text(body, "content"), task_id=opt_int(body, "task_id"),
                               goal_id=opt_int(body, "goal_id"), recipient=recipient)
 
+    def login_runtime(name: str):
+        from pathlib import Path
+
+        from .acp_agents import LaunchMissing, read_launch
+        from .models import Role
+        from .runtime import AgentRuntime
+
+        hub = Path(b.path).resolve().parent
+        try:
+            role = Role(b.get_agent(name)["role"])
+            runtime = AgentRuntime(read_launch(hub, name))
+        except (LaunchMissing, BoardError) as e:
+            raise ApiError(HTTPStatus.NOT_FOUND, str(e)) from None
+        return runtime, runtime.context(hub, name, role, hub.parent, probe=True), hub
+
+    def login_status(name: str) -> dict[str, Any]:
+        """登录状态（#30 第 4 步）：会实际启动 agent 握手，可能要几秒。"""
+        from .auth import login_status as status
+
+        runtime, ctx, _ = login_runtime(name)
+        return status(runtime, ctx)
+
+    def login(name: str, body: dict[str, Any]) -> dict[str, Any]:
+        """按 agent 给出的方式登录：terminal 类型在新的终端窗口里运行登录命令；agent 类型交给 agent 自己处理（后台进行）。"""
+        import threading
+
+        from .auth import authenticate, login_cli_command, login_status as status, open_terminal
+
+        method_id = text(body, "method_id")
+        runtime, ctx, hub = login_runtime(name)
+        method = next((m for m in status(runtime, ctx)["methods"] if m["id"] == method_id), None)
+        if method is None:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{name} 没有登录方式 {method_id}")
+        if method["type"] == "terminal":
+            # 新窗口里运行 agent-hub 自己的 login 命令：它在窗口里读钥匙串，key 不经过任何命令行参数
+            opened = open_terminal(login_cli_command(str(hub / "board.db"), name, method_id), cwd=str(hub.parent))
+            return {"type": "terminal", "opened": opened, "command": f"agent-hub login {name} --method {method_id}"}
+        threading.Thread(target=lambda: authenticate(runtime, ctx, method_id), daemon=True).start()
+        return {"type": "agent", "started": True}
+
     def set_types(name: str, body: dict[str, Any]) -> dict[str, Any]:
         types = body.get("types")
         if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
@@ -190,6 +230,8 @@ def build_routes(d: Dashboard) -> list[Route]:
         r("POST", r"/api/tasks/(\d+)/cancel", lambda body, tid: b.cancel_task(HUMAN, int(tid), text(body, "message", False))),
         r("POST", "/api/messages", post_message),
         r("POST", r"/api/agents/([\w.\-]+)/types", lambda body, name: set_types(name, body)),
+        r("GET", r"/api/agents/([\w.\-]+)/login", lambda q, name: login_status(name)),
+        r("POST", r"/api/agents/([\w.\-]+)/login", lambda body, name: login(name, body)),
     ]
 
 

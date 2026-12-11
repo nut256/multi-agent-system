@@ -174,6 +174,23 @@ agent-hub goal accept 1
 
 从旧版本升级：以前没有启动配置的实例默认是 Claude Code。第一次运行任何命令时，agent-hub 会为它们补写一份明确的 Claude Code 启动配置，之后只按配置运行。`AGENT_HUB_LAUNCHER`（直接运行 `claude -p`）和 `AGENT_HUB_ACP_AGENT` 已不再使用，要改启动命令请编辑启动配置的 `command`，或用 `add-agent --command` 重新接入。
 
+## 登录
+
+```bash
+agent-hub login --all                       # 所有实例的登录状态
+agent-hub login dev                         # 查看状态；没登录时按 agent 给出的方式登录
+agent-hub login dev --method <ID>           # 指定登录方式
+agent-hub login dev --api-key ANTHROPIC_API_KEY   # 把 API key 存进系统钥匙串（输入时不显示）
+agent-hub login dev --remove-key ANTHROPIC_API_KEY
+```
+
+登录方式以 agent 自己通过 ACP 给出的为准，agent-hub 不写死任何 agent：
+- **agent 自己处理**（例如打开浏览器）：agent-hub 交给它，等它完成。
+- **在终端里登录**：运行 agent 的启动命令加上它给出的参数（例如 Claude Code 的“Claude 订阅”“Anthropic Console”两种方式），在当前终端里完成；看板上点“登录”时，在新的终端窗口里运行 `agent-hub login 名字 --method ID`（WSL 里打开 Windows 控制台窗口；打不开时给出这条命令）。
+- **API key**：存进系统钥匙串（Windows 凭据管理器、macOS 钥匙串、Linux 的 Secret Service），启动配置只记下环境变量名；每一轮由运行器在沙箱外读出来交给 agent，不写进黑板、日志、配置文件或命令行参数；守护进程运行中保存的 key 下一轮就会用上。配置了的 key 不在钥匙串里时，即使 agent 自己有别的凭据，也显示为未登录（这一轮不会启动）。钥匙串不可用时直接报错，不会存成明文。WSL 里没有 Secret Service 时，可以自行安装 `keyring-wincred` 存进 Windows 凭据管理器。
+
+登录状态优先用 agent 的 `auth/status`（显示账号名，不显示邮箱）；agent 不支持时按能否新建会话判断。`agent-hub doctor --check` 也会检查。运行中登录失效时，守护进程把它标为“等待登录”，留言提示运行 `agent-hub login <名字>`，看板的 agent 栏会显示醒目的“登录”按钮；登录后自动继续。登录命令在沙箱外运行（它要打开浏览器、写 agent 自己的凭据）。
+
 ## 用量和额度
 
 每一轮结束后，agent-hub 记下 agent 经 ACP 报告的用量：本轮的 token 数（输入、输出、推理、缓存读写）、会话累计费用、上下文占用和模型。数据都来自 agent 自己；agent 没有报告的项记为未知，不估算。
@@ -319,6 +336,7 @@ agent-hub web
 | `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
 | `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入 agent”） |
 | `agent-hub msg "..." --task 3` / `--to worker` | 给 agent 留言 |
+| `agent-hub login [名字] [--all] [--method ID] [--api-key ENV]` | 登录状态；按 agent 给出的方式登录；API key 存进系统钥匙串 |
 | `agent-hub usage [--by agent/task/account] [--days N] [--runs]` | 用量和费用，以及各账号的额度窗口 |
 | `agent-hub events [-f]` | 事件流水 |
 | `agent-hub add-agent be-2 --role worker --types backend --agent <ID>` | 接入一个 agent 实例并指定角色；必须用 `--agent` 或 `--command` 指定用哪个 agent（没有默认值） |
@@ -404,6 +422,7 @@ src/agent_hub/
   adapters/      agent 适配器：通用适配器，以及需要额外步骤的 agent（目前是 Claude Code）
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
   merging.py     按固定版本合并：短事务登记和收尾，Git 合并在事务外执行，中断后恢复
+  auth.py        登录：登录状态、agent 自己的登录方式、终端登录、API key 存进系统钥匙串
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式
   compat.py      平台差异：进程存活检查、进程组、结束进程树、WSL 检测

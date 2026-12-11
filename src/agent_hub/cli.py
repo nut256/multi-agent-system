@@ -262,6 +262,110 @@ def cmd_add_agent(args: argparse.Namespace) -> None:
     print("确认它能启动、已登录：agent-hub doctor --check")
 
 
+STATE_ZH = {"authenticated": "已登录", "unauthenticated": "未登录", "not_required": "不需要登录", "unknown": "未知"}
+
+
+def _login_runtime(hub: Path, name: str) -> tuple[AgentRuntime, Any]:
+    roles = dict(configured_agents(hub))
+    if name not in roles:
+        raise SystemExit(f"没有名为 {name} 的 agent。可用：{', '.join(roles) or '无'}")
+    try:
+        runtime = AgentRuntime(read_launch(hub, name))
+    except LaunchMissing as e:
+        raise SystemExit(str(e)) from None
+    return runtime, runtime.context(hub, name, roles[name], hub.parent, probe=True)
+
+
+def _print_status(name: str, status: dict[str, Any]) -> None:
+    line = f"{name}：{STATE_ZH.get(status['state'], status['state'])}"
+    if status.get("accounts"):
+        line += f"（{'、'.join(status['accounts'])}）"
+    if status.get("error"):
+        line += f"，检查失败：{status['error']}"
+    print(line)
+    if status.get("missing_secrets"):
+        print(f"  系统钥匙串里还没有：{'、'.join(status['missing_secrets'])}（agent-hub login {name} --api-key <变量名>）")
+
+
+def cmd_login(args: argparse.Namespace) -> None:
+    """登录（#30 第 4 步）：查看状态，用 agent 自己给出的方式登录，或把 API key 存进系统钥匙串。"""
+    import getpass
+
+    from .acp_agents import save_launch
+    from .auth import (AuthError, authenticate, delete_secret, display_command, login_status, run_in_this_terminal,
+                       store_secret, terminal_command)
+
+    hub = find_db(args.db).parent
+    names = [n for n, _ in configured_agents(hub)] if args.all else [args.name]
+    if not args.all and not args.name:
+        raise SystemExit("请给出 agent 的名字，或用 --all 查看全部")
+    if args.all:
+        for name in names:
+            runtime, ctx = _login_runtime(hub, name)
+            _print_status(name, login_status(runtime, ctx))
+        return
+    name = args.name
+    runtime, ctx = _login_runtime(hub, name)
+    try:
+        if args.api_key:
+            value = getpass.getpass(f"{args.api_key} 的值（输入时不显示，存进系统钥匙串）：")
+            store_secret(runtime.secret_scope(), args.api_key, value)
+            launch = runtime.launch
+            launch["secret_env"] = sorted(set(launch.get("secret_env", [])) | {args.api_key})
+            save_launch(hub, name, launch)
+            print(f"已把 {args.api_key} 存进系统钥匙串；每一轮运行时交给 {name}（同一种 agent 的实例共用）。")
+            _print_status(name, login_status(runtime, ctx))
+            return
+        if args.remove_key:
+            removed = delete_secret(runtime.secret_scope(), args.remove_key)
+            launch = runtime.launch
+            launch["secret_env"] = [e for e in launch.get("secret_env", []) if e != args.remove_key]
+            save_launch(hub, name, launch)
+            print(f"已{'从系统钥匙串删除' if removed else '不再使用'} {args.remove_key}。")
+            return
+    except AuthError as e:
+        raise SystemExit(f"错误：{e}") from None
+    status = login_status(runtime, ctx)
+    _print_status(name, status)
+    if args.status or (status["state"] in ("authenticated", "not_required") and not args.method):
+        return
+    methods = status["methods"]
+    if not methods:
+        print(f"{name} 没有给出登录方式。请按它自己的说明登录，或用 --api-key 保存 API key。")
+        return
+    if args.method:
+        method = next((m for m in methods if m["id"] == args.method), None)
+        if method is None:
+            raise SystemExit(f"{name} 没有登录方式 {args.method}。可用：{', '.join(m['id'] for m in methods)}")
+    elif len(methods) == 1:
+        method = methods[0]
+    else:
+        print("登录方式：")
+        for i, m in enumerate(methods, 1):
+            print(f"  {i}. {m['name']}（{m['id']}）{'：' + m['description'] if m.get('description') else ''}")
+        if not sys.stdin.isatty():
+            print(f"用 agent-hub login {name} --method <ID> 选择一种。")
+            return
+        choice = input("选择（序号）：").strip()
+        if not choice.isdigit() or not 1 <= int(choice) <= len(methods):
+            raise SystemExit("没有选择登录方式")
+        method = methods[int(choice) - 1]
+    if method["type"] == "terminal":
+        command, env = terminal_command(runtime, ctx, method)
+        print(f"在这个终端里运行 {method['name']} 的登录命令：{display_command(command, method)}")
+        run_in_this_terminal(command, env)
+    else:
+        print(f"交给 {name} 处理 {method['name']}（它可能会打开浏览器），完成后回到这里……")
+        try:
+            authenticate(runtime, ctx, method["id"])
+        except Exception as e:  # noqa: BLE001
+            raise SystemExit(f"登录没有完成：{e}") from None
+    status = login_status(runtime, ctx)
+    _print_status(name, status)
+    if status["state"] != "authenticated":
+        raise SystemExit(1)
+
+
 def cmd_network(args: argparse.Namespace) -> None:
     """查看、增加、移除一个实例在沙箱里放行的域名。运行中的实例立即同步，下一个连接就按新列表判断。"""
     from .acp_agents import save_launch
@@ -578,11 +682,17 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         if not all(r.ok for r in requirements):
             line(None, f"{name} 登录", "启动条件不满足，未检查")
             continue
-        from .acp_runner import probe
+        from .auth import login_status
 
-        ctx = rt.context(hub, name, role, project, probe=True)
-        result = probe(rt.agent_command(), rt.agent_env(ctx), rt.session_meta(ctx))
-        line(result == "可以使用", f"{name} 登录", result)
+        status = login_status(rt, rt.context(hub, name, role, project, probe=True))
+        state = status["state"]
+        detail = STATE_ZH.get(state, state) + (f"（{'、'.join(status['accounts'])}）" if status.get("accounts") else "")
+        if status.get("error"):
+            detail += f"：{status['error']}"
+        elif state == "unauthenticated":
+            detail += f"，运行 agent-hub login {name}"
+        line(True if state in ("authenticated", "not_required") else (False if state == "unauthenticated" else None),
+             f"{name} 登录", detail)
     if agents and not args.check:
         line(None, "登录", "未检查；加 --check 会实际启动各 agent 握手确认")
     if problems:
@@ -928,6 +1038,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-sandbox", "--allow-unsandboxed", dest="no_sandbox", action="store_true",
                    help="无沙箱运行（agent-hub 无法限制它的文件和网络访问）")
 
+    s = sub.add_parser("login", help="查看登录状态，用 agent 自己的方式登录，或把 API key 存进系统钥匙串")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--all", action="store_true", help="查看所有实例的登录状态")
+    s.add_argument("--status", action="store_true", help="只看状态，不登录")
+    s.add_argument("--method", help="使用这个登录方式（agent 给出的 ID）")
+    s.add_argument("--api-key", metavar="ENV", help="把这个环境变量的值（例如 ANTHROPIC_API_KEY）存进系统钥匙串")
+    s.add_argument("--remove-key", metavar="ENV", help="从系统钥匙串删除，不再交给 agent")
+
     s = sub.add_parser("network", help="查看、增加、移除一个实例在沙箱里放行的域名（运行中的实例立即同步）")
     s.add_argument("name")
     s.add_argument("action", nargs="?", choices=["list", "add", "remove"], default="list")
@@ -1063,6 +1181,8 @@ def main(argv: list[str] | None = None) -> None:
             return cmd_add_agent(args)
         if args.cmd == "network":
             return cmd_network(args)
+        if args.cmd == "login":
+            return cmd_login(args)
         if args.cmd == "start":
             return cmd_start(args)
         if args.cmd == "policy":

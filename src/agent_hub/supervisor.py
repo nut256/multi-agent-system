@@ -217,6 +217,14 @@ class Supervisor:
     def runtime(self, slot: Slot) -> AgentRuntime:
         return AgentRuntime(slot.launch)
 
+    def _reload_launch(self, slot: Slot) -> None:
+        """每轮启动前重读启动配置：守护进程运行期间保存的 API key（secret_env）等改动在下一轮生效（#40 评审）。
+        读不到时沿用已有的配置。"""
+        try:
+            slot.launch = read_launch(self.hub_dir, slot.name)
+        except (LaunchMissing, OSError, ValueError):
+            pass
+
     def unsandboxed(self) -> list[str]:
         """接入时明确同意以无沙箱方式运行的 agent。"""
         return [s.name for s in self.slots.values() if not self.runtime(s).sandboxed]
@@ -250,6 +258,8 @@ class Supervisor:
                                           run_id=run["run_id"] if run is not None else None)
 
     def _launch(self, slot: Slot, keys: set[str], reason: str, now: float, run: dict[str, Any] | None = None) -> None:
+        if run is None:
+            self._reload_launch(slot)  # reviewer 在领取后已经重读过
         log_dir = self.hub_dir / LOG_DIR / slot.name
         slot.run_count += 1
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -381,7 +391,8 @@ class Supervisor:
             if not slot.auth_notified:
                 slot.auth_notified = True
                 self._notify_human(
-                    f"{slot.name} 的 agent 未登录或登录已失效。请在运行 agent-hub 的机器上登录（使用该 agent 自己的登录命令），"
+                    f"{slot.name} 的 agent 未登录或登录已失效。请在运行 agent-hub 的机器上运行 agent-hub login {slot.name}"
+                    "（或在看板的 agent 栏点“登录”），"
                     f"守护进程每 {AUTH_RETRY_S // 60} 分钟重试一次，登录后会自动继续。日志：{slot.log_path}"
                 )
             return
@@ -459,6 +470,7 @@ class Supervisor:
         paths = self.store.prepare_run(self.ws, slot.name, claim)
         claim["run_dir"] = str(paths["run_dir"])
         self.board.set_run_dir(claim["run_id"], claim["run_dir"])
+        self._reload_launch(slot)
         self.runtime(slot).prepare(self.context(slot, claim))
         self._launch(slot, set(), f"验收 S{sub['id']}（T{sub['task_id']}，运行 R{claim['run_id']}）", now, run=claim)
 

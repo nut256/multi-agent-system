@@ -20,6 +20,11 @@ FAKE_ACP_USAGE        "输入,输出[,缓存读,缓存写]"：本轮结束时在
 FAKE_ACP_COST         会话累计费用（美元），连同上下文占用和模型名在 usage_update 里报告
 FAKE_ACP_ACCOUNT      账号（邮箱）：发一条 auth/status_update，套餐名 Fake Pro
 FAKE_ACP_QUOTA        JSON：在 usage_update 的 _meta["agent-hub/rateLimit"] 里报告的额度信息
+FAKE_ACP_AUTH_FILE    登录状态文件：存在时算已登录，不存在时 session/new 返回“需要登录”
+FAKE_ACP_AUTH_METHODS 逗号分隔：terminal（客户端声明 auth.terminal 时给出，运行 agent --login 写登录文件）、
+                      agent（authenticate 时写登录文件）
+FAKE_ACP_AUTH_STATUS  非空时声明支持 auth/status，按登录文件回答
+FAKE_ACP_NEED_KEY     需要的环境变量名：没有这个环境变量时 session/new 返回“需要登录”（测试 API key）
 """
 
 from __future__ import annotations
@@ -54,12 +59,46 @@ class FakeAgent:
 
     async def initialize(self, protocol_version: int, client_capabilities: Any = None, client_info: Any = None,
                          **kwargs: Any) -> InitializeResponse:
+        from acp.schema import AgentAuthCapabilities, AuthMethodAgent, AuthStatusCapabilities, TerminalAuthMethod
+
         self.record["client_capabilities"] = client_capabilities.model_dump(mode="json", by_alias=True) \
             if client_capabilities else None
-        return InitializeResponse(protocol_version=protocol_version, agent_capabilities=AgentCapabilities())
+        kinds = [k for k in os.environ.get("FAKE_ACP_AUTH_METHODS", "").split(",") if k]
+        terminal_ok = bool(client_capabilities and client_capabilities.auth and client_capabilities.auth.terminal)
+        methods: list[Any] = []
+        if "terminal" in kinds and terminal_ok:
+            methods.append(TerminalAuthMethod(id="term-login", name="终端登录", description="在终端里登录",
+                                              args=["--login"], env={"FAKE_LOGIN_VIA": "terminal"}))
+        if "agent" in kinds:
+            methods.append(AuthMethodAgent(id="agent-login", name="浏览器登录"))
+        caps = AgentCapabilities(auth=AgentAuthCapabilities(status=AuthStatusCapabilities())) \
+            if os.environ.get("FAKE_ACP_AUTH_STATUS") else AgentCapabilities()
+        return InitializeResponse(protocol_version=protocol_version, agent_capabilities=caps, auth_methods=methods)
+
+    def _logged_in(self) -> bool:
+        need = os.environ.get("FAKE_ACP_NEED_KEY")
+        if need and not os.environ.get(need):
+            return False
+        path = os.environ.get("FAKE_ACP_AUTH_FILE")
+        return not path or os.path.exists(path)
+
+    async def authenticate(self, method_id: str, **kwargs: Any) -> Any:
+        path = os.environ.get("FAKE_ACP_AUTH_FILE")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(method_id)
+        return None
+
+    async def auth_status(self, **kwargs: Any) -> Any:
+        from acp.schema import AuthAccount, AuthStatusResponse
+
+        if not self._logged_in():
+            return AuthStatusResponse(state="unauthenticated")
+        return AuthStatusResponse(state="authenticated", accounts=[AuthAccount(label="Fake Pro", active=True,
+                                                                               email="secret@example.com")])
 
     async def new_session(self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any) -> NewSessionResponse:
-        if os.environ.get("FAKE_ACP_AUTH"):
+        if os.environ.get("FAKE_ACP_AUTH") or not self._logged_in():
             raise RequestError.auth_required()
         self.record.update({
             "cwd": cwd, "process_cwd": os.getcwd(),
@@ -189,7 +228,14 @@ class FakeAgent:
 
 
 def main() -> None:
-    asyncio.run(acp.run_agent(FakeAgent()))
+    if "--login" in sys.argv:  # terminal 类型的登录：交互地运行 agent 加上方法给出的参数
+        path = os.environ.get("FAKE_ACP_AUTH_FILE")
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(os.environ.get("FAKE_LOGIN_VIA", "terminal"))
+        print("假 agent：已登录")
+        return
+    asyncio.run(acp.run_agent(FakeAgent(), use_unstable_protocol=True))
 
 
 if __name__ == "__main__":

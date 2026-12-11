@@ -114,10 +114,11 @@ def test_generic_start_executes_foreground_turn(generic_project, monkeypatch):
 
 
 def test_doctor_probes_configured_generic_agents(generic_project, monkeypatch, capsys):
-    import agent_hub.acp_runner as runner
 
     probed = []
-    monkeypatch.setattr(runner, "probe", lambda *args, **kw: probed.append(args) or "可以使用")
+    monkeypatch.setattr("agent_hub.auth.login_status",
+                        lambda rt, ctx, **k: probed.append((rt.agent_command(), rt.agent_env(ctx), rt.session_meta(ctx)))
+                        or {"state": "authenticated", "accounts": [], "methods": []})
     cli.main(["doctor", str(generic_project.parent), "--check"])
     assert len(probed) == 3
     assert all(args[0] == [sys.executable, str(FAKE)] and args[1] == {} and args[2] == {} for args in probed)

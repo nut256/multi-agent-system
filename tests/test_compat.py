@@ -190,7 +190,6 @@ def test_doctor_before_any_agent_is_connected(tmp_path, monkeypatch, capsys):
 @pytest.mark.skipif(compat.IS_WINDOWS, reason="假的命令用 shell 脚本实现")
 def test_doctor_checks_what_each_connected_agent_needs(tmp_path, monkeypatch, capsys):
     """只检查项目里实际接入的 agent：通用 agent 只看启动命令和登录；需要额外条件的由适配器声明。"""
-    import agent_hub.acp_runner as runner
     import agent_hub.cli as cli
 
     proj = tmp_path / "proj"
@@ -204,11 +203,13 @@ def test_doctor_checks_what_each_connected_agent_needs(tmp_path, monkeypatch, ca
     fake_bin(tmp_path, monkeypatch, dsh="exit 0", **NO_CLAUDE)
     monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     probed = []
-    monkeypatch.setattr(runner, "probe", lambda *a, **k: probed.append(a) or "可以使用")
+    monkeypatch.setattr("agent_hub.auth.login_status",
+                        lambda rt, ctx, **k: probed.append((rt.agent_command(), rt.agent_env(ctx), rt.session_meta(ctx)))
+                        or {"state": "authenticated", "accounts": [], "methods": []})
     capsys.readouterr()
     cli.main(["doctor", str(proj), "--check"])
     out = capsys.readouterr().out
-    assert "✓ lead 启动命令" in out and "✓ dev 登录：可以使用" in out and "环境检查通过" in out
+    assert "✓ lead 启动命令" in out and "✓ dev 登录：已登录" in out and "环境检查通过" in out
     assert "Claude" not in out and "bubblewrap" not in out  # 不要求任何其他 agent 的东西
     assert len(probed) == 2 and all(args[0][0] == "dsh" and args[2] == {} for args in probed)
 
@@ -227,7 +228,6 @@ def test_doctor_checks_what_each_connected_agent_needs(tmp_path, monkeypatch, ca
 @pytest.mark.parametrize("version, ok", [("18.19.1", False), ("22.4.0", True), ("24.1.0", True)])
 def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
     """Claude Code 的 ACP 适配器要求 Node.js 22 以上（#25），由它的适配器声明；版本不够时不去确认登录。"""
-    import agent_hub.acp_runner as runner
     import agent_hub.cli as cli
 
     proj = tmp_path / "proj"
@@ -237,7 +237,9 @@ def test_doctor_checks_node_version(tmp_path, monkeypatch, capsys, version, ok):
     fake_bin(tmp_path, monkeypatch, node=f"echo {version}")
     monkeypatch.setattr(cli, "platform_problems", lambda project, **kw: (None, []))
     probed = []
-    monkeypatch.setattr(runner, "probe", lambda *a, **k: probed.append(a) or "可以使用")
+    monkeypatch.setattr("agent_hub.auth.login_status",
+                        lambda rt, ctx, **k: probed.append((rt.agent_command(), rt.agent_env(ctx), rt.session_meta(ctx)))
+                        or {"state": "authenticated", "accounts": [], "methods": []})
     if ok:
         cli.main(["doctor", str(proj), "--check"])
     else:

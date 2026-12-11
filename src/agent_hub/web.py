@@ -92,7 +92,14 @@ class Dashboard:
             },
             "last_event_id": b.last_event_id(),
             "db_path": b.path,
+            "usage": {"by_agent": {r["key"]: r for r in b.usage_summary("agent")}, "quotas": b.list_quotas()},
         }
+
+    def usage(self, q: dict[str, list[str]]) -> dict[str, Any]:
+        b = self.board
+        return {"by_agent": b.usage_summary("agent"), "by_task": b.usage_summary("task"),
+                "by_account": b.usage_summary("account"), "quotas": b.list_quotas(),
+                "recent": b.usage_records(limit=50)}
 
     def goal(self, goal_id: int) -> dict[str, Any]:
         g = self.board.get_goal(goal_id)
@@ -170,6 +177,7 @@ def build_routes(d: Dashboard) -> list[Route]:
         r("GET", r"/api/goals/(\d+)", lambda q, gid: d.goal(int(gid))),
         r("GET", r"/api/tasks/(\d+)", lambda q, tid: d.task(int(tid))),
         r("GET", "/api/events", get_events),
+        r("GET", "/api/usage", d.usage),
         r("GET", "/api/inbox", lambda q: {"messages": b.human_messages(include_read=True, mark_read=False, limit=50)}),
         r("POST", "/api/inbox/read", lambda body: {"messages": b.human_messages(mark_read=True)}),
         r("POST", "/api/goals", create_goal),

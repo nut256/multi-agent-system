@@ -107,6 +107,10 @@ class Slot:
     limit_notified: bool = False
     auth_notified: bool = False
     launch: dict[str, Any] = field(default_factory=dict)  # .agent-hub/launch/<名字>.json
+    result_path: Path | None = None  # 本轮的结构化结果（运行器写入，结束后记进黑板）
+    started_iso: str | None = None
+    task_at_start: int | None = None  # 这一轮只涉及一个任务时记下（用量按任务汇总）
+    quota_notified: bool = False
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
 
 
@@ -222,7 +226,8 @@ class Supervisor:
             return Path(run["run_dir"])  # 运行目录在领取后、启动前已经建好
         return worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
 
-    def command(self, slot: Slot, run: dict[str, Any] | None = None, prompt: str | None = None) -> list[str]:
+    def command(self, slot: Slot, run: dict[str, Any] | None = None, prompt: str | None = None,
+                result_path: Path | None = None) -> list[str]:
         cfg = json.loads(json.dumps(slot.mcp_config))
         args = cfg["mcpServers"]["agent-hub"]["args"]
         types = self.board.get_agent(slot.name)["types"]
@@ -237,7 +242,8 @@ class Supervisor:
             args += ["--mode", "cycle"]
             prompt = prompt or CYCLE_PROMPT
         runtime = self.runtime(slot)
-        return runtime.command(self.context(slot, run), cfg["mcpServers"]["agent-hub"], prompt)
+        return runtime.command(self.context(slot, run), cfg["mcpServers"]["agent-hub"], prompt,
+                               str(result_path) if result_path else None)
 
     def context(self, slot: Slot, run: dict[str, Any] | None = None):
         return self.runtime(slot).context(self.hub_dir, slot.name, slot.role, self.agent_cwd(slot, run),
@@ -248,6 +254,9 @@ class Supervisor:
         slot.run_count += 1
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         slot.log_path = log_dir / f"{stamp}-{slot.run_count:04d}.log"
+        slot.result_path = slot.log_path.with_suffix(".result.json")
+        slot.started_iso = self.board._now()
+        slot.task_at_start = run["submission"]["task_id"] if run is not None else self._single_task(keys)
         log_dir.mkdir(parents=True, exist_ok=True)
         cwd = self.agent_cwd(slot, run)
         if run is None:
@@ -258,7 +267,8 @@ class Supervisor:
             log.flush()
             try:
                 slot.proc = subprocess.Popen(
-                    self.command(slot, run), cwd=cwd, stdin=subprocess.DEVNULL, env=safe_python_env(cwd=cwd),
+                    self.command(slot, run, result_path=slot.result_path), cwd=cwd, stdin=subprocess.DEVNULL,
+                    env=safe_python_env(cwd=cwd),
                     stdout=log, stderr=subprocess.STDOUT, **new_group_kwargs(),
                 )
                 if run is not None:
@@ -297,8 +307,54 @@ class Supervisor:
     def _notify_human(self, content: str) -> None:
         self.board.post_message("supervisor", content, recipient=HUMAN)
 
+    @staticmethod
+    def _single_task(keys: set[str]) -> int | None:
+        """这一轮开始时只涉及一个任务的话，返回它（用量按任务汇总；涉及多个时不归到某一个任务）。"""
+        ids = {int(k.split(":")[1]) for k in keys if k.startswith(("task:", "escalated:", "merge:", "assign:"))}
+        return ids.pop() if len(ids) == 1 else None
+
+    def _record_usage(self, slot: Slot, run: dict[str, Any] | None) -> None:
+        """把运行器写下的结构化结果记进黑板：用量，以及账号的额度窗口。"""
+        path, slot.result_path = slot.result_path, None
+        if path is None or not path.exists():
+            return
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        try:
+            self.board.record_usage(slot.name, "review" if run is not None else "cycle", result,
+                                    task_id=slot.task_at_start, review_run_id=run["run_id"] if run else None,
+                                    started_at=slot.started_iso)
+            windows = self.runtime(slot).adapter.parse_quota(result.get("limited") or result.get("rate_limit"))
+            account = result.get("account") or {}
+            if windows or account.get("key"):
+                self.board.set_quota(account.get("key") or f"agent:{slot.name}", slot.name, windows,
+                                     label=account.get("label", ""))
+        finally:
+            path.unlink(missing_ok=True)
+
+    def _quota_wait(self, slot: Slot, now: float) -> bool:
+        """这个实例所属的额度（同一账号的实例共用）已经用完：不启动，等到重置时间。返回是否在等。"""
+        quota = self.board.quota_for_agent(slot.name)
+        until = (quota or {}).get("blocked_until")
+        if not until or until <= time.time():
+            slot.quota_notified = False
+            return False
+        delay = until - time.time() + 60
+        slot.next_allowed = now + delay
+        resume_at = datetime.fromtimestamp(until).strftime("%m-%d %H:%M")
+        shared = [a for a in quota["agents"] if a != slot.name]
+        self.board.set_runtime(slot.name, state="rate_limited",
+                               detail=f"额度已用完，约 {resume_at} 重置后再拉起" + (f"（与 {', '.join(shared)} 共用账号）" if shared else ""))
+        if not slot.quota_notified and not slot.limit_notified:  # 刚因为用量上限结束的那一轮已经通知过
+            slot.quota_notified = True
+            self._notify_human(f"{slot.name} 所在账号的额度已用完，守护进程会在约 {resume_at} 重置后自动继续，不需要处理。")
+        return True
+
     def _finish(self, slot: Slot, code: int, now: float, timed_out: bool = False, launch_error: str | None = None) -> None:
         slot.proc = None
+        self._record_usage(slot, slot.run)
         no_result = self._close_run(slot, code, timed_out, launch_error)
         ok = code == 0 and not timed_out and not no_result
         slot.last_exit_ok = ok
@@ -378,6 +434,8 @@ class Supervisor:
                 continue
             if now < slot.next_allowed:
                 self.board.set_runtime(slot.name)
+                continue
+            if self._quota_wait(slot, now):
                 continue
             try:
                 if slot.role == Role.REVIEWER:

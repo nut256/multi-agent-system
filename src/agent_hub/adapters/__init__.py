@@ -85,9 +85,33 @@ class Adapter:
     def session_meta(self, ctx: RunContext, launch: dict[str, Any]) -> dict[str, Any]:
         return {}
 
+    def parse_quota(self, raw: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """把 agent 报告的额度信息整理成窗口列表 [{name, utilization, resets_at, status}]。
+
+        公共格式（agent-hub/rateLimit）：可以带 windows（列表，或 {名字: {...}}），每个窗口有 utilization（0–1）、
+        resetsAt（Unix 秒）、status；没有 windows 时，整条信息算一个窗口。不认识的格式返回空列表（额度未知）。
+        """
+        if not isinstance(raw, dict):
+            return []
+        windows = raw.get("windows")
+        if isinstance(windows, dict):
+            items = [(name, w) for name, w in windows.items() if isinstance(w, dict)]
+        elif isinstance(windows, list):
+            items = [(w.get("name") or f"window{i + 1}", w) for i, w in enumerate(windows) if isinstance(w, dict)]
+        else:
+            items = [(raw.get("rateLimitType") or raw.get("name") or "limit", raw)]
+        return [_window(name, w) for name, w in items]
+
     def limit_from_text(self, text: str, now: datetime | None = None) -> float | None:
         """只有输出文字里才有额度信息的 agent，按文字识别距离重置的秒数；默认不识别。"""
         return None
+
+
+def _window(name: str, w: dict[str, Any]) -> dict[str, Any]:
+    utilization = w.get("utilization")
+    resets = w.get("resetsAt", w.get("resets_at"))
+    return {"name": str(name), "utilization": float(utilization) if isinstance(utilization, (int, float)) else None,
+            "resets_at": resets if isinstance(resets, (int, float)) else None, "status": w.get("status")}
 
 
 GENERIC = Adapter()

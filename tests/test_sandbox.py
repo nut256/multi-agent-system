@@ -362,10 +362,10 @@ def test_foreground_review_ignores_packages_planted_in_the_run_dir(project, tmp_
     marker = tmp_path / "PLANTED-CODE-RAN"
     original = Supervisor.command
 
-    def plant_then_command(self, slot, run=None, prompt=None):
+    def plant_then_command(self, slot, run=None, prompt=None, **kwargs):
         if run is not None:
             _plant(Path(run["run_dir"]), marker)  # 运行目录建好之后、运行器启动之前放进去
-        return original(self, slot, run, prompt)
+        return original(self, slot, run, prompt, **kwargs)
 
     monkeypatch.setattr(Supervisor, "command", plant_then_command)
     close = Supervisor._close_run

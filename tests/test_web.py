@@ -125,3 +125,12 @@ def test_inbox_and_events(web):
     later = req("GET", f"/api/events?after={first['last_event_id']}")[1]
     assert [e["kind"] for e in later["events"]] == ["goal_created"]
     assert req("GET", "/api/events?after=abc")[0] == 400
+
+
+def test_webui_never_passes_a_string_as_style():
+    """h() 用 CSSOM 设置样式（Object.assign(el.style, v)），传字符串会抛错、整个看板显示“连不上看板服务”。"""
+    import re
+    from pathlib import Path
+
+    app = (Path(__file__).resolve().parents[1] / "src" / "agent_hub" / "webui" / "app.js").read_text(encoding="utf-8")
+    assert not re.search(r"style:\s*[`'\"]", app), "style 要传对象，例如 { width: '50%' }"

@@ -57,7 +57,7 @@ class AgentRuntime:
     def session_meta(self, ctx: RunContext) -> dict[str, Any]:
         return {**self.launch.get("session_meta", {}), **self.adapter.session_meta(ctx, self.launch)}
 
-    def spec(self, ctx: RunContext, mcp: dict[str, Any], prompt: str) -> dict[str, Any]:
+    def spec(self, ctx: RunContext, mcp: dict[str, Any], prompt: str, result_path: str | None = None) -> dict[str, Any]:
         result: dict[str, Any] = {
             "agent": {"command": self.agent_command(), "env": self.agent_env(ctx)},
             "cwd": str(ctx.cwd),
@@ -65,6 +65,8 @@ class AgentRuntime:
             "mcp": {"name": "agent-hub", "command": mcp["command"], "args": mcp["args"], "env": mcp.get("env", {})},
             "session_meta": self.session_meta(ctx),
         }
+        if result_path:
+            result["result_path"] = result_path
         require_mode = self.launch.get("require_mode") or self.adapter.require_mode
         if require_mode:
             result["require_mode"] = require_mode
@@ -98,8 +100,8 @@ class AgentRuntime:
                  "- 本机服务（127.0.0.1）可以正常启动和访问。"]
         return "\n".join(lines)
 
-    def command(self, ctx: RunContext, mcp: dict[str, Any], prompt: str) -> list[str]:
-        spec = self.spec(ctx, mcp, prompt + self.environment_note(ctx))
+    def command(self, ctx: RunContext, mcp: dict[str, Any], prompt: str, result_path: str | None = None) -> list[str]:
+        spec = self.spec(ctx, mcp, prompt + self.environment_note(ctx), result_path)
         from .compat import SAFE_PYTHON
 
         return [sys.executable, *SAFE_PYTHON, "-m", "agent_hub.acp_runner", "--spec", json.dumps(spec, ensure_ascii=False)]

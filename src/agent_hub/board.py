@@ -195,6 +195,41 @@ CREATE TABLE IF NOT EXISTS merge_ops (
 );
 -- 同一个仓库同一时间只有一个合并在进行
 CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_ops_running ON merge_ops(status) WHERE status='running';
+-- 用量（#30 第 3 步）：每一轮一条，数据来自 agent 经 ACP 报告的用量；agent 没有报告的项为空（不是 0）
+CREATE TABLE IF NOT EXISTS usage_records (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent              TEXT NOT NULL,
+    kind               TEXT NOT NULL,      -- cycle（处理待办）/ review（一次验收）
+    task_id            INTEGER,            -- 这一轮只涉及一个任务时记下（多个任务时为空）
+    review_run_id      INTEGER,
+    started_at         TEXT,
+    finished_at        TEXT NOT NULL,
+    exit_code          INTEGER,
+    stop_reason        TEXT,
+    input_tokens       INTEGER,
+    output_tokens      INTEGER,
+    thought_tokens     INTEGER,
+    cache_read_tokens  INTEGER,
+    cache_write_tokens INTEGER,
+    total_tokens       INTEGER,
+    cost_amount        REAL,
+    cost_currency      TEXT,
+    context_used       INTEGER,
+    context_size       INTEGER,
+    model              TEXT,
+    account_key        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_usage_agent ON usage_records(agent);
+CREATE INDEX IF NOT EXISTS idx_usage_task ON usage_records(task_id);
+-- 额度来源：同一个账号的实例共用一条（source 是不可逆的账号标识；不知道账号时是 agent:<名字>）
+CREATE TABLE IF NOT EXISTS quotas (
+    source        TEXT PRIMARY KEY,
+    label         TEXT NOT NULL DEFAULT '',
+    agents        TEXT NOT NULL DEFAULT '[]',
+    windows       TEXT NOT NULL DEFAULT '[]',  -- [{name, utilization, resets_at, status}]
+    blocked_until REAL,                        -- 有窗口已用完时，最晚的重置时间（Unix 秒）
+    updated_at    TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
@@ -434,6 +469,101 @@ class Board:
                 self._log(who, "merge_failed", f"M{op_id}：{detail}", goal_id=t["goal_id"], task_id=op["task_id"])
                 task = self.get_task(op["task_id"])
             return task
+
+    # ------------------------------------------------------------------ 用量和额度（#30 第 3 步）
+
+    def record_usage(self, agent: str, kind: str, result: dict[str, Any], *, task_id: int | None = None,
+                     review_run_id: int | None = None, started_at: str | None = None) -> dict[str, Any]:
+        """记录一轮的用量（运行器的结构化结果）。agent 没有报告的项保持为空。"""
+        usage = result.get("usage") or {}
+        cost = result.get("cost") or {}
+        context = result.get("context") or {}
+        account = result.get("account") or {}
+        values = {
+            "agent": agent, "kind": kind, "task_id": task_id, "review_run_id": review_run_id,
+            "started_at": started_at, "finished_at": result.get("finished_at") or self._now(),
+            "exit_code": result.get("exit_code"), "stop_reason": result.get("stop_reason"),
+            "input_tokens": usage.get("inputTokens"), "output_tokens": usage.get("outputTokens"),
+            "thought_tokens": usage.get("thoughtTokens"), "cache_read_tokens": usage.get("cachedReadTokens"),
+            "cache_write_tokens": usage.get("cachedWriteTokens"), "total_tokens": usage.get("totalTokens"),
+            "cost_amount": cost.get("amount"), "cost_currency": cost.get("currency"),
+            "context_used": context.get("used"), "context_size": context.get("size"),
+            "model": result.get("model"), "account_key": account.get("key"),
+        }
+        with self._tx():
+            cur = self.conn.execute(
+                f"INSERT INTO usage_records ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+                tuple(values.values()))
+            return dict(self._q1("SELECT * FROM usage_records WHERE id=?", cur.lastrowid))
+
+    def usage_records(self, agent: str | None = None, task_id: int | None = None, since: str | None = None,
+                      limit: int = 200) -> list[dict[str, Any]]:
+        sql, params = "SELECT * FROM usage_records WHERE 1=1", []
+        for col, op, val in (("agent", "=", agent), ("task_id", "=", task_id), ("finished_at", ">=", since)):
+            if val is not None:
+                sql += f" AND {col} {op} ?"
+                params.append(val)
+        return [dict(r) for r in self._q(sql + " ORDER BY id DESC LIMIT ?", *params, limit)]
+
+    def usage_summary(self, by: str = "agent", since: str | None = None) -> list[dict[str, Any]]:
+        """按 agent / 任务 / 账号汇总。tokens 和费用只汇总 agent 报告了的轮次；reported 是报告了用量的轮次数。"""
+        col = {"agent": "agent", "task": "task_id", "account": "account_key"}[by]
+        where = "WHERE finished_at >= ?" if since else ""
+        rows = self._q(
+            f"""SELECT {col} AS key, COUNT(*) AS runs, COUNT(total_tokens) AS reported,
+                       SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                       SUM(thought_tokens) AS thought_tokens, SUM(cache_read_tokens) AS cache_read_tokens,
+                       SUM(cache_write_tokens) AS cache_write_tokens, SUM(total_tokens) AS total_tokens,
+                       SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) AS failed, MAX(finished_at) AS last_at
+                FROM usage_records {where} GROUP BY {col} ORDER BY total_tokens DESC""", *([since] if since else []))
+        out = []
+        for r in rows:
+            d = dict(r)
+            costs = self._q(f"SELECT cost_currency AS currency, SUM(cost_amount) AS amount FROM usage_records "
+                            f"WHERE {col} IS ? AND cost_amount IS NOT NULL {'AND finished_at >= ?' if since else ''} "
+                            f"GROUP BY cost_currency", r["key"], *([since] if since else []))
+            d["costs"] = [dict(c) for c in costs]
+            d["cost_reported"] = self._q1(f"SELECT COUNT(cost_amount) FROM usage_records WHERE {col} IS ? "
+                                          f"{'AND finished_at >= ?' if since else ''}", r["key"], *([since] if since else []))[0]
+            out.append(d)
+        return out
+
+    def set_quota(self, source: str, agent: str, windows: list[dict[str, Any]], label: str = "") -> dict[str, Any]:
+        """更新一个额度来源（账号）的窗口。有窗口已用完（状态不是 allowed）时记下最晚的重置时间。"""
+        blocked = [w.get("resets_at") or 0 for w in windows if w.get("status") not in (None, "allowed", "allowed_warning")]
+        blocked_until = max(blocked) if blocked else None
+        with self._tx():
+            row = self._q1("SELECT agents, label FROM quotas WHERE source=?", source)
+            agents = sorted(set(json.loads(row["agents"]) if row else []) | {agent})
+            self.conn.execute(
+                "INSERT INTO quotas (source, label, agents, windows, blocked_until, updated_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(source) DO UPDATE SET label=excluded.label, agents=excluded.agents, windows=excluded.windows, "
+                "blocked_until=excluded.blocked_until, updated_at=excluded.updated_at",
+                (source, label or (row["label"] if row else ""), json.dumps(agents), json.dumps(windows, ensure_ascii=False),
+                 blocked_until, self._now()))
+            # 同一个实例换了账号时，从旧的额度来源里去掉
+            for other in self._q("SELECT source, agents FROM quotas WHERE source != ?", source):
+                names = json.loads(other["agents"])
+                if agent in names:
+                    self.conn.execute("UPDATE quotas SET agents=? WHERE source=?",
+                                      (json.dumps([n for n in names if n != agent]), other["source"]))
+        return self.quota(source)
+
+    def quota(self, source: str) -> dict[str, Any] | None:
+        r = self._q1("SELECT * FROM quotas WHERE source=?", source)
+        if r is None:
+            return None
+        return {**dict(r), "agents": json.loads(r["agents"]), "windows": json.loads(r["windows"])}
+
+    def quota_for_agent(self, agent: str) -> dict[str, Any] | None:
+        """这个实例所属的额度来源（同账号的实例共用）。不知道时返回 None。"""
+        for r in self._q("SELECT source, agents FROM quotas ORDER BY updated_at DESC"):
+            if agent in json.loads(r["agents"]):
+                return self.quota(r["source"])
+        return None
+
+    def list_quotas(self) -> list[dict[str, Any]]:
+        return [self.quota(r["source"]) for r in self._q("SELECT source FROM quotas ORDER BY source")]
 
     def running_merge_ops(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self._q("SELECT * FROM merge_ops WHERE status='running'")]

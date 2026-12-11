@@ -540,7 +540,7 @@ function renderAgents() {
   const list = clear($("agent-list"));
   const agents = state.overview.agents;
   if (!agents.length) {
-    list.append(h("li", { class: "muted-text" }, "还没有 agent 接入。用 agent-hub init 生成配置后启动 agent。"));
+    list.append(h("li", { class: "muted-text" }, "还没有 agent 接入。用 agent-hub agents scan --check 查看本机的 agent，再用 agent-hub add-agent 接入。"));
     return;
   }
   for (const a of agents) {
@@ -559,7 +559,46 @@ function renderAgents() {
           h("button", { class: "btn-link", type: "button", onclick: () => editTypes(a) }, "修改")) : null,
         h("div", { class: "line" }, ...line),
         runtimeLine(a.runtime),
+        usageLine((state.overview.usage || {}).by_agent?.[a.name]),
       )));
+  }
+  renderQuotas();
+}
+
+function tokens(n) {
+  if (n == null) return "-";
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n);
+}
+
+/** 用量（#30 第 3 步）：数据来自 agent 自己报告的用量；没有报告的不估算。 */
+function usageLine(u) {
+  if (!u) return null;
+  const cost = u.costs.length ? u.costs.map((c) => `${c.amount.toFixed(2)} ${c.currency}`).join(" + ") : "未报告";
+  const title = `共 ${u.runs} 轮，其中 ${u.reported} 轮报告了用量、${u.cost_reported} 轮报告了费用\n` +
+    `输入 ${tokens(u.input_tokens)} · 输出 ${tokens(u.output_tokens)} · 缓存读 ${tokens(u.cache_read_tokens)} · 缓存写 ${tokens(u.cache_write_tokens)}`;
+  return h("div", { class: "line", title },
+    h("span", {}, `用量：${tokens(u.total_tokens)} tokens`),
+    h("span", {}, `· 费用 ${cost}${u.costs.length && u.cost_reported < u.runs ? "（部分）" : ""}`));
+}
+
+function renderQuotas() {
+  const quotas = (state.overview.usage || {}).quotas || [];
+  $("quota-panel").hidden = !quotas.length;
+  const list = clear($("quota-list"));
+  for (const q of quotas) {
+    const name = q.label || (q.source.startsWith("agent:") ? q.source.slice(6) : "未知账号");
+    const blocked = q.blocked_until && q.blocked_until * 1000 > Date.now();
+    const rows = q.windows.length ? q.windows.map((w) => {
+      const pct = w.utilization == null ? null : Math.round(w.utilization * 100);
+      const reset = w.resets_at ? `${fullTime(new Date(w.resets_at * 1000).toISOString())} 重置` : "";
+      return h("div", { class: "quota-window" },
+        h("div", { class: "line" }, h("span", {}, w.name), h("span", {}, pct == null ? "占用未知" : `${pct}%`), h("span", { class: "muted-text" }, reset)),
+        h("div", { class: "bar" }, h("div", { class: `fill ${pct != null && pct >= 90 ? "high" : ""}`, style: { width: `${pct ?? 0}%` } })));
+    }) : [h("div", { class: "line muted-text" }, "agent 没有提供额度信息")];
+    list.append(h("li", { class: "quota" },
+      h("div", { class: "name" }, name, blocked ? h("span", { class: "tag warn" }, "已用完") : null),
+      h("div", { class: "line muted-text" }, q.agents.join("、")),
+      ...rows));
   }
 }
 

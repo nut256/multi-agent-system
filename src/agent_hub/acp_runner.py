@@ -14,6 +14,7 @@ spec 字段：
   session_meta  新建会话时的 _meta（由适配器提供，例如某个 agent 的扩展选项）
   require_mode  会话必须处于的权限模式（例如 "default"）；切换不过去就放弃本轮
   rate_limit_meta_key  usage_update 的 _meta 里额度信息的键（由适配器提供；公共键 agent-hub/rateLimit 总是读取）
+  result_path   本轮结束时把结构化结果（结束原因、用量、费用、额度、账号标识）写到这个文件（JSON），供守护进程记录
   sandbox       {"settings", "srt", "tmp"}：在 agent-hub 的沙箱（srt）里运行 agent。MCP 服务留在沙箱外，
                 运行器开一个只给本轮用的转发口，沙箱里的 agent 经 mcp_bridge 连回来；需要授权的操作一律允许
                 （沙箱才是边界）。没有这一项时 agent 无沙箱运行，需要授权的操作一律拒绝。
@@ -72,6 +73,14 @@ class RunnerClient:
         self.tool_titles: dict[str, str] = {}
         self.rate_limit: dict[str, Any] | None = None
         self.rate_limit_meta_key = rate_limit_meta_key
+        self.raw_limit: dict[str, Any] | None = None  # 最近一次的额度信息（原样，含未用完时的窗口占用）
+        self.context: dict[str, int] | None = None  # 上下文占用 {used, size}
+        self.cost: dict[str, Any] | None = None  # 会话累计费用 {amount, currency}
+        self.model: str | None = None
+        self.account: dict[str, str] | None = None  # {key: 不可逆的账号标识, label: 套餐等，不含邮箱}
+        self.usage: dict[str, Any] | None = None  # 本轮的 token 数（PromptResponse.usage）
+        self.stop_reason: str | None = None
+        self.limited: dict[str, Any] | None = None  # 本轮因额度用完而结束时的额度信息
 
     def flush_text(self) -> None:
         if self._text:
@@ -117,17 +126,45 @@ class RunnerClient:
                 out(f"[{'工具失败' if update.status == 'failed' else '工具'}] {title}")
         elif kind == "usage_update":
             meta = getattr(update, "field_meta", None) or {}
+            if getattr(update, "used", None) is not None:
+                self.context = {"used": update.used, "size": getattr(update, "size", None)}
+            cost = getattr(update, "cost", None)
+            if cost is not None:
+                self.cost = {"amount": cost.amount, "currency": cost.currency}
+            model = next((v for k, v in meta.items() if k.endswith("/model") and isinstance(v, str)), None)
+            self.model = model or self.model
             limit = meta.get("agent-hub/rateLimit")
             if not isinstance(limit, dict) and self.rate_limit_meta_key:
                 limit = meta.get(self.rate_limit_meta_key)
             if isinstance(limit, dict):
+                self.raw_limit = limit
                 self.rate_limit = _normalize_limit(limit)
 
     async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
-        pass
+        if method.endswith("auth/status_update"):  # 账号信息：只保留不可逆的标识（判断共用额度）和套餐名，不存邮箱
+            self.account = _account(params) or self.account
+
+    def result(self) -> dict[str, Any]:
+        """本轮的结构化结果（不含结束原因和退出码，由 run 补上）。"""
+        return {"stop_reason": self.stop_reason, "usage": self.usage, "context": self.context, "cost": self.cost,
+                "model": self.model, "rate_limit": self.raw_limit, "limited": self.limited, "account": self.account}
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         return {}
+
+
+def _account(params: dict[str, Any]) -> dict[str, str] | None:
+    import hashlib
+
+    status = params.get("authStatus") if isinstance(params, dict) else None
+    if not isinstance(status, dict):
+        return None
+    account = status.get("account") if isinstance(status.get("account"), dict) else {}
+    ident = account.get("email") or account.get("id") or account.get("organization")
+    if not ident:
+        return None
+    return {"key": hashlib.sha256(str(ident).encode()).hexdigest()[:16],
+            "label": str(account.get("plan") or status.get("label") or "")}
 
 
 def _limit_hit(limit: dict[str, Any] | None) -> bool:
@@ -241,11 +278,13 @@ def _report_auth(error: Exception) -> int:
     return EXIT_AUTH
 
 
-async def run(spec: dict[str, Any]) -> int:
+async def run(spec: dict[str, Any], state: dict[str, Any] | None = None) -> int:
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
     sandbox = spec.get("sandbox")
     client = RunnerClient(spec.get("rate_limit_meta_key"), approve=bool(sandbox))
+    if state is not None:
+        state["client"] = client
     agent = spec["agent"]
     env = {**os.environ, **agent.get("env", {})}
     mcp = spec["mcp"]
@@ -327,11 +366,16 @@ async def _run_session(spec: dict[str, Any], client: RunnerClient, command: list
             if not isinstance(limit, dict):
                 limit = client.rate_limit
             if e.code == 429 or data.get("errorKind") == "rate_limit" or _limit_hit(limit):
-                _report_limit(_normalize_limit(limit or data))
+                client.limited = _normalize_limit(limit or data)
+                _report_limit(client.limited)
                 return EXIT_FAILED
             raise
         client.flush_text()
+        client.stop_reason = response.stop_reason
+        if response.usage is not None:
+            client.usage = response.usage.model_dump(mode="json", by_alias=True, exclude={"field_meta"})
         if _limit_hit(client.rate_limit):
+            client.limited = client.rate_limit
             _report_limit(client.rate_limit)
             return EXIT_FAILED
         reason = response.stop_reason
@@ -382,15 +426,32 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="agent-hub-acp-runner", description="通过 ACP 驱动 agent 运行一轮")
     p.add_argument("--spec", required=True, help="本轮的 JSON 配置")
     args = p.parse_args(argv)
+    spec = json.loads(args.spec)
+    state: dict[str, Any] = {}
     try:
-        code = asyncio.run(run(json.loads(args.spec)))
+        code = asyncio.run(run(spec, state))
     except FileNotFoundError as e:
         out(f"# agent-hub: 找不到 ACP agent 的启动命令：{e}")
         code = EXIT_FAILED
     except Exception as e:  # noqa: BLE001 — 任何异常都要写进日志并以失败退出，交给守护进程退避重试
         out(f"# agent-hub: ACP 运行失败：{type(e).__name__}: {e}")
         code = EXIT_FAILED
+    if spec.get("result_path"):
+        write_result(spec["result_path"], code, state.get("client"))
     sys.exit(code)
+
+
+def write_result(path: str, code: int, client: RunnerClient | None) -> None:
+    """本轮的结构化结果（版本化格式，原子写入）。写不出来只记一行日志，不影响退出码。"""
+    data = {"version": 1, "exit_code": code, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            **(client.result() if client is not None else {})}
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError as e:
+        out(f"# agent-hub: 写不出本轮结果：{e}")
 
 
 if __name__ == "__main__":

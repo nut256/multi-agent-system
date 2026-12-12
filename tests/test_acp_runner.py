@@ -87,11 +87,16 @@ def test_sandboxed_agent_does_not_inherit_pythonsafepath(acp_env):
     settings.write_text(json.dumps({"network": {"allowedDomains": [], "deniedDomains": []},
                                     "filesystem": {"denyRead": [], "allowWrite": [], "denyWrite": []}}), encoding="utf-8")
     fake_srt = [sys.executable, str(Path(__file__).with_name("fake_srt.py"))]
-    s = spec(tmp_path, sandbox={"settings": str(settings), "srt": fake_srt, "tmp": str(tmp_path)})
-    r = subprocess.run([sys.executable, "-P", "-m", "agent_hub.acp_runner", "--spec", json.dumps(s)],
-                       capture_output=True, text=True, timeout=60, env=safe_python_env())
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert records(log)[-1]["env_safepath"] is None
+    # 未设置、显式空串、显式 "1"：沙箱路径和无沙箱路径要一致（#45 评审：空串曾在沙箱路径上变成 "1"）
+    for configured, expected in ((None, None), ("", ""), ("1", "1")):
+        for sandbox in (None, {"settings": str(settings), "srt": fake_srt, "tmp": str(tmp_path)}):
+            s = spec(tmp_path, **({"sandbox": sandbox} if sandbox else {}))
+            if configured is not None:
+                s["agent"]["env"]["PYTHONSAFEPATH"] = configured
+            r = subprocess.run([sys.executable, "-P", "-m", "agent_hub.acp_runner", "--spec", json.dumps(s)],
+                               capture_output=True, text=True, timeout=60, env=safe_python_env())
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert records(log)[-1]["env_safepath"] == expected, (configured, bool(sandbox))
 
 
 def test_runner_passes_session_setup_and_logs_the_turn(acp_env):

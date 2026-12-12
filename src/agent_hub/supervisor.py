@@ -111,6 +111,7 @@ class Slot:
     started_iso: str | None = None
     task_at_start: int | None = None  # 这一轮只涉及一个任务时记下（用量按任务汇总）
     quota_notified: bool = False
+    stuck: str | None = None  # 超时后没能结束的进程：原因。旧进程退出前不收尾、不启动新一轮（#44 评审）
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
     identity: tuple[str, str] = ("", "")  # 黑板上的实例 ID 和角色：同名实例被删掉重建时会变（#41 评审）
     blocked: bool = False  # 接入时检查出无法启动（命令不存在、缺沙箱依赖等）而暂停
@@ -564,14 +565,26 @@ class Supervisor:
             if slot.proc is not None:
                 code = slot.proc.poll()
                 if code is None:
-                    if now - slot.started_at > self.config.run_timeout:
-                        self._terminate(slot)
-                        code = slot.proc.returncode if slot.proc else None
-                        self._finish(slot, -1 if code is None else code, now, timed_out=True)
+                    if slot.stuck is not None:
+                        # 超时后没能结束的旧进程还活着：保留句柄、pid 和验收领取，不安排新一轮，免得两个进程同时处理同一任务
+                        self.board.set_runtime(slot.name)
+                    elif now - slot.started_at > self.config.run_timeout:
+                        problem = self._terminate(slot)
+                        if slot.proc.poll() is None:
+                            slot.stuck = problem or "进程没有退出"
+                            self.board.set_runtime(
+                                slot.name, state="failed", pid=slot.proc.pid,
+                                detail=f"运行超时，进程（pid {slot.proc.pid}）没能结束：{slot.stuck}。它退出前不会启动新一轮")
+                        else:
+                            self._finish(slot, slot.proc.returncode, now, timed_out=True)
                     else:
                         self.board.set_runtime(slot.name)  # 只刷新心跳
                     continue
-                self._finish(slot, code, now)
+                if slot.stuck is not None:  # 卡住的旧进程终于退出了：按超时收尾，之后照常调度
+                    slot.stuck = None
+                    self._finish(slot, code, now, timed_out=True)
+                else:
+                    self._finish(slot, code, now)
             if slot.paused:
                 self.board.set_runtime(slot.name)
                 continue

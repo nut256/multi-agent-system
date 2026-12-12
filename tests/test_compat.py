@@ -441,13 +441,45 @@ def test_down_reports_a_timeout_instead_of_claiming_it_stopped(tmp_path, monkeyp
         stubborn.wait(10)
 
     quick = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    reaper = threading.Thread(target=quick.wait, daemon=True)  # 及时回收，避免僵尸进程被当成还活着
-    reaper.start()
-    (hub / supervisor.PIDFILE).write_text(str(quick.pid))
-    if os.name == "nt":
-        quick.kill()  # Windows 上没有 SIGTERM：模拟守护进程看到停止请求后退出
-    assert real_stop_running(hub, timeout=10) == (quick.pid, True)
+    stopfile = hub / supervisor.STOPFILE
+
+    def daemon_side():
+        # 模拟守护进程：收到发给这个 pid 的停止请求后才退出（前半段可能留下旧的停止文件，按内容判断；#44 评审）
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if stopfile.exists() and stopfile.read_text() == str(quick.pid):
+                break
+            time.sleep(0.05)
+        if quick.poll() is None:
+            quick.kill()
+        quick.wait()  # 及时回收，避免僵尸进程被当成还活着
+
+    helper = threading.Thread(target=daemon_side, daemon=True)
+    helper.start()
+    try:
+        (hub / supervisor.PIDFILE).write_text(str(quick.pid))
+        assert real_stop_running(hub, timeout=10) == (quick.pid, True)
+    finally:
+        if quick.poll() is None:
+            quick.kill()
+        helper.join(10)
     monkeypatch.setattr(supervisor, "stop_running", lambda hub_dir: (quick.pid, True))
     capsys.readouterr()
     cli_main(["down"])
     assert f"已停止守护进程（pid {quick.pid}）" in capsys.readouterr().out
+
+
+def test_kill_tree_reports_not_found_when_the_child_was_running_at_the_call(monkeypatch):
+    """调用时子进程还在运行，taskkill 查找时它恰好先退出、返回 128：后代进程是否结束无法确认，仍要报告（#44 评审）。"""
+    import agent_hub.compat as compat
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+
+    def run_after_exit(cmd, **kw):
+        child.wait(10)
+        return subprocess.CompletedProcess(cmd, 128, "", "错误: 没有找到进程。")
+
+    monkeypatch.setattr(compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(compat.subprocess, "run", run_after_exit)
+    problem = compat._kill_tree_windows(child, wait=5)
+    assert problem and "无法确认" in problem and "128" in problem

@@ -172,6 +172,53 @@ def test_timeout_kills_run(hub, monkeypatch):
     assert rt["state"] == "backoff" and "超过 5 秒" in rt["detail"]
 
 
+
+def test_timed_out_process_that_cannot_be_ended_blocks_new_rounds(hub, monkeypatch):
+    """超时后旧进程没能结束：保留句柄和 pid，退避期过了也不启动新一轮；旧进程退出后才收尾、照常调度（#44 评审）。"""
+    import subprocess
+    import sys
+
+    import agent_hub.supervisor as supervisor
+
+    hub_dir, _, _ = hub
+    sup = make(hub, ["orchestrator"], run_timeout=5)
+    board = Board(hub_dir / "board.db")
+    board.create_goal("x")  # 有待办：没被挡住的话就会启动新一轮
+    slot = sup.slots["orchestrator"]
+    old = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    slot.proc, slot.started_at = old, 0.0
+    launches = []
+    monkeypatch.setattr(supervisor.Supervisor, "_launch", lambda self, s, *a, **kw: launches.append(s.name))
+    monkeypatch.setattr(supervisor, "request_stop", lambda proc: None)
+
+    def stuck_kill_tree(proc):
+        raise PermissionError(5, "拒绝访问")
+
+    monkeypatch.setattr(supervisor, "kill_tree", stuck_kill_tree)
+    real_terminate = supervisor.Supervisor._terminate
+    monkeypatch.setattr(supervisor.Supervisor, "_terminate", lambda self, s, grace=0.2: real_terminate(self, s, grace))
+    try:
+        sup.tick(10)  # 超时：结束不了
+        rt = board.list_runtime()["orchestrator"]
+        assert slot.proc is old and old.poll() is None
+        assert rt["state"] == "failed" and rt["pid"] == old.pid and "拒绝访问" in rt["detail"]
+        sup.tick(1000)  # 早过了任何退避期：旧进程还活着，不启动新一轮
+        assert launches == [] and slot.proc is old
+
+        old.kill()
+        old.wait(10)
+        sup.tick(1001)  # 旧进程退出：按超时收尾
+        assert slot.proc is None and slot.stuck is None
+        assert board.list_runtime()["orchestrator"]["state"] == "backoff"
+        sup.tick(5000)
+        assert launches == ["orchestrator"]  # 之后照常调度
+    finally:
+        if old.poll() is None:
+            old.kill()
+            old.wait(10)
+        board.close()
+
+
 def test_resume_unfinished_then_notify(hub):
     hub_dir, _, calls = hub
     sup = make(hub, ["worker"], max_resume=2)

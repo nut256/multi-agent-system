@@ -132,15 +132,13 @@ def kill_tree(proc: subprocess.Popen[Any]) -> str | None:
     return None
 
 
-TASKKILL_NOT_FOUND = 128  # taskkill：找不到这个进程
-
-
 def _kill_tree_windows(proc: subprocess.Popen[Any], wait: float = 5.0) -> str | None:
     was_running = proc.poll() is None
     try:
         r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, text=True,
                            errors="replace", timeout=30)
-        ok = r.returncode == 0 or (r.returncode == TASKKILL_NOT_FOUND and proc.poll() is not None)
+        # 调用时子进程还在运行：返回 128（找不到进程）只说明它恰好先退出了，后代进程可能还在（#44 评审）
+        ok = r.returncode == 0
         detail = f"taskkill 退出码 {r.returncode}：{(r.stdout + r.stderr).strip() or '（没有输出）'}"
     except (OSError, subprocess.TimeoutExpired) as e:
         ok, detail = False, f"taskkill 没有完成：{e}"

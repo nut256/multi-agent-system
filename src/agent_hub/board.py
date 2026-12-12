@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS agents (
     online      INTEGER NOT NULL DEFAULT 1,
     last_seen   TEXT NOT NULL,
     last_msg_seen INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    instance_id TEXT
 );
 CREATE TABLE IF NOT EXISTS goals (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,6 +273,7 @@ class Board:
         self._savepoint_id = 0
         self._migrate_submissions()
         self._migrate_queue()
+        self._migrate_agents()
 
     def close(self) -> None:
         self.conn.close()
@@ -348,6 +350,15 @@ class Board:
             "merged_sha": "TEXT",
         },
     }
+
+    def _migrate_agents(self) -> None:
+        """每次登记一个实例时分配唯一的 instance_id（#41 评审）：同名实例被删掉重建时，即使在同一秒内、角色不变，
+        守护进程也能认出是新实例。旧记录补上一个。"""
+        with self._tx():
+            if "instance_id" not in {r["name"] for r in self._q("PRAGMA table_info(agents)")}:
+                self.conn.execute("ALTER TABLE agents ADD COLUMN instance_id TEXT")
+            for r in self._q("SELECT name FROM agents WHERE instance_id IS NULL"):
+                self.conn.execute("UPDATE agents SET instance_id=? WHERE name=?", (secrets.token_hex(8), r["name"]))
 
     def _migrate_queue(self) -> None:
         """补上提交队列需要的列。升级前的提交标为 legacy（没有固定快照，不冒充新版本）；
@@ -623,6 +634,8 @@ class Board:
             "description": r["description"],
             "online": bool(r["online"]),
             "last_seen": r["last_seen"],
+            "created_at": r["created_at"],
+            "instance_id": r["instance_id"],
         }
 
     @staticmethod
@@ -825,8 +838,10 @@ class Board:
                 if role == Role.WORKER and not types:
                     raise BoardError("执行 agent 至少要声明一种任务类型")
                 self.conn.execute(
-                    "INSERT INTO agents (name, role, types, description, online, last_seen, created_at) VALUES (?,?,?,?,?,?,?)",
-                    (name, role, json.dumps(types, ensure_ascii=False), description, int(online), now, now),
+                    "INSERT INTO agents (name, role, types, description, online, last_seen, created_at, instance_id) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (name, role, json.dumps(types, ensure_ascii=False), description, int(online), now, now,
+                     secrets.token_hex(8)),
                 )
                 self._log(name, "agent_registered", f"{role} {types}")
             else:
@@ -856,6 +871,45 @@ class Board:
             self.conn.execute("UPDATE agents SET types=? WHERE name=?", (json.dumps(types, ensure_ascii=False), name))
             self._log(actor, "agent_types_changed", f"{name}: {', '.join(types)}")
         return self.get_agent(name)
+
+    def remove_agent(self, name: str, actor: str = HUMAN) -> dict[str, Any]:
+        """移除一个 agent（#30 第 5 步，agent 管理页）。正在进行的工作（执行中、已提交、验收中）不能中途丢下，
+        有这些工作时拒绝；还没开始的工作退回：指派给它的任务回到类型池，它负责的目标交给通用主 agent。
+        历史记录（事件、提交、用量）保留。返回退回了哪些任务和目标。"""
+        busy_status = (TaskStatus.IN_PROGRESS, TaskStatus.SUBMITTED, TaskStatus.REVIEWING)
+        with self._tx():
+            self._agent_row(name)
+            busy = self._q(f"SELECT id FROM tasks WHERE (assignee=? OR reviewer=?) AND status IN "
+                           f"({','.join('?' * len(busy_status))})", name, name, *busy_status)
+            runs = self._q("SELECT task_id FROM review_runs WHERE reviewer=? AND status='running'", name)
+            ids = sorted({r["id"] for r in busy} | {r["task_id"] for r in runs})
+            if ids:
+                raise BoardError(f"{name} 手上还有进行中的工作（{', '.join(f'T{i}' for i in ids)}），"
+                                 "等它完成，或先取消这些任务再移除")
+            released = []
+            terminal = tuple(TERMINAL_TASK_STATUSES)
+            for t in self._q(f"SELECT id, goal_id, status FROM tasks WHERE assignee=? AND status NOT IN "
+                             f"({','.join('?' * len(terminal))})", name, *terminal):
+                self._set_task(t["id"], assignee=None, **({"status": TaskStatus.ASSIGNED}
+                                                           if t["status"] == TaskStatus.REJECTED else {}))
+                self._log(actor, "task_reclaimed", f"{name} 被移除，任务退回类型池", goal_id=t["goal_id"], task_id=t["id"])
+                released.append(t["id"])
+            goals = [g["id"] for g in self._q("SELECT id FROM goals WHERE owner=? AND status NOT IN (?, ?)",
+                                              name, GoalStatus.ACCEPTED, GoalStatus.CANCELLED)]
+            for gid in goals:
+                self.conn.execute("UPDATE goals SET owner=NULL WHERE id=?", (gid,))
+                self._log(actor, "goal_assigned", f"{name} 被移除，目标交给通用主 agent", goal_id=gid)
+            self.conn.execute("DELETE FROM agents WHERE name=?", (name,))
+            self.conn.execute("DELETE FROM agent_runtime WHERE name=?", (name,))
+            # 不再算作任何额度来源的成员：同名的新实例可能用别的账号，不能被旧账号的限制挡住（#41 评审）。
+            # 账号的额度窗口和历史用量保留，共用这个账号的其他实例不受影响。
+            for q in self._q("SELECT source, agents FROM quotas"):
+                members = json.loads(q["agents"])
+                if name in members:
+                    self.conn.execute("UPDATE quotas SET agents=? WHERE source=?",
+                                      (json.dumps([n for n in members if n != name]), q["source"]))
+            self._log(actor, "agent_removed", name)
+        return {"name": name, "released_tasks": released, "released_goals": goals}
 
     def type_warnings(self, type_: str) -> list[str]:
         return self._type_warnings(type_)

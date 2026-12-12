@@ -272,15 +272,13 @@ def test_add_agent_role_conflict_keeps_existing_config(tmp_path, monkeypatch):
 
 
 def test_add_agent_rolls_back_registration_when_writing_fails(tmp_path, monkeypatch):
-    import agent_hub.cli as cli
-
     monkeypatch.chdir(tmp_path)
     cli_main(["init"])
 
     def fail(*args, **kwargs):
         raise OSError("磁盘已满")
 
-    monkeypatch.setattr(cli, "write_launch", fail)
+    monkeypatch.setattr("agent_hub.onboarding.write_launch", fail)
     with pytest.raises(OSError):
         cli_main(["add-agent", "new-lead", "--role", "orchestrator", "--types", "frontend", *AGENT])
     with pytest.raises(BoardError, match="new-lead"):

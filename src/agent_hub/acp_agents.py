@@ -16,11 +16,13 @@ import json
 import os
 import shlex
 import shutil
+import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .adapters import adapter_for_id
 
@@ -260,10 +262,58 @@ def write_launch(hub_dir: Path, name: str, c: Candidate, *, sandbox: bool = True
     return save_launch(hub_dir, name, data)
 
 
+_thread_locks: dict[str, threading.Lock] = {}
+_thread_locks_guard = threading.Lock()
+
+
+@contextmanager
+def launch_lock(hub_dir: Path, name: str) -> Iterator[None]:
+    """一个实例启动配置的“读取—修改—保存”要整段持有这把锁（#41 评审）。
+
+    看板的接口并发执行，命令行（login --api-key、network）和看板也可能同时改同一份配置；
+    不加锁时两次修改都读到旧内容，后保存的会把先保存的改动覆盖掉。
+    跨进程用锁文件（POSIX 的 flock、Windows 的 msvcrt.locking），同一进程内的线程再加一把线程锁。不可重入。
+    """
+    path = hub_dir / LAUNCH_DIR / f".{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _thread_locks_guard:
+        tlock = _thread_locks.setdefault(str(path.resolve()), threading.Lock())
+    with tlock, path.open("a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # 最多等约 10 秒，之后抛 OSError，继续等
+                    break
+                except OSError:
+                    continue
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
 def save_launch(hub_dir: Path, name: str, data: dict[str, Any]) -> Path:
+    """原子替换：读的一方（守护进程每轮重读）不会读到写了一半的文件。修改已有配置时先持有 launch_lock。"""
     path = launch_path(hub_dir, name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 
@@ -289,21 +339,25 @@ def migrate_legacy_launches(hub_dir: Path) -> list[str]:
 
     migrated = []
     for cfg in sorted((hub_dir / "mcp").glob("*.json")):
-        path = launch_path(hub_dir, cfg.stem)
-        if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("sandbox") and "allowed_domains" not in data:
-                # 第 2 步之前的沙箱实例（Claude Code 自带的沙箱）：agent 本身访问模型服务不受限制。
-                # 改为统一沙箱后整个进程受限，补上 agent 资料里的模型服务域名，保持原来能用（之后由用户增删）。
-                data["allowed_domains"] = adapter_for(data).suggested_domains(data)
-                save_launch(hub_dir, cfg.stem, data)
+        with launch_lock(hub_dir, cfg.stem):
+            if _migrate_one(hub_dir, cfg.stem, adapter_for, legacy_launch):
                 migrated.append(cfg.stem)
-            continue
-        data = legacy_launch()
-        data["allowed_domains"] = adapter_for(data).suggested_domains(data)
-        save_launch(hub_dir, cfg.stem, data)
-        migrated.append(cfg.stem)
     return migrated
+
+
+def _migrate_one(hub_dir: Path, name: str, adapter_for: Any, legacy_launch: Any) -> bool:
+    path = launch_path(hub_dir, name)
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not (data.get("sandbox") and "allowed_domains" not in data):
+            return False
+        # 第 2 步之前的沙箱实例（Claude Code 自带的沙箱）：agent 本身访问模型服务不受限制。
+        # 改为统一沙箱后整个进程受限，补上 agent 资料里的模型服务域名，保持原来能用（之后由用户增删）。
+    else:
+        data = legacy_launch()
+    data["allowed_domains"] = adapter_for(data).suggested_domains(data)
+    save_launch(hub_dir, name, data)
+    return True
 
 
 def describe(launch: dict[str, Any]) -> str:

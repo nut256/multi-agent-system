@@ -380,3 +380,53 @@ a { color: var(--accent); }
 .quota .bar { height: 5px; border-radius: 3px; background: var(--border); overflow: hidden; margin-top: 3px; }
 .quota .bar .fill { height: 100%; background: var(--green); }
 .quota .bar .fill.high { background: var(--amber); }
+
+/* ------------------------------------------------------------------ 引导界面和 agent 管理 */
+
+.setup { max-width: 920px; margin: 0 auto; padding: 28px 24px 60px; }
+.setup-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+.setup-head h1 { font-size: 22px; margin: 0 0 6px; }
+.setup-head p { margin: 0; max-width: 640px; }
+.stepper { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 0 0 20px; }
+.stepper li .btn-link { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; color: var(--text-2); background: var(--surface-2); }
+.stepper li .btn-link:hover { text-decoration: none; }
+.stepper li .btn-link:disabled { cursor: default; opacity: .6; }
+.stepper .num { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--border); font-size: 12px; }
+.stepper li.current .btn-link { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.stepper li.current .num { background: var(--accent); color: #fff; }
+.stepper li.done .num { background: var(--green); color: #fff; }
+.setup-body { display: flex; flex-direction: column; gap: 14px; }
+.setup-body h2 { font-size: 16px; margin: 0; }
+.setup-body h3 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.setup-body .role { font-size: 12px; color: var(--text-3); font-weight: 400; }
+.setup-nav { display: flex; justify-content: space-between; margin-top: 22px; }
+.card-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); }
+.card-box .section-head h3 { margin: 0; }
+.check-list, .instance-list, .candidate-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.check { display: flex; gap: 10px; align-items: flex-start; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.check .mark { width: 18px; text-align: center; font-weight: 700; color: var(--text-3); }
+.check.ok-true .mark { color: var(--green); }
+.check.ok-false { border-color: var(--red); }
+.check.ok-false .mark { color: var(--red); }
+.check.ok-null .mark { color: var(--amber); }
+.detail { font-size: 12.5px; color: var(--text-2); word-break: break-word; }
+.bad-text { color: var(--red); }
+.banner-text { margin: 0; padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+.banner-text.warn { background: var(--amber-soft); color: var(--amber); }
+.banner-text.good { background: var(--green-soft); color: var(--green); }
+.instance { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.instance .name, .candidate .name { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.instance .line, .candidate .line, .card-box .line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); margin-top: 6px; }
+.candidate { border-top: 1px solid var(--border); padding: 10px 0 2px; }
+.candidate:first-child { border-top: 0; padding-top: 0; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+@media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+.check-inline { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--amber); margin-bottom: 12px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-family: var(--mono); border: 0; }
+.chip-add { background: var(--surface-2); color: var(--text-2); cursor: pointer; }
+.chip-add:hover { color: var(--accent); }
+.chip-x { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 14px; line-height: 1; }
+.inline-form { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.inline-form input { flex: 1; min-width: 180px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+.key-box { margin-top: 10px; font-size: 13px; }
+.key-box summary { cursor: pointer; color: var(--text-2); }

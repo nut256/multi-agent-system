@@ -180,18 +180,16 @@ agent-hub goal accept 1
 
 ```bash
 agent-hub login --all                       # 所有实例的登录状态
-agent-hub login dev                         # 查看状态；没登录时按 agent 给出的方式登录
-agent-hub login dev --method <ID>           # 指定登录方式
+agent-hub login dev                         # 查看状态和自行登录说明
 agent-hub login dev --api-key ANTHROPIC_API_KEY   # 把 API key 存进系统钥匙串（输入时不显示）
 agent-hub login dev --remove-key ANTHROPIC_API_KEY
 ```
 
-登录方式以 agent 自己通过 ACP 给出的为准，agent-hub 不写死任何 agent：
-- **agent 自己处理**（例如打开浏览器）：agent-hub 交给它，等它完成。
-- **在终端里登录**：运行 agent 的启动命令加上它给出的参数（例如 Claude Code 的“Claude 订阅”“Anthropic Console”两种方式），在当前终端里完成；看板上点“登录”时，在新的终端窗口里运行 `agent-hub login 名字 --method ID`（WSL 里打开 Windows 控制台窗口；打不开时给出这条命令）。
+在运行 agent-hub 的机器上自行登录第三方账号。Claude Code 可运行 `claude auth login`，Codex 可运行 `codex login`。看板可复制登录命令，完成后点击「重新检查」。agent-hub 不打开登录窗口，也不会代为执行第三方登录命令。
+
 - **API key**：存进系统钥匙串（Windows 凭据管理器、macOS 钥匙串、Linux 的 Secret Service），启动配置只记下环境变量名；每一轮由运行器在沙箱外读出来交给 agent，不写进黑板、日志、配置文件或命令行参数；守护进程运行中保存的 key 下一轮就会用上。配置了的 key 不在钥匙串里时，即使 agent 自己有别的凭据，也显示为未登录（这一轮不会启动）。钥匙串不可用时直接报错，不会存成明文。WSL 里没有 Secret Service 时，可以自行安装 `keyring-wincred` 存进 Windows 凭据管理器。
 
-登录状态优先用 agent 的 `auth/status`（显示账号名，不显示邮箱）；agent 不支持时按能否新建会话判断。`agent-hub doctor --check` 也会检查。运行中登录失效时，守护进程把它标为“等待登录”，留言提示运行 `agent-hub login <名字>`，看板的 agent 栏会显示醒目的“登录”按钮；登录后自动继续。登录命令在沙箱外运行（它要打开浏览器、写 agent 自己的凭据）。
+登录状态优先用 agent 的 `auth/status`（显示账号名，不显示邮箱）；agent 不支持时按能否新建会话判断。`agent-hub doctor --check` 也会检查。运行中登录失效时，守护进程把它标为“等待登录”，留言提示运行 `agent-hub login <名字>`，看板的 agent 栏会显示醒目的“登录”按钮；登录后自动继续。登录状态探测在沙箱外运行，不发送业务任务。
 
 ## 用量和额度
 
@@ -305,8 +303,9 @@ agent-hub network dev remove api.anthropic.com
 
 1. **环境检查**：`doctor` 的结果，缺什么给出安装说明（Python、Git、沙箱依赖等，不包括任何特定 agent）。
 2. **选择 agent，安排角色**：列出本机扫描到的 agent（是否已安装、能否在沙箱里运行，可以实际启动检查）；按角色接入实例：主 agent（可以有多个，各自分管一些分类）、执行 agent（任务类型）、验收 agent。同一种 agent 可以开多个实例，不同角色可以用不同的 agent；清单里没有的 agent 填 ACP 启动命令。
+   选择需要 npm 适配器的 agent 并点击接入后，会将锁定版本安装到用户目录 `~/.local/share/agent-hub/adapters`，显示解包进度并验证 ACP 握手。相同版本跨实例复用，首次下载需要访问 npm。握手成功才保存实例，未登录也能完成握手。安装失败可重试。原生 agent 和自定义命令保留原有启动方式。已有 npx 实例可用同名、同角色重新接入来切换到本地适配器。
 3. **放行域名**：agent 在沙箱里只能连接放行的域名。点选建议的域名或自己填，增删立即同步给运行中的 agent。
-4. **登录**：逐个检查登录状态，用 agent 自己给出的方式登录，或把 API key 存进系统钥匙串（只经过本机的请求，不写进配置文件、日志，也不返回给页面）。
+4. **登录**：逐个检查登录状态，用户自行登录，或把 API key 存进系统钥匙串（只经过本机的请求，不写进配置文件、日志，也不返回给页面）。
 5. **完成**：守护进程没有在运行时在后台启动它（启动失败会说明原因，日志在 `.agent-hub/logs/daemon.log`）。
 
 之后随时可以点看板顶栏的 **Agent 管理**：增删实例、修改任务类型和分管分类、改放行域名、重新登录。守护进程会**自动跟上**这里的增删，不用重启（`agent-hub up` 不指定名字时托管全部实例并跟随配置；指定了名字的只托管那几个）。
@@ -355,7 +354,7 @@ agent-hub web
 | `agent-hub agents` | 已接入的 agent（含每个 agent 用的是哪种 ACP agent） |
 | `agent-hub agents scan [--all] [--check]` | 列出本机可接入的 ACP agent（见下文“接入 agent”） |
 | `agent-hub msg "..." --task 3` / `--to worker` | 给 agent 留言 |
-| `agent-hub login [名字] [--all] [--method ID] [--api-key ENV]` | 登录状态；按 agent 给出的方式登录；API key 存进系统钥匙串 |
+| `agent-hub login [名字] [--all] [--api-key ENV]` | 登录状态和自行登录说明；API key 存进系统钥匙串 |
 | `agent-hub usage [--by agent/task/account] [--days N] [--runs]` | 用量和费用，以及各账号的额度窗口 |
 | `agent-hub events [-f]` | 事件流水 |
 | `agent-hub add-agent be-2 --role worker --types backend --agent <ID>` | 接入一个 agent 实例并指定角色；必须用 `--agent` 或 `--command` 指定用哪个 agent（没有默认值） |
@@ -443,7 +442,7 @@ src/agent_hub/
   adapters/      agent 适配器：通用适配器，以及需要额外步骤的 agent（目前是 Claude Code）
   supervisor.py  守护进程：按需拉起 agent、续跑、失败重启、记录进程状态；reviewer 先领取再启动
   merging.py     按固定版本合并：短事务登记和收尾，Git 合并在事务外执行，中断后恢复
-  auth.py        登录：登录状态、agent 自己的登录方式、终端登录、API key 存进系统钥匙串
+  auth.py        登录：登录状态、自行登录说明、API key 存进系统钥匙串
   onboarding.py  引导配置和 agent 管理：接入、移除、放行域名、API key、环境检查（看板和 setup 共用）
   acp_runner.py  通过 ACP 驱动 agent 运行一轮（守护进程每一轮启动一个）
   acp_agents.py  ACP agent 清单、本机检测、每个 agent 的启动方式

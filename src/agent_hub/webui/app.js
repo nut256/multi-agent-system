@@ -570,27 +570,9 @@ function renderAgents() {
 
 const LOGIN_STATE_ZH = { authenticated: "已登录", unauthenticated: "未登录", not_required: "不需要登录", unknown: "未知" };
 
-/** 登录（#30 第 4 步）：按 agent 自己给出的方式。终端登录在新窗口里进行；打不开窗口时给出命令。 */
-async function loginAgent(a) {
-  toast(`正在检查 ${a.name} 的登录状态…`);
-  let st;
-  try { st = await api(`/api/agents/${encodeURIComponent(a.name)}/login`); } catch (e) { toast(e.message, true); return; }
-  const accounts = st.accounts && st.accounts.length ? `（${st.accounts.join("、")}）` : "";
-  const intro = `当前：${LOGIN_STATE_ZH[st.state] || st.state}${accounts}` + (st.error ? `，检查失败：${st.error}` : "") +
-    (st.missing_secrets && st.missing_secrets.length ? `。系统钥匙串里还没有 ${st.missing_secrets.join("、")}，在终端运行 agent-hub login ${a.name} --api-key ${st.missing_secrets[0]}` : "");
-  if (!st.methods.length) { await confirmBox(`${a.name} 的登录`, intro + "。它没有给出登录方式，请按它自己的说明登录。", "知道了"); return; }
-  const v = await modal({
-    title: `${a.name} 的登录`, intro, submitLabel: "登录",
-    fields: [{ name: "method", label: "登录方式", type: "select",
-               options: st.methods.map((m) => [m.id, m.description ? `${m.name}：${m.description}` : m.name]) }],
-  });
-  if (!v) return;
-  try {
-    const r = await api(`/api/agents/${encodeURIComponent(a.name)}/login`, { method_id: v.method });
-    if (r.type === "agent") toast(`已交给 ${a.name} 处理登录（可能会打开浏览器），完成后会自动继续`);
-    else if (r.opened) toast(`已在${r.opened}里打开登录命令，完成后会自动继续`);
-    else await confirmBox("请在终端里运行登录命令", `这台机器上打不开新的终端窗口。请在运行 agent-hub 的机器上执行：${r.command}`, "知道了");
-  } catch (e) { toast(e.message, true); }
+function loginAgent() {
+  setup.login = {};
+  openSetup("manage", 3);
 }
 
 function tokens(n) {
@@ -994,6 +976,7 @@ function addAgentForm() {
   role.onchange = sync;
   agent.onchange = sync;
   const submit = h("button", { class: "btn btn-primary", type: "submit" }, "接入");
+  const status = h("p", { role: "status", class: "detail" });
   const form = h("form", { class: "add-form card-box" },
     h("h3", {}, "接入一个实例"),
     h("div", { class: "grid2" },
@@ -1002,20 +985,39 @@ function addAgentForm() {
       h("div", { class: "field" }, h("label", { for: "add-name" }, "实例名字"), name),
       typesField),
     commandField, sandboxField,
-    h("div", { class: "actions" }, submit));
+    status, h("div", { class: "actions" }, submit));
   form.onsubmit = async (e) => {
     e.preventDefault();
+    if (submit.disabled) return;
     submit.disabled = true;
+    const id = Date.now() + "-" + Math.random().toString(36).slice(2);
+    let active = true;
+    status.textContent = "正在检查接入配置，首次使用可能需要下载 ACP 适配器…";
+    const timer = setInterval(async () => {
+      try {
+        const r = await api("/api/setup/adapter-progress?id=" + id);
+        if (active && r.status) status.textContent = r.status;
+      } catch { /* 接入请求本身负责显示最终结果 */ }
+    }, 2000);
     try {
       const r = await api("/api/agents", {
+        request_id: id,
         role: role.value, name: name.value.trim(), agent_id: agent.value || null,
         command: agent.value ? null : command.value.trim(), types: types.value,
         no_sandbox: noSandbox.checked && !sandboxField.hidden,
       });
+      delete setup.login[r.name];
       toast(`已接入 ${r.name}`);
       setup.candidates = null;
       await loadSetup();
-    } catch (err) { toast(err.message, true); submit.disabled = false; }
+    } catch (err) {
+      status.textContent = err.message;
+      submit.textContent = "重试接入";
+      submit.disabled = false;
+    } finally {
+      active = false;
+      clearInterval(timer);
+    }
   };
   sync();
   return form;
@@ -1104,7 +1106,7 @@ async function changeDomains(name, change) {
 function stepLogin(body) {
   const list = (setup.info ? setup.info.instances : []).filter((a) => a.agent);
   body.append(h("div", { class: "section-head" },
-    h("p", { class: "muted-text" }, "按每个 agent 自己给出的方式登录；也可以把 API key 存进系统钥匙串（不会写进配置文件或日志）。"),
+    h("p", { class: "muted-text" }, "请在运行 agent-hub 的机器上自行登录，然后点重新检查。API key 可保存在系统钥匙串中。"),
     h("button", { class: "btn btn-sm", type: "button", onclick: () => { setup.login = {}; renderSetup(); } }, "全部重新检查")));
   if (!list.length) { body.append(h("p", { class: "muted-text" }, "还没有接入 agent。")); return; }
   for (const a of list) body.append(loginBox(a));
@@ -1134,24 +1136,17 @@ function loginBox(a) {
   if (st.missing_secrets && st.missing_secrets.length) {
     box.append(h("p", { class: "detail bad-text" }, `系统钥匙串里还没有：${st.missing_secrets.join("、")}`));
   }
-  if (st.methods.length) {
-    box.append(h("div", { class: "line" }, ok ? "换个方式登录：" : "登录方式：",
-      ...st.methods.map((m) => h("button", { class: ok ? "btn btn-sm" : "btn btn-primary btn-sm", type: "button", title: m.description || "",
-                                             onclick: () => startLogin(a.name, m) }, m.name))));
-  } else if (!ok) {
-    box.append(h("p", { class: "muted-text" }, "它没有给出登录方式：按它自己的说明登录，或在下面填 API key。"));
+  if (!ok && !st.error && !st.missing_secrets?.length) {
+    const command = st.login_command;
+    box.append(h("p", { class: "muted-text" }, command ? "请在终端执行，登录后重新检查。" : "请按该 agent 的说明自行登录后重新检查。"));
+    if (command) box.append(h("div", { class: "line" }, h("code", {}, command),
+      h("button", { type: "button", class: "btn btn-sm", onclick: async () => {
+        try { await navigator.clipboard.writeText(command); toast("已复制登录命令"); }
+        catch { toast("请手动复制旁边的命令"); }
+      } }, "复制命令")));
   }
   box.append(apiKeyForm(a, st));
   return box;
-}
-
-async function startLogin(name, m) {
-  try {
-    const r = await api(`/api/agents/${encodeURIComponent(name)}/login`, { method_id: m.id });
-    if (r.type === "agent") toast(`已交给 ${name} 处理登录（可能会打开浏览器）。完成后点“重新检查”`);
-    else if (r.opened) toast(`已在${r.opened}里打开登录命令。完成后点“重新检查”`);
-    else await confirmBox("请在终端里运行登录命令", `这台机器上打不开新的终端窗口。请在运行 agent-hub 的机器上执行：${r.command}`, "知道了");
-  } catch (e) { toast(e.message, true); }
 }
 
 function apiKeyForm(a, st) {

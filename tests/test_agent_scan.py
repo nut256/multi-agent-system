@@ -129,6 +129,8 @@ def test_registry_cache_and_offline_fallback(machine, monkeypatch):
 
 @pytest.fixture
 def project(machine, monkeypatch):
+    # 这里只测清单解析和角色登记，安装与握手由 test_adapter_install 覆盖。
+    monkeypatch.setattr("agent_hub.adapter_install.prepare", lambda *args: None)
     tmp_path, bin_dir = machine
     proj = tmp_path / "proj"
     proj.mkdir()

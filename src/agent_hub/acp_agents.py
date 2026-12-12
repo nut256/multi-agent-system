@@ -35,9 +35,9 @@ LAUNCH_DIR = "launch"
 # - home：agent 自己的配置和登录目录，在 agent-hub 的沙箱里可写；
 # - domains：建议放行的模型服务域名，只是给用户的选项，由用户决定放行哪些（只有 Claude Code 的经过实测）。
 KNOWN: dict[str, dict[str, Any]] = {
-    "claude-acp": {"exe": ["claude"], "auth": ["~/.claude/.credentials.json", "~/.claude.json"], "native": False,
+    "claude-acp": {"exe": ["claude"], "login": "claude auth login", "auth": ["~/.claude/.credentials.json", "~/.claude.json"], "native": False,
                    "home": ["~/.claude", "~/.claude.json"], "domains": ["api.anthropic.com"]},
-    "codex-acp": {"exe": ["codex"], "auth": ["$CODEX_HOME/auth.json", "~/.codex/auth.json"], "native": False,
+    "codex-acp": {"exe": ["codex"], "login": "codex login", "auth": ["$CODEX_HOME/auth.json", "~/.codex/auth.json"], "native": False,
                   "home": ["~/.codex"], "domains": ["api.openai.com", "chatgpt.com", "auth.openai.com"]},
     "gemini": {"exe": ["gemini"], "auth": ["~/.gemini/oauth_creds.json", "~/.gemini/settings.json"], "native": True,
                "home": ["~/.gemini"],

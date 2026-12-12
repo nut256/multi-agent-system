@@ -148,7 +148,7 @@ def parse_types(value: str | list[str] | None) -> list[str]:
 def add_agent(hub: Path, name: str, role: str | Role, *, agent_id: str | None = None,
               command: str | list[str] | None = None, types: str | list[str] | None = None, description: str = "",
               no_sandbox: bool = False, domains: list[str] | None = None,
-              home_paths: list[str] | None = None) -> dict[str, Any]:
+              home_paths: list[str] | None = None, report: Callable[[str], None] = print) -> dict[str, Any]:
     """接入一个实例。返回它的启动配置。"""
     name = check_name(name)
     try:
@@ -163,6 +163,13 @@ def add_agent(hub: Path, name: str, role: str | Role, *, agent_id: str | None = 
     candidate = candidate_for(agent_id, command, no_sandbox=no_sandbox)
     if domains is not None:
         domains = check_domains(domains, {"agent": candidate.id, "command": candidate.command})
+    if not command:
+        from .adapter_install import AdapterError, prepare
+
+        try:
+            prepare(candidate, report)
+        except AdapterError as e:
+            raise SetupError(str(e)) from None
     try:
         return write_agent_files(hub, name, role, type_list, description, candidate, sandbox=not no_sandbox,
                                  domains=domains, home_paths=home_paths)
@@ -339,7 +346,10 @@ def scan_candidates(hub: Path | None = None, *, include_all: bool = False, check
             except LaunchMissing:
                 pass
     out = []
+    from .adapter_install import use_cached
+
     for c in scan(registry, include_all=include_all):
+        use_cached(c)  # 和接入后保存的命令一致：已有本地适配器时不再走 npx
         if check and c.runnable and c.found:  # 没装的 npx 包会被下载并运行，所以只探测本机发现的
             runtime = AgentRuntime({"agent": c.id, "command": c.command, "env": c.env})
             cwd = Path.cwd()

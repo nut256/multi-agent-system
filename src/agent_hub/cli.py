@@ -283,13 +283,7 @@ def cmd_setup(args: argparse.Namespace) -> None:
         _print_status(a["name"], status)
         if status["state"] in ("authenticated", "not_required"):
             continue
-        if _yes(f"  现在登录 {a['name']}？"):
-            try:
-                main(["--db", str(hub / DB_NAME), "login", a["name"]])
-            except SystemExit as e:
-                if e.code not in (None, 0):
-                    print(f"  {a['name']} 还没有登录{'：' + str(e.code) if isinstance(e.code, str) else ''}。"
-                          f"之后运行 agent-hub login {a['name']}")
+        print(f"  登录后运行 agent-hub login {a['name']} --status 重新检查。")
 
     print("\n第 5 步：完成")
     try:
@@ -346,6 +340,8 @@ def _print_status(name: str, status: dict[str, Any]) -> None:
     if status.get("error"):
         line += f"，检查失败：{status['error']}"
     print(line)
+    if status.get("state") == "unauthenticated" and not status.get("missing_secrets"):
+        print("  请自行登录：" + (status.get("login_command") or "按该 agent 的说明完成登录"))
     if status.get("missing_secrets"):
         print(f"  系统钥匙串里还没有：{'、'.join(status['missing_secrets'])}（agent-hub login {name} --api-key <变量名>）")
 
@@ -354,7 +350,7 @@ def cmd_login(args: argparse.Namespace) -> None:
     """登录（#30 第 4 步）：查看状态，用 agent 自己给出的方式登录，或把 API key 存进系统钥匙串。"""
     import getpass
 
-    from .auth import AuthError, authenticate, display_command, login_status, run_in_this_terminal, terminal_command
+    from .auth import AuthError, login_status
     from .onboarding import SetupError, remove_api_key, set_api_key
 
     hub = find_db(args.db).parent
@@ -386,43 +382,6 @@ def cmd_login(args: argparse.Namespace) -> None:
         raise SystemExit(f"错误：{e}") from None
     status = login_status(runtime, ctx)
     _print_status(name, status)
-    if args.status or (status["state"] in ("authenticated", "not_required") and not args.method):
-        return
-    methods = status["methods"]
-    if not methods:
-        print(f"{name} 没有给出登录方式。请按它自己的说明登录，或用 --api-key 保存 API key。")
-        return
-    if args.method:
-        method = next((m for m in methods if m["id"] == args.method), None)
-        if method is None:
-            raise SystemExit(f"{name} 没有登录方式 {args.method}。可用：{', '.join(m['id'] for m in methods)}")
-    elif len(methods) == 1:
-        method = methods[0]
-    else:
-        print("登录方式：")
-        for i, m in enumerate(methods, 1):
-            print(f"  {i}. {m['name']}（{m['id']}）{'：' + m['description'] if m.get('description') else ''}")
-        if not sys.stdin.isatty():
-            print(f"用 agent-hub login {name} --method <ID> 选择一种。")
-            return
-        choice = input("选择（序号）：").strip()
-        if not choice.isdigit() or not 1 <= int(choice) <= len(methods):
-            raise SystemExit("没有选择登录方式")
-        method = methods[int(choice) - 1]
-    if method["type"] == "terminal":
-        command, env = terminal_command(runtime, ctx, method)
-        print(f"在这个终端里运行 {method['name']} 的登录命令：{display_command(command, method)}")
-        run_in_this_terminal(command, env)
-    else:
-        print(f"交给 {name} 处理 {method['name']}（它可能会打开浏览器），完成后回到这里……")
-        try:
-            authenticate(runtime, ctx, method["id"])
-        except Exception as e:  # noqa: BLE001
-            raise SystemExit(f"登录没有完成：{e}") from None
-    status = login_status(runtime, ctx)
-    _print_status(name, status)
-    if status["state"] != "authenticated":
-        raise SystemExit(1)
 
 
 def cmd_network(args: argparse.Namespace) -> None:
@@ -479,7 +438,10 @@ def cmd_scan(args: argparse.Namespace) -> None:
         print("\n本机没有发现可接入的 agent。用 --all 查看清单里的全部 agent。")
         return
     print("\n本机可接入的 agent：" if not args.all else "\n清单里的全部 agent：")
+    from .adapter_install import use_cached
+
     for c in found:
+        use_cached(c)  # 和看板扫描、接入后保存的命令一致
         if args.check and c.runnable and c.found:  # 只探测本机发现的：没装的 npx 包会被下载并运行
             runtime = AgentRuntime({"agent": c.id, "command": c.command, "env": c.env})
             ctx = runtime.context(Path.cwd(), c.id, None, Path.cwd(), probe=True)
@@ -1063,11 +1025,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("dir", nargs="?", default=".", help="项目目录（还没初始化时先初始化）")
     s.add_argument("--yes-tty", action="store_true", help=argparse.SUPPRESS)  # 测试用：没有终端也交互
 
-    s = sub.add_parser("login", help="查看登录状态，用 agent 自己的方式登录，或把 API key 存进系统钥匙串")
+    s = sub.add_parser("login", help="查看登录状态，提示用户自行登录，或把 API key 存进系统钥匙串")
     s.add_argument("name", nargs="?")
     s.add_argument("--all", action="store_true", help="查看所有实例的登录状态")
     s.add_argument("--status", action="store_true", help="只看状态，不登录")
-    s.add_argument("--method", help="使用这个登录方式（agent 给出的 ID）")
     s.add_argument("--api-key", metavar="ENV", help="把这个环境变量的值（例如 ANTHROPIC_API_KEY）存进系统钥匙串")
     s.add_argument("--remove-key", metavar="ENV", help="从系统钥匙串删除，不再交给 agent")
 

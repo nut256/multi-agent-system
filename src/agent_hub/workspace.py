@@ -139,8 +139,11 @@ class Workspace:
         gitfile = path / ".git"
 
         def registered(gd: Path) -> Path:
-            # 只解析父目录：.git 本身可能已被换成符号链接，不能跟着它走
+            # 只解析父目录：.git 本身可能已被换成符号链接，不能跟着它走。
+            # 开启 worktree.useRelativePaths 时 Git 写的是相对管理目录的路径，要从管理目录算起，不能从当前目录（#43 评审）
             p = Path(gd.read_text(encoding="utf-8").strip())
+            if not p.is_absolute():
+                p = gd.parent / p
             return p.parent.resolve() / p.name
 
         admin = next(

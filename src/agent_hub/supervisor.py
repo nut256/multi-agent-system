@@ -404,8 +404,13 @@ class Supervisor:
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
         # ACP 运行器已结束或宽限期已到，再清理本轮进程组，避免遗留 agent 或工具子进程。
-        kill_tree(slot.proc)
+        problem = kill_tree(slot.proc)
         slot.proc.wait()
+        if problem:  # Windows 上 taskkill 没能结束进程树（#42）：记进本轮日志并通知人，可能有遗留进程
+            if slot.log_path is not None:
+                with slot.log_path.open("ab") as log:
+                    log.write(f"# agent-hub: 结束进程树失败：{problem}\n".encode())
+            self._notify_human(f"结束 {slot.name} 的进程树时出了问题：{problem}。请检查是否有遗留的 agent 进程。")
 
     @staticmethod
     def _log_tail(slot: Slot, size: int = 4096) -> str:

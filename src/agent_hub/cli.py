@@ -773,8 +773,10 @@ def cmd_start(args: argparse.Namespace) -> None:
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                kill_tree(proc)
+                problem = kill_tree(proc)
                 proc.wait()
+                if problem:  # Windows 上 taskkill 没能结束进程树（#42）
+                    print(f"结束进程树时出了问题：{problem}。请检查是否有遗留的 agent 进程。", file=sys.stderr)
             raise
         finally:
             # 正常结束和取消收尾都完成之后统一记一次：运行器在取消时也会写出用量（#39 评审）。

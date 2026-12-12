@@ -114,15 +114,36 @@ def terminate_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
-def kill_tree(proc: subprocess.Popen[Any]) -> None:
-    """立即结束子进程及其启动的所有进程。"""
+def kill_tree(proc: subprocess.Popen[Any]) -> str | None:
+    """立即结束子进程及其启动的所有进程。正常时返回 None。
+
+    Windows 上用 taskkill 结束整棵进程树。taskkill 没能结束直接子进程时（#42：受限账户上出现过，原因待查），
+    退回 TerminateProcess 只结束它本身，保证调用方之后的 wait() 不会一直等下去；返回 taskkill 的退出码和输出，
+    由调用方记录，用来排查原因。
+    """
     if IS_WINDOWS:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-        return
+        return _kill_tree_windows(proc)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    return None
+
+
+def _kill_tree_windows(proc: subprocess.Popen[Any], wait: float = 5.0) -> str | None:
+    try:
+        r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, text=True,
+                           errors="replace", timeout=30)
+        detail = f"taskkill 退出码 {r.returncode}：{(r.stdout + r.stderr).strip() or '（没有输出）'}"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        detail = f"taskkill 没有完成：{e}"
+    try:
+        proc.wait(timeout=wait)
+        return None  # 直接子进程已经结束（包括本来就已退出的情况）
+    except subprocess.TimeoutExpired:
+        pass
+    proc.kill()
+    return f"{detail}；进程 {proc.pid} 仍在运行，已改为只结束它本身，它启动的进程可能还在"
 
 
 def resolve_command(cmd: list[str]) -> list[str]:

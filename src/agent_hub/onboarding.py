@@ -74,10 +74,6 @@ def write_agent_files(hub: Path, name: str, role: Role, types: list[str], descri
     返回写入的启动配置。
     """
     def write() -> dict[str, Any]:
-        with launch_lock(hub, name):
-            return _write()
-
-    def _write() -> dict[str, Any]:
         try:
             old = read_launch(hub, name)
         except LaunchMissing:
@@ -94,16 +90,18 @@ def write_agent_files(hub: Path, name: str, role: Role, types: list[str], descri
             save_launch(hub, name, data)
         return read_launch(hub, name)
 
-    if (hub / DB_NAME).exists():
-        board = Board(hub / DB_NAME)
-        try:
-            with board._tx():
-                # 先校验并登记角色，再写文件；角色冲突时保留原有配置。
-                board.register_agent(name, role, types, description, online=False)
-                return write()
-        finally:
-            board.close()
-    return write()
+    # 锁的顺序：先实例锁、再黑板事务，和 remove_agent 一致（#41 评审）
+    with launch_lock(hub, name):
+        if (hub / DB_NAME).exists():
+            board = Board(hub / DB_NAME)
+            try:
+                with board._tx():
+                    # 先校验并登记角色，再写文件；角色冲突时保留原有配置。
+                    board.register_agent(name, role, types, description, online=False)
+                    return write()
+            finally:
+                board.close()
+        return write()
 
 
 def candidate_for(agent_id: str | None = None, command: str | list[str] | None = None, *,
@@ -175,19 +173,21 @@ def add_agent(hub: Path, name: str, role: str | Role, *, agent_id: str | None = 
 def remove_agent(hub: Path, name: str) -> dict[str, Any]:
     """移除一个实例：黑板上退回它还没开始的工作，删掉它的配置。正在进行的工作不能中途丢下。
     运行中的守护进程在下一次检查时停止托管它。系统钥匙串里的 key 按 agent 种类共用，不删除。"""
-    if not (hub / "mcp" / f"{name}.json").exists():
-        raise SetupError(f"没有名为 {name} 的 agent")
-    board = Board(hub / DB_NAME)
-    try:
-        try:
-            result = board.remove_agent(name)
-        except BoardError as e:
-            if "agent 不存在" not in str(e):
-                raise SetupError(str(e)) from None
-            result = {"name": name, "released_tasks": [], "released_goals": []}  # 只有配置文件
-    finally:
-        board.close()
+    # 从检查、删除黑板记录到删除文件，整段持有实例锁（#41 评审）：并发的同名接入要等移除做完，
+    # 不会出现新接入的配置被旧的移除请求删掉。锁的顺序和接入一致：先实例锁、再黑板事务。
     with launch_lock(hub, name):
+        if not (hub / "mcp" / f"{name}.json").exists():
+            raise SetupError(f"没有名为 {name} 的 agent")
+        board = Board(hub / DB_NAME)
+        try:
+            try:
+                result = board.remove_agent(name)
+            except BoardError as e:
+                if "agent 不存在" not in str(e):
+                    raise SetupError(str(e)) from None
+                result = {"name": name, "released_tasks": [], "released_goals": []}  # 只有配置文件
+        finally:
+            board.close()
         try:
             adapter_for(read_launch(hub, name)).forget(hub, name)
         except LaunchMissing:
@@ -239,15 +239,16 @@ def set_domains(hub: Path, name: str, *, allowed: list[str] | None = None, add: 
 def set_types(hub: Path, name: str, types: str | list[str]) -> dict[str, Any]:
     """修改任务类型（执行 agent）或分管的分类（主 agent）：黑板立即生效，MCP 配置同步改写。"""
     type_list = parse_types(types)
-    board = Board(hub / DB_NAME)
-    try:
+    with launch_lock(hub, name):  # 和移除互斥：已移除的实例不会被写回 MCP 配置（#41 评审）
+        board = Board(hub / DB_NAME)
         try:
-            agent = board.set_agent_types(name, type_list)
-        except BoardError as e:
-            raise SetupError(str(e)) from None
-    finally:
-        board.close()
-    write_mcp_config(hub, name, Role(agent["role"]), agent["types"], agent.get("description", ""))
+            try:
+                agent = board.set_agent_types(name, type_list)
+            except BoardError as e:
+                raise SetupError(str(e)) from None
+        finally:
+            board.close()
+        write_mcp_config(hub, name, Role(agent["role"]), agent["types"], agent.get("description", ""))
     return agent
 
 

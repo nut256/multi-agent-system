@@ -112,7 +112,7 @@ class Slot:
     task_at_start: int | None = None  # 这一轮只涉及一个任务时记下（用量按任务汇总）
     quota_notified: bool = False
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
-    identity: tuple[str, str] = ("", "")  # 黑板登记时间和角色：同名实例被删掉重建时会变（#41 评审）
+    identity: tuple[str, str] = ("", "")  # 黑板上的实例 ID 和角色：同名实例被删掉重建时会变（#41 评审）
     blocked: bool = False  # 接入时检查出无法启动（命令不存在、缺沙箱依赖等）而暂停
     files_stamp: tuple[tuple[int, bytes], ...] = ()  # MCP 配置和启动配置：被暂停的实例改过配置就重新检查
 
@@ -223,7 +223,7 @@ class Supervisor:
 
     def _identity(self, name: str) -> tuple[str, str]:
         agent = self.board.get_agent(name)
-        return agent["created_at"], agent["role"]
+        return agent["instance_id"], agent["role"]
 
     def _files_stamp(self, name: str) -> tuple[tuple[int, bytes], ...]:
         """MCP 配置和启动配置的修改时间和内容。只看修改时间不够：有的文件系统时间精度很粗，连续两次写入可能相同。"""
@@ -239,7 +239,8 @@ class Supervisor:
         """跟随配置增减托管的实例。返回（新托管的，停止托管的）；同名实例被替换时两边都有它。
 
         已托管的实例也会检查（#41 评审）：
-        - 在两次检查之间被删掉、又以同名重建（黑板登记时间或角色变了），结束旧实例的这一轮，按新配置重新托管；
+        - 在两次检查之间被删掉、又以同名重建（每次登记都有新的实例 ID），结束旧实例的这一轮，按新配置重新托管，
+          不继承旧实例的重试等待；
         - 因为无法启动而暂停的实例，配置文件改过（例如用正确的命令重新接入）就重新检查，没问题时恢复。
         启动命令等其他改动不需要这里处理：每轮启动前都会重读启动配置。
         """

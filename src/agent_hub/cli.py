@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .acp_agents import LaunchMissing, describe, load_registry, migrate_legacy_launches, read_launch, scan
+from .acp_agents import LaunchMissing, describe, launch_lock, load_registry, migrate_legacy_launches, read_launch, scan
 from .onboarding import configured_agents, write_agent_files, write_mcp_config  # noqa: F401 — 测试和旧代码从这里引用
 from .board import HUMAN, Board, BoardConfig, BoardError
 from .compat import platform_problems, safe_python_env
@@ -883,12 +883,15 @@ def cmd_task(board: Board, args: argparse.Namespace) -> None:
 
 
 def cmd_set_types(board: Board, args: argparse.Namespace) -> None:
-    a = board.set_agent_types(args.name, [] if args.types.strip() == "-" else args.types.split(","))
+    with launch_lock(board_dir(board), args.name):  # 和移除互斥，先实例锁、再黑板事务（#41 评审）
+        a = board.set_agent_types(args.name, [] if args.types.strip() == "-" else args.types.split(","))
+        cfg = board_dir(board) / "mcp" / f"{a['name']}.json"
+        synced = cfg.exists()
+        if synced:
+            write_mcp_config(board_dir(board), a["name"], Role(a["role"]), a["types"], a["description"])
     what = "分管的分类" if a["role"] == Role.ORCHESTRATOR else "任务类型"
     print(f"{a['name']} 的{what}已改为：{', '.join(a['types']) or '通用（不分管特定分类）'}（立即生效，无需重启）")
-    cfg = board_dir(board) / "mcp" / f"{a['name']}.json"
-    if cfg.exists():
-        write_mcp_config(board_dir(board), a["name"], Role(a["role"]), a["types"], a["description"])
+    if synced:
         print(f"已同步更新配置：{cfg}（下次启动沿用新类型）")
 
 

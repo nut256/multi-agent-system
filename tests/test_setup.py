@@ -365,3 +365,67 @@ def test_concurrent_launch_edits_do_not_lose_each_others_changes(project, tmp_pa
     assert sorted(launch["allowed_domains"]) == ["a.example.com", "b.example.com"]
     assert launch["secret_env"] == ["FAKE_API_KEY"]
     assert not list((hub / "launch").glob("*.tmp"))
+
+
+def test_same_name_same_role_recreated_within_one_second_replaces_the_slot(project, monkeypatch):
+    hub = project / ".agent-hub"
+    monkeypatch.setattr(Board, "_now", lambda self: "2026-12-12T00:00:00+00:00")  # 所有操作都在同一秒
+    sup = Supervisor(hub)
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    sup.tick(0)
+    old = sup.slots["dev"]
+    old.failures, old.next_allowed = 3, 10_000.0  # 旧实例正在重试等待
+
+    onboarding.remove_agent(hub, "dev")
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    sup.tick(1)
+    new = sup.slots["dev"]
+    assert new is not old and new.failures == 0 and new.next_allowed < 10_000.0
+    sup.shutdown()
+    sup.board.close()
+
+
+def test_a_slow_remove_does_not_delete_the_config_of_a_concurrent_re_add(project, monkeypatch):
+    import threading
+
+    hub = project / ".agent-hub"
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    removed, added = threading.Event(), threading.Event()
+    real_remove = Board.remove_agent
+
+    def slow_remove(self, name, actor="human"):
+        result = real_remove(self, name, actor)
+        removed.set()
+        added.wait(1)  # 黑板记录删掉后停一下：不加锁时同名接入会在这期间完成
+        return result
+
+    monkeypatch.setattr(Board, "remove_agent", slow_remove)
+    errors: list[BaseException] = []
+
+    def remove():
+        try:
+            onboarding.remove_agent(hub, "dev")
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    def re_add():
+        removed.wait(5)
+        try:
+            onboarding.add_agent(hub, "dev", "reviewer", command=FAKE_ACP_COMMAND, no_sandbox=True)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+        added.set()
+
+    threads = [threading.Thread(target=remove), threading.Thread(target=re_add)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    b = Board(hub / "board.db")
+    try:
+        assert b.get_agent("dev")["role"] == "reviewer"  # 后完成的接入生效，黑板和配置一致
+    finally:
+        b.close()
+    assert (hub / "mcp" / "dev.json").exists() and read_launch(hub, "dev")
+    assert ("dev", onboarding.Role.REVIEWER) in onboarding.configured_agents(hub)

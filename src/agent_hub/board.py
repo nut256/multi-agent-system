@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS agents (
     online      INTEGER NOT NULL DEFAULT 1,
     last_seen   TEXT NOT NULL,
     last_msg_seen INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    instance_id TEXT
 );
 CREATE TABLE IF NOT EXISTS goals (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,6 +273,7 @@ class Board:
         self._savepoint_id = 0
         self._migrate_submissions()
         self._migrate_queue()
+        self._migrate_agents()
 
     def close(self) -> None:
         self.conn.close()
@@ -348,6 +350,15 @@ class Board:
             "merged_sha": "TEXT",
         },
     }
+
+    def _migrate_agents(self) -> None:
+        """每次登记一个实例时分配唯一的 instance_id（#41 评审）：同名实例被删掉重建时，即使在同一秒内、角色不变，
+        守护进程也能认出是新实例。旧记录补上一个。"""
+        with self._tx():
+            if "instance_id" not in {r["name"] for r in self._q("PRAGMA table_info(agents)")}:
+                self.conn.execute("ALTER TABLE agents ADD COLUMN instance_id TEXT")
+            for r in self._q("SELECT name FROM agents WHERE instance_id IS NULL"):
+                self.conn.execute("UPDATE agents SET instance_id=? WHERE name=?", (secrets.token_hex(8), r["name"]))
 
     def _migrate_queue(self) -> None:
         """补上提交队列需要的列。升级前的提交标为 legacy（没有固定快照，不冒充新版本）；
@@ -624,6 +635,7 @@ class Board:
             "online": bool(r["online"]),
             "last_seen": r["last_seen"],
             "created_at": r["created_at"],
+            "instance_id": r["instance_id"],
         }
 
     @staticmethod
@@ -826,8 +838,10 @@ class Board:
                 if role == Role.WORKER and not types:
                     raise BoardError("执行 agent 至少要声明一种任务类型")
                 self.conn.execute(
-                    "INSERT INTO agents (name, role, types, description, online, last_seen, created_at) VALUES (?,?,?,?,?,?,?)",
-                    (name, role, json.dumps(types, ensure_ascii=False), description, int(online), now, now),
+                    "INSERT INTO agents (name, role, types, description, online, last_seen, created_at, instance_id) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (name, role, json.dumps(types, ensure_ascii=False), description, int(online), now, now,
+                     secrets.token_hex(8)),
                 )
                 self._log(name, "agent_registered", f"{role} {types}")
             else:

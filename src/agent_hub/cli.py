@@ -541,6 +541,13 @@ def cmd_up(args: argparse.Namespace) -> None:
             print("本项目已有看板运行，沿用原有托管配置。")
             show_dashboard(port, args.no_browser, wait=True)
             return
+    # 守护进程已在运行（例如之前没带 --web）时，新进程会在 run_forever 里退出，
+    # 不能先启动看板、打开浏览器，再让页面随进程消失。
+    from .onboarding import daemon_pid
+
+    if pid := daemon_pid(hub):
+        hint = "，但它没有开看板" if args.web else ""
+        raise SystemExit(f"已经有守护进程在运行（pid {pid}）{hint}。用 agent-hub down 停止它后再启动")
     sup = Supervisor(hub, args.names or None, config)
     if not sup.slots and not args.web:
         sup.board.close()

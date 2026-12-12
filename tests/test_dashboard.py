@@ -19,6 +19,23 @@ def test_reuse_requires_matching_project(tmp_path, monkeypatch, other):
     conn.close.assert_called_once()
 
 
+def test_up_web_refuses_running_daemon_without_dashboard(tmp_path, monkeypatch):
+    """已有守护进程但没开看板：直接提示，不启动看板、不打开浏览器。"""
+    import agent_hub.cli as cli
+    import agent_hub.onboarding as onboarding
+
+    monkeypatch.chdir(tmp_path)
+    cli.main(["init"])
+    monkeypatch.setattr(d, "daemon_pid", lambda hub: 33)  # 没有端口记录，复用探测失败
+    monkeypatch.setattr(d.http.client, "HTTPConnection", Mock(side_effect=OSError("refused")))
+    monkeypatch.setattr(onboarding, "daemon_pid", lambda hub: 33)
+    browser = Mock()
+    monkeypatch.setattr(d.webbrowser, "open", browser)
+    with pytest.raises(SystemExit, match="pid 33.*没有开看板"):
+        cli.main(["up", "--web", "--port", "0"])
+    browser.assert_not_called()
+
+
 def test_browser_can_be_disabled_and_failure_keeps_url(monkeypatch, capsys):
     monkeypatch.setenv("DISPLAY", ":1")
     browser = Mock(side_effect=OSError("no browser"))

@@ -137,11 +137,22 @@ def test_up_and_start_refuse_without_sandbox(tmp_path, monkeypatch):
     add_agents(tmp_path, agent="claude-acp", sandbox=True)  # 在沙箱里运行的实例
     monkeypatch.setattr(cli, "platform_problems",
                         lambda project, **kw: (None, []) if kw.get("require_sandbox") is False else ("原生 Windows 上没有沙箱", []))
+    import agent_hub.sandbox as sandbox
+
+    real_tmp = sandbox.instance_tmp
+
+    def denied_tmp(hub, name, create=True):  # 受限账户：建不了临时目录（#42）
+        if create:
+            raise PermissionError("拒绝访问")
+        return real_tmp(hub, name, create=False)
+
+    monkeypatch.setattr(sandbox, "instance_tmp", denied_tmp)
     with pytest.raises(SystemExit, match="没有沙箱"):
         cli.main(["up"])
-    with pytest.raises(SystemExit, match="没有沙箱"):
+    with pytest.raises(SystemExit, match="没有沙箱"):  # 先给平台提示，不会先因为建临时目录报权限错误
         cli.main(["start", "worker"])
-    cli.main(["start", "worker", "--print"])  # 只打印命令不受影响
+    cli.main(["start", "worker", "--print"])  # 只打印命令不受影响，也不写沙箱文件
+    assert not sandbox.settings_path(tmp_path / ".agent-hub", "worker").exists()
 
 
 def test_doctor_reports_environment(tmp_path, capsys, monkeypatch):

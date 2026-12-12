@@ -9,6 +9,7 @@ agent 运行在沙箱里，沙箱会把 .git 设为只读（worktree 的元数�
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -79,6 +80,33 @@ def worker_root(root: Path, name: str) -> Path:
     return path
 
 
+def _same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
+    """同一路径的不同写法算相同：Git for Windows 写正斜杠，Python 的 Windows 路径用反斜杠，盘符大小写也可能不同（#42）。
+    不解析符号链接，只比较写法。"""
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _points_to(content: str, worktree: Path, admin: Path) -> bool:
+    """.git 指针文件是否只有一行 `gitdir: <路径>`，且路径就是登记的管理目录（绝对路径，或相对 worktree 的路径）。"""
+    lines = content.splitlines()
+    if len(lines) != 1 or not lines[0].startswith("gitdir: "):
+        return False
+    target = Path(lines[0][len("gitdir: "):].strip())
+    return _same_path(target if target.is_absolute() else worktree / target, admin)
+
+
+def _overwrite(path: Path, content: str) -> None:
+    """改写已有文件时不重新创建：Windows 上 worktree 的 .git 是隐藏文件，按 "w" 打开会被拒绝（PermissionError）。"""
+    try:
+        f = path.open("r+", encoding="utf-8", newline="")
+    except FileNotFoundError:
+        path.write_text(content, encoding="utf-8", newline="")
+        return
+    with f:
+        f.write(content)
+        f.truncate()
+
+
 class Workspace:
     def __init__(self, root: str | Path, main_branch: str | None = None) -> None:
         self.root = Path(root).resolve()
@@ -127,9 +155,9 @@ class Workspace:
         try:
             current = gitfile.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            current = ""
-        if current != f"gitdir: {admin}\n":
-            gitfile.write_text(f"gitdir: {admin}\n", encoding="utf-8")
+            current = None
+        if current is None or not _points_to(current, path, admin):
+            _overwrite(gitfile, f"gitdir: {admin}\n")
             self._repaired.append(str(gitfile))
 
     def is_repo(self) -> bool:

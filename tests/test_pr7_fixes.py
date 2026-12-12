@@ -436,6 +436,39 @@ def test_tampered_gitfile_is_restored_before_git_runs(repo):
     assert ws.info(1)["repaired_gitfiles"] and (wt / ".git").read_text(encoding="utf-8") == original
 
 
+
+def test_gitfile_with_another_spelling_of_the_same_path_is_left_alone(repo, monkeypatch):
+    """Git for Windows 写正斜杠、Python 用反斜杠：同一个目录的不同写法不算被改，不去改写（#42）。"""
+    import os
+
+    ws = Workspace(repo)
+    wt = Path(ws.prepare(1, owner="w")["path"])
+    gitfile = wt / ".git"
+    admin = Path(gitfile.read_text(encoding="utf-8").split(": ", 1)[1].strip())
+    writes = []
+    monkeypatch.setattr(Path, "write_text", lambda self, *a, **kw: writes.append(self))
+    for content in (f"gitdir: {admin}{os.sep}.{os.sep}\n",          # 多余的 ./ 和结尾分隔符
+                    f"gitdir: {admin}\r\n",                          # Windows 换行
+                    f"gitdir: {os.path.relpath(admin, wt)}\n"):       # 相对路径（worktree.useRelativePaths）
+        with open(gitfile, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        assert "repaired_gitfiles" not in ws.info(1), content
+        assert gitfile.read_text(encoding="utf-8", errors="replace").replace("\r", "") == content.replace("\r", "")
+    assert writes == []
+
+
+def test_gitfile_pointing_elsewhere_is_rewritten_in_place(repo):
+    """改写时不重新创建文件（Windows 上 .git 是隐藏文件，按 "w" 打开会被拒绝）。"""
+    ws = Workspace(repo)
+    wt = Path(ws.prepare(1, owner="w")["path"])
+    gitfile = wt / ".git"
+    original = gitfile.read_text(encoding="utf-8")
+    gitfile.write_text("gitdir: " + "/elsewhere/" * 20 + "\n", encoding="utf-8")  # 比原来长：改写后要截断
+    inode = gitfile.stat().st_ino
+    assert ws.info(1)["repaired_gitfiles"] == [str(gitfile)]
+    assert gitfile.read_text(encoding="utf-8") == original and gitfile.stat().st_ino == inode
+
+
 def test_gitfile_replaced_by_dir_or_symlink_is_refused(repo):
     ws = Workspace(repo)
     wt = Path(ws.prepare(1, owner="w")["path"])

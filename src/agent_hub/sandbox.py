@@ -68,11 +68,13 @@ def suggested_domains(launch: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def instance_tmp(hub: Path, name: str) -> Path:
-    """本实例的临时目录。路径要短：srt 在临时目录里建 Unix 套接字，路径长度有上限。"""
+def instance_tmp(hub: Path, name: str, create: bool = True) -> Path:
+    """本实例的临时目录。路径要短：srt 在临时目录里建 Unix 套接字，路径长度有上限。create=False 只算路径（#42）。"""
     uid = os.getuid() if hasattr(os, "getuid") else 0
     key = hashlib.sha256(str(hub.resolve()).encode()).hexdigest()[:10]
     path = Path("/tmp") / f"agent-hub-{uid}" / key / name
+    if not create:
+        return path
     path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent.parent, 0o700)
@@ -122,15 +124,15 @@ def _other_agents_secrets(launch: dict[str, Any], own: list[Path]) -> list[Path]
 
 
 def build_settings(hub: Path, name: str, role: Role | None, cwd: Path, launch: dict[str, Any],
-                   policy: dict[str, Any]) -> dict[str, Any]:
-    """生成 srt 的配置。所有路径都是绝对路径。"""
+                   policy: dict[str, Any], create: bool = True) -> dict[str, Any]:
+    """生成 srt 的配置。所有路径都是绝对路径。create=False 时只生成内容，不创建目录（#42）。"""
     hub = hub.resolve()
     project = hub.parent
     own = [_expand(p) for p in home_paths(launch)]
-    for p in own:  # 目录要先存在，bubblewrap 才能放开它；文件（如 ~/.claude.json）不存在时由 agent 自己创建
+    for p in own if create else []:  # 目录要先存在，bubblewrap 才能放开它；文件（如 ~/.claude.json）不存在时由 agent 自己创建
         if not p.suffix and not p.exists():
             p.mkdir(parents=True, exist_ok=True)
-    writable = role_writable(role, project, name, cwd) + [instance_tmp(hub, name)] + own
+    writable = role_writable(role, project, name, cwd) + [instance_tmp(hub, name, create)] + own
     deny_read = [_expand(p) for p in SECRET_READ + list(policy.get("read_deny", []))]
     deny_read += [project / f for f in PROJECT_SECRETS]
     deny_read += _other_agents_secrets(launch, own)

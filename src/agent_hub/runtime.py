@@ -37,8 +37,8 @@ class AgentRuntime:
         return self.uses_sandbox(hub)
 
     def context(self, hub: Path, name: str, role: Role | None, cwd: Path, run_id: int | None = None,
-                probe: bool = False) -> RunContext:
-        return RunContext(hub.resolve(), name, role, cwd, run_id, probe)
+                probe: bool = False, preview: bool = False) -> RunContext:
+        return RunContext(hub.resolve(), name, role, cwd, run_id, probe, preview)
 
     def prepare(self, ctx: RunContext) -> None:
         """每轮启动前：适配器自己的准备，以及本轮的沙箱配置。"""
@@ -88,7 +88,7 @@ class AgentRuntime:
             from .sandbox import instance_tmp, settings_path, srt_command
 
             result["sandbox"] = {"settings": str(settings_path(ctx.hub, ctx.name, ctx.run_id)),
-                                 "srt": srt_command() or ["srt"], "tmp": str(instance_tmp(ctx.hub, ctx.name))}
+                                 "srt": srt_command() or ["srt"], "tmp": str(instance_tmp(ctx.hub, ctx.name, create=not ctx.preview))}
         return result
 
     def environment_note(self, ctx: RunContext) -> str:
@@ -99,13 +99,14 @@ class AgentRuntime:
         from .permissions import load_policy
         from .sandbox import build_settings, instance_tmp
 
-        data = build_settings(ctx.hub, ctx.name, ctx.role, ctx.cwd, self.launch, load_policy(ctx.hub))
+        data = build_settings(ctx.hub, ctx.name, ctx.role, ctx.cwd, self.launch, load_policy(ctx.hub),
+                              create=not ctx.preview)
         project = str(ctx.hub.parent)
         writable = [p for p in data["filesystem"]["allowWrite"] if p.startswith(project)]
         domains = data["network"]["allowedDomains"]
         lines = ["", "", "## 运行环境（本轮实际配置）", "- 你在 agent-hub 的沙箱里运行，限制对你的所有工具和命令都有效。",
                  f"- 项目里可写：{'、'.join(writable)}" if writable else "- 项目里没有可写的目录（只读）。",
-                 f"- 临时文件写到：{instance_tmp(ctx.hub, ctx.name)}（环境变量 TMPDIR）",
+                 f"- 临时文件写到：{instance_tmp(ctx.hub, ctx.name, create=not ctx.preview)}（环境变量 TMPDIR）",
                  "- 不可写：项目的其他位置、.git、.agent-hub 和其他 agent 的目录。",
                  f"- 网络只能访问：{'、'.join(domains)}；其他地址都会被拒绝。" if domains else "- 不能访问任何网络地址。",
                  "- 本机服务（127.0.0.1）可以正常启动和访问。"]

@@ -533,6 +533,14 @@ def cmd_up(args: argparse.Namespace) -> None:
 
     hub = find_db(args.db).parent
     config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
+    if args.web:
+        from .dashboard import existing_port, show_dashboard
+
+        port = existing_port(hub, args.port)
+        if port:
+            print("本项目已有看板运行，沿用原有托管配置。")
+            show_dashboard(port, args.no_browser, wait=True)
+            return
     sup = Supervisor(hub, args.names or None, config)
     if not sup.slots and not args.web:
         sup.board.close()
@@ -551,9 +559,19 @@ def cmd_up(args: argparse.Namespace) -> None:
     if args.web:
         from .web import make_server
 
-        web = make_server(Board(hub / DB_NAME, BoardConfig.from_env()), "127.0.0.1", args.port)
+        try:
+            web = make_server(Board(hub / DB_NAME, BoardConfig.from_env()), "127.0.0.1", args.port)
+        except OSError as e:
+            sup.board.close()
+            raise SystemExit(f"看板启动失败：{e}。端口被占用时可用 --port 0 自动选择空闲端口。") from None
         threading.Thread(target=web.serve_forever, daemon=True).start()
-        print(f"看板：http://127.0.0.1:{web.server_address[1]}/")
+        port = web.server_address[1]
+        marker = hub / f"dashboard-{os.getpid()}.port"
+        try:
+            marker.write_text(str(port), encoding="ascii")
+        except OSError:
+            print("无法记录看板端口，重复启动时请指定相同端口。")
+        show_dashboard(port, args.no_browser)
     if sup.slots:
         print(f"已托管 {len(sup.slots)} 个 agent：{', '.join(sup.slots)}")
         print("有待办时自动拉起对应的 agent，处理完自动退出；日志在 .agent-hub/logs/。按 Ctrl-C 或运行 agent-hub down 停止。")
@@ -567,6 +585,7 @@ def cmd_up(args: argparse.Namespace) -> None:
         if web is not None:
             web.shutdown()
             web.server_close()
+            marker.unlink(missing_ok=True)
     print("守护进程已停止。")
 
 
@@ -1083,7 +1102,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("up", help="一键托管所有 agent：有待办时自动拉起，异常时自动重启")
     s.add_argument("names", nargs="*", help="只托管这些 agent（默认全部）")
-    s.add_argument("--web", action="store_true", help="同时启动网页看板")
+    s.add_argument("--web", action="store_true", help="同时启动网页看板并打开浏览器")
+    s.add_argument("--no-browser", action="store_true", help="只显示看板地址，不打开浏览器")
     s.add_argument("--port", type=int, default=8780, help="看板端口")
     s.add_argument("--poll", type=float, default=3.0, help="检查黑板的间隔秒数")
     s.add_argument("--run-timeout", type=float, default=1800.0, help="单轮最长运行秒数，超时终止")

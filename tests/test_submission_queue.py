@@ -745,3 +745,43 @@ def test_stale_reviewer_run_of_a_superseded_version_is_not_requeued(env):
     board.sweep_stale()
     assert board.get_run(claim["run_id"])["status"] == "abandoned"
     assert board.get_submission(s1)["status"] == "superseded" and board.get_submission(s2)["status"] == "queued"
+
+
+def test_review_claim_is_kept_while_its_process_survives_shutdown(sup_env, monkeypatch):
+    """关闭时验收进程没能结束：不撤销领取，别的验收者领不到同一个提交；进程退出后重启，提交只重新排队一次（#44 评审）。"""
+    import agent_hub.supervisor as supervisor
+
+    (root, board, ws, store, clock), _, _ = sup_env
+    tid = new_task(board)
+    sid = publish(sup_env[0], tid, "v1\n")
+    sup = make_sup(sup_env, ["r", "r2"])
+    slot = sup.slots["r"]
+    claim = board.claim_submission("r")
+    old = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    slot.run, slot.proc = claim, old
+    board.set_run_process(claim["run_id"], old.pid)
+    monkeypatch.setattr(supervisor, "request_stop", lambda proc: None)
+    monkeypatch.setattr(supervisor, "kill_tree", lambda proc: (_ for _ in ()).throw(PermissionError(5, "拒绝访问")))
+    real_terminate = supervisor.Supervisor._terminate
+    monkeypatch.setattr(supervisor.Supervisor, "_terminate", lambda self, s, grace=0.2: real_terminate(self, s, grace))
+    try:
+        sup.shutdown()
+        assert old.poll() is None
+        assert board.get_run(claim["run_id"])["status"] == "running"
+        assert board.get_submission(sid)["status"] == "reviewing"
+        assert board.claim_submission("r2") is None  # 第二个验收者领不到同一个提交
+        rt = board.list_runtime()["r"]
+        assert rt["state"] == "failed" and rt["pid"] == old.pid
+        with pytest.raises(BoardError, match="仍有关联进程存活"):  # 进程还活着时重启：不回收
+            recover_review_runs(board, root / ".agent-hub", ["r", "r2"])
+
+        old.kill()
+        old.wait(10)
+        assert recover_review_runs(board, root / ".agent-hub", ["r", "r2"]) == [claim["run_id"]]
+        assert board.get_submission(sid)["status"] == "queued"
+        assert recover_review_runs(board, root / ".agent-hub", ["r", "r2"]) == []  # 只回收一次
+        assert board.claim_submission("r2")["submission"]["id"] == sid
+    finally:
+        if old.poll() is None:
+            old.kill()
+            old.wait(10)

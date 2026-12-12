@@ -84,13 +84,77 @@ def test_kill_tree_ends_child_and_grandchild(tmp_path):
         time.sleep(0.1)
     grandchild = int(marker.read_text())
     assert pid_alive(grandchild)
-    kill_tree(child)
+    problem = kill_tree(child)
+    assert problem is None, problem  # Windows 上 taskkill 失败时带出它的退出码和输出（#42）
     child.wait(timeout=10)
     for _ in range(50):
         if not pid_alive(grandchild):
             break
         time.sleep(0.1)
     assert not pid_alive(grandchild)  # 整棵进程树都结束了
+
+
+@pytest.mark.parametrize("taskkill", ["fails", "missing"])
+def test_kill_tree_falls_back_and_reports_when_taskkill_does_not_end_the_child(monkeypatch, taskkill):
+    """taskkill 没能结束直接子进程（#42）：退回只结束它本身，调用方的 wait() 不会一直等；返回 taskkill 的结果。"""
+    import agent_hub.compat as compat
+
+    def fake_run(cmd, **kw):
+        assert cmd[:4] == ["taskkill", "/T", "/F", "/PID"]
+        if taskkill == "missing":
+            raise FileNotFoundError(2, "找不到文件", "taskkill")
+        return subprocess.CompletedProcess(cmd, 1, "", "错误: 无法终止 PID 的进程。原因: 拒绝访问。")
+
+    monkeypatch.setattr(compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(compat.subprocess, "run", fake_run)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        problem = compat._kill_tree_windows(child, wait=0.5)
+        assert child.wait(timeout=10) is not None  # 已经结束，不会一直等
+        assert problem and f"已改为只结束进程 {child.pid} 本身" in problem
+        assert ("退出码 1" in problem and "拒绝访问" in problem) if taskkill == "fails" else "没有完成" in problem
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_kill_tree_reports_nothing_when_the_child_already_ended(monkeypatch):
+    import agent_hub.compat as compat
+
+    monkeypatch.setattr(compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(compat.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 128, "", "错误: 没有找到进程。"))
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait(timeout=10)
+    assert compat._kill_tree_windows(child, wait=0.5) is None  # 进程已经退出时 taskkill 找不到它是正常的
+
+
+
+def test_supervisor_logs_and_reports_a_failed_tree_kill(tmp_path, monkeypatch):
+    """守护进程结束一轮时进程树没能结束干净（#42）：记进本轮日志，并通知人检查遗留进程。"""
+    import agent_hub.supervisor as supervisor
+    from agent_hub.cli import main as cli_main
+
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+    hub = add_agents(tmp_path)
+    sup = supervisor.Supervisor(hub)
+    slot = next(iter(sup.slots.values()))
+    slot.log_path = tmp_path / "round.log"
+    slot.log_path.write_bytes(b"")
+    slot.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    monkeypatch.setattr(supervisor, "request_stop", lambda proc: None)  # 不响应停止请求，宽限期过后清理进程树
+
+    def failing_kill_tree(proc):
+        proc.kill()
+        return "taskkill 退出码 1：拒绝访问；进程仍在运行，已改为只结束它本身"
+
+    monkeypatch.setattr(supervisor, "kill_tree", failing_kill_tree)
+    sup._terminate(slot, grace=0.2)
+    assert slot.proc.poll() is not None
+    assert "结束进程树失败：taskkill 退出码 1" in slot.log_path.read_text(encoding="utf-8")
+    assert any("遗留的 agent 进程" in m["content"] for m in sup.board.human_messages(include_read=True))
+    sup.board.close()
 
 
 def test_resolve_command_uses_full_path(monkeypatch):
@@ -285,3 +349,137 @@ def test_safe_python_env_really_keeps_the_workdir_out_of_sys_path(tmp_path):
         r = subprocess.run([sys.executable, *SAFE_PYTHON, "-c", "import planted_mod"], cwd=tmp_path, env=env,
                            capture_output=True, text=True)
         assert "PLANTED" not in r.stdout and r.returncode != 0, (value, r.stdout)
+
+
+def test_kill_tree_still_reports_when_taskkill_failed_and_the_child_then_exits(monkeypatch):
+    """调用时子进程还在运行、taskkill 失败，随后它自己退出：整棵树是否结束无法确认，仍要报告（#44 评审）。"""
+    import agent_hub.compat as compat
+
+    monkeypatch.setattr(compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(compat.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1, "", "ERROR: The user name or password is incorrect."))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
+    problem = compat._kill_tree_windows(child, wait=10)
+    assert child.poll() is not None
+    assert problem and "无法确认" in problem and "user name or password" in problem
+
+
+def test_kill_tree_does_not_raise_when_the_fallback_kill_fails(monkeypatch):
+    """备用的 TerminateProcess 也失败：不抛异常，带上两次的错误和仍在运行的 pid（#44 评审）。"""
+    import agent_hub.compat as compat
+
+    monkeypatch.setattr(compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(compat.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "拒绝访问"))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    real_kill = child.kill
+    try:
+        child.kill = lambda: (_ for _ in ()).throw(PermissionError(5, "拒绝访问"))
+        problem = compat._kill_tree_windows(child, wait=0.3)
+        assert problem and "拒绝访问" in problem and f"进程 {child.pid} 仍在运行" in problem
+    finally:
+        real_kill()
+        child.wait(10)
+
+
+def test_shutdown_keeps_cleaning_other_agents_when_one_cannot_be_ended(tmp_path, monkeypatch):
+    """一个实例的进程结束不了：继续清理其他实例；结束不了的在黑板上留下 pid 和失败状态（#44 评审）。"""
+    import agent_hub.supervisor as supervisor
+    from agent_hub.cli import main as cli_main
+
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+    hub = add_agents(tmp_path)
+    sup = supervisor.Supervisor(hub)
+    stuck, other = list(sup.slots.values())[:2]
+    procs = {s.name: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for s in (stuck, other)}
+    stuck.proc, other.proc = procs[stuck.name], procs[other.name]
+    monkeypatch.setattr(supervisor, "request_stop", lambda proc: None)
+
+    def kill_tree(proc):
+        if proc is procs[stuck.name]:
+            raise PermissionError(5, "拒绝访问")
+        proc.kill()
+        return None
+
+    monkeypatch.setattr(supervisor, "kill_tree", kill_tree)
+    monkeypatch.setattr(supervisor.Supervisor, "_terminate",
+                        lambda self, slot, grace=0.2, _t=supervisor.Supervisor._terminate: _t(self, slot, grace))
+    try:
+        sup.shutdown()
+        rt = sup.board.list_runtime()
+        assert rt[other.name]["state"] == "stopped" and procs[other.name].poll() is not None
+        assert rt[stuck.name]["state"] == "failed" and rt[stuck.name]["pid"] == procs[stuck.name].pid
+        assert "拒绝访问" in rt[stuck.name]["detail"]
+    finally:
+        for p in procs.values():
+            if p.poll() is None:
+                p.kill()
+                p.wait(10)
+        sup.board.close()
+
+
+def test_down_reports_a_timeout_instead_of_claiming_it_stopped(tmp_path, monkeypatch, capsys):
+    """守护进程在等待时间内没有退出：不能说“已停止”，报告 pid 并以非零状态退出（#44 评审）。"""
+    import agent_hub.supervisor as supervisor
+    from agent_hub.cli import main as cli_main
+
+    monkeypatch.chdir(tmp_path)
+    cli_main(["init"])
+    hub = tmp_path / ".agent-hub"
+    real_stop_running = supervisor.stop_running
+    ignore_term = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+    stubborn = subprocess.Popen([sys.executable, "-c", ignore_term])
+    try:
+        time.sleep(0.3)  # 等它装好信号处理
+        (hub / supervisor.PIDFILE).write_text(str(stubborn.pid))
+        assert supervisor.stop_running(hub, timeout=0.2) == (stubborn.pid, False)
+        monkeypatch.setattr(supervisor, "stop_running", lambda hub_dir: (stubborn.pid, False))
+        with pytest.raises(SystemExit, match=f"pid {stubborn.pid}.*没有退出"):
+            cli_main(["down"])
+    finally:
+        stubborn.kill()
+        stubborn.wait(10)
+
+    quick = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    stopfile = hub / supervisor.STOPFILE
+
+    def daemon_side():
+        # 模拟守护进程：收到发给这个 pid 的停止请求后才退出（前半段可能留下旧的停止文件，按内容判断；#44 评审）
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if stopfile.exists() and stopfile.read_text() == str(quick.pid):
+                break
+            time.sleep(0.05)
+        if quick.poll() is None:
+            quick.kill()
+        quick.wait()  # 及时回收，避免僵尸进程被当成还活着
+
+    helper = threading.Thread(target=daemon_side, daemon=True)
+    helper.start()
+    try:
+        (hub / supervisor.PIDFILE).write_text(str(quick.pid))
+        assert real_stop_running(hub, timeout=10) == (quick.pid, True)
+    finally:
+        if quick.poll() is None:
+            quick.kill()
+        helper.join(10)
+    monkeypatch.setattr(supervisor, "stop_running", lambda hub_dir: (quick.pid, True))
+    capsys.readouterr()
+    cli_main(["down"])
+    assert f"已停止守护进程（pid {quick.pid}）" in capsys.readouterr().out
+
+
+def test_kill_tree_reports_not_found_when_the_child_was_running_at_the_call(monkeypatch):
+    """调用时子进程还在运行，taskkill 查找时它恰好先退出、返回 128：后代进程是否结束无法确认，仍要报告（#44 评审）。"""
+    import agent_hub.compat as compat
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+
+    def run_after_exit(cmd, **kw):
+        child.wait(10)
+        return subprocess.CompletedProcess(cmd, 128, "", "错误: 没有找到进程。")
+
+    monkeypatch.setattr(compat, "IS_WINDOWS", True)
+    monkeypatch.setattr(compat.subprocess, "run", run_after_exit)
+    problem = compat._kill_tree_windows(child, wait=5)
+    assert problem and "无法确认" in problem and "128" in problem

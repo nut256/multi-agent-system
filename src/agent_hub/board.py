@@ -623,6 +623,7 @@ class Board:
             "description": r["description"],
             "online": bool(r["online"]),
             "last_seen": r["last_seen"],
+            "created_at": r["created_at"],
         }
 
     @staticmethod
@@ -886,6 +887,13 @@ class Board:
                 self._log(actor, "goal_assigned", f"{name} 被移除，目标交给通用主 agent", goal_id=gid)
             self.conn.execute("DELETE FROM agents WHERE name=?", (name,))
             self.conn.execute("DELETE FROM agent_runtime WHERE name=?", (name,))
+            # 不再算作任何额度来源的成员：同名的新实例可能用别的账号，不能被旧账号的限制挡住（#41 评审）。
+            # 账号的额度窗口和历史用量保留，共用这个账号的其他实例不受影响。
+            for q in self._q("SELECT source, agents FROM quotas"):
+                members = json.loads(q["agents"])
+                if name in members:
+                    self.conn.execute("UPDATE quotas SET agents=? WHERE source=?",
+                                      (json.dumps([n for n in members if n != name]), q["source"]))
             self._log(actor, "agent_removed", name)
         return {"name": name, "released_tasks": released, "released_goals": goals}
 

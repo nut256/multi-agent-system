@@ -256,3 +256,112 @@ def test_dashboard_assets_include_the_wizard():
     assert "openSetup(\"wizard\")" in js and "/api/setup/finish" in js and "/api/agents/${encodeURIComponent(a.name)}/api-key" in js
     assert 'id="setup"' in (root / "index.html").read_text(encoding="utf-8")
     assert ".innerHTML" not in js
+
+
+# ---------------------------------------------------------------------- #41 评审
+
+
+def test_paused_agent_resumes_after_reconnecting_with_a_working_command(project):
+    hub = project / ".agent-hub"
+    sup = Supervisor(hub)
+    onboarding.add_agent(hub, "dev", "worker", command=["/no/such/agent"], types="backend", no_sandbox=True)
+    sup.tick(0)
+    assert sup.slots["dev"].paused and sup.board.list_runtime()["dev"]["state"] == "failed"
+    sup.tick(1)
+    assert sup.slots["dev"].paused  # 配置没变：保持暂停
+
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    sup.tick(2)
+    slot = sup.slots["dev"]
+    assert not slot.paused and "/no/such/agent" not in slot.launch["command"]
+    assert sup.board.list_runtime()["dev"]["state"] in ("idle", "running")
+    sup.shutdown()
+    sup.board.close()
+
+
+def test_same_name_recreated_with_another_role_between_ticks_is_managed_by_the_new_role(project):
+    hub = project / ".agent-hub"
+    sup = Supervisor(hub)
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    sup.tick(0)
+    assert sup.slots["dev"].role.value == "worker"
+
+    onboarding.remove_agent(hub, "dev")  # 两次检查之间：删掉，再以同名、不同角色重建
+    onboarding.add_agent(hub, "dev", "reviewer", command=FAKE_ACP_COMMAND, no_sandbox=True)
+    sup.tick(1)
+    slot = sup.slots["dev"]
+    args = slot.mcp_config["mcpServers"]["agent-hub"]["args"]
+    assert slot.role.value == "reviewer" and args[args.index("--role") + 1] == "reviewer"
+    assert sup.agent_cwd(slot) == sup.root  # 不再按执行 agent 的工作区调度
+    sup.shutdown()
+    sup.board.close()
+
+
+def test_removed_agent_leaves_its_quota_and_a_new_one_with_the_same_name_can_run(project):
+    import time as _time
+
+    hub = project / ".agent-hub"
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    onboarding.add_agent(hub, "dev-2", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    b = Board(hub / "board.db")
+    resets = int(_time.time()) + 86400
+    b.set_quota("acct-A", "dev", [{"status": "rejected", "resets_at": resets}])
+    b.join_quota("acct-A", "dev-2")
+    b.close()
+
+    onboarding.remove_agent(hub, "dev")  # 旧账号已用完 → 删除实例 → 同名改用别的供应商重建
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, agent_id="other-vendor", types="backend",
+                         no_sandbox=True)
+    sup = Supervisor(hub)
+    assert sup.board.quota_for_agent("dev") is None
+    assert sup._quota_wait(sup.slots["dev"], 0) is False
+    quota = sup.board.quota("acct-A")  # 账号本身和共用它的实例不受影响
+    assert quota["agents"] == ["dev-2"] and quota["blocked_until"] == resets
+    assert sup._quota_wait(sup.slots["dev-2"], 0) is True
+    sup.board.close()
+
+
+def test_concurrent_launch_edits_do_not_lose_each_others_changes(project, tmp_path, monkeypatch):
+    import threading
+    import time as _time
+
+    import keyring
+    from fake_keyring import FileKeyring
+
+    monkeypatch.setenv("FAKE_KEYRING_FILE", str(tmp_path / "keyring.json"))
+    previous = keyring.get_keyring()
+    keyring.set_keyring(FileKeyring())
+    hub = project / ".agent-hub"
+    onboarding.add_agent(hub, "dev", "worker", command=FAKE_ACP_COMMAND, types="backend", no_sandbox=True)
+    real = onboarding._launch
+
+    def slow_read(hub_, name):  # 读完后停一下，让并发的请求都在保存前读到旧内容（不加锁时会丢失更新）
+        data = real(hub_, name)
+        _time.sleep(0.2)
+        return data
+
+    monkeypatch.setattr(onboarding, "_launch", slow_read)
+    jobs = [lambda: onboarding.set_domains(hub, "dev", add=["a.example.com"]),
+            lambda: onboarding.set_domains(hub, "dev", add=["b.example.com"]),
+            lambda: onboarding.set_api_key(hub, "dev", "FAKE_API_KEY", "sk-1")]
+    errors: list[BaseException] = []
+
+    def run(job):
+        try:
+            job()
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(job,)) for job in jobs]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        keyring.set_keyring(previous)
+    assert not errors
+    launch = read_launch(hub, "dev")
+    assert sorted(launch["allowed_domains"]) == ["a.example.com", "b.example.com"]
+    assert launch["secret_env"] == ["FAKE_API_KEY"]
+    assert not list((hub / "launch").glob("*.tmp"))

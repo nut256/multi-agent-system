@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
-from .acp_agents import (Candidate, LaunchMissing, describe, find, load_registry, migrate_legacy_launches, read_launch,
-                         remove_launch, save_launch, scan, split_command, write_launch)
+from .acp_agents import (Candidate, LaunchMissing, describe, find, launch_lock, load_registry, migrate_legacy_launches,
+                         read_launch, remove_launch, save_launch, scan, split_command, write_launch)
 from .adapters import adapter_for
 from .board import HUMAN, Board, BoardError
 from .compat import platform_problems as _platform_problems
@@ -74,6 +74,10 @@ def write_agent_files(hub: Path, name: str, role: Role, types: list[str], descri
     返回写入的启动配置。
     """
     def write() -> dict[str, Any]:
+        with launch_lock(hub, name):
+            return _write()
+
+    def _write() -> dict[str, Any]:
         try:
             old = read_launch(hub, name)
         except LaunchMissing:
@@ -183,12 +187,13 @@ def remove_agent(hub: Path, name: str) -> dict[str, Any]:
             result = {"name": name, "released_tasks": [], "released_goals": []}  # 只有配置文件
     finally:
         board.close()
-    try:
-        adapter_for(read_launch(hub, name)).forget(hub, name)
-    except LaunchMissing:
-        pass
-    (hub / "mcp" / f"{name}.json").unlink(missing_ok=True)
-    remove_launch(hub, name)
+    with launch_lock(hub, name):
+        try:
+            adapter_for(read_launch(hub, name)).forget(hub, name)
+        except LaunchMissing:
+            pass
+        (hub / "mcp" / f"{name}.json").unlink(missing_ok=True)
+        remove_launch(hub, name)
     return result
 
 
@@ -212,20 +217,23 @@ def set_domains(hub: Path, name: str, *, allowed: list[str] | None = None, add: 
     """设置实例放行的域名（整个列表，或增删）。运行中的实例立即同步。返回 {allowed, synced, unknown}。"""
     from .sandbox import refresh_network
 
-    launch = _launch(hub, name)
-    current = list(launch.get("allowed_domains", []))
-    unknown: list[str] = []
-    if allowed is not None:
-        current = check_domains(allowed, launch)
-    if add:
-        current = list(dict.fromkeys(current + check_domains(add, launch)))
-    if remove:
-        items = check_domains(remove, launch)
-        unknown = [d for d in items if d not in current]
-        current = [d for d in current if d not in items]
-    launch["allowed_domains"] = current
-    save_launch(hub, name, launch)
-    return {"allowed": current, "synced": bool(refresh_network(hub, name, launch)), "unknown": unknown}
+    # 整段持有锁（#41 评审）：并发的增删不会互相覆盖；同步给运行中实例的顺序也和保存的顺序一致
+    with launch_lock(hub, name):
+        launch = _launch(hub, name)
+        current = list(launch.get("allowed_domains", []))
+        unknown: list[str] = []
+        if allowed is not None:
+            current = check_domains(allowed, launch)
+        if add:
+            current = list(dict.fromkeys(current + check_domains(add, launch)))
+        if remove:
+            items = check_domains(remove, launch)
+            unknown = [d for d in items if d not in current]
+            current = [d for d in current if d not in items]
+        launch["allowed_domains"] = current
+        save_launch(hub, name, launch)
+        synced = bool(refresh_network(hub, name, launch))
+    return {"allowed": current, "synced": synced, "unknown": unknown}
 
 
 def set_types(hub: Path, name: str, types: str | list[str]) -> dict[str, Any]:
@@ -250,26 +258,28 @@ def set_api_key(hub: Path, name: str, env: str, value: str) -> dict[str, Any]:
     env = (env or "").strip()
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", env):
         raise SetupError("环境变量名只能用字母、数字和下划线，不能以数字开头（例如 ANTHROPIC_API_KEY）")
-    launch = _launch(hub, name)
-    try:
-        store_secret(AgentRuntime(launch).secret_scope(), env, value)
-    except AuthError as e:
-        raise SetupError(str(e)) from None
-    launch["secret_env"] = sorted(set(launch.get("secret_env", [])) | {env})
-    save_launch(hub, name, launch)
+    with launch_lock(hub, name):
+        launch = _launch(hub, name)
+        try:
+            store_secret(AgentRuntime(launch).secret_scope(), env, value)
+        except AuthError as e:
+            raise SetupError(str(e)) from None
+        launch["secret_env"] = sorted(set(launch.get("secret_env", [])) | {env})
+        save_launch(hub, name, launch)
     return launch
 
 
 def remove_api_key(hub: Path, name: str, env: str) -> bool:
     from .auth import AuthError, delete_secret
 
-    launch = _launch(hub, name)
-    try:
-        removed = delete_secret(AgentRuntime(launch).secret_scope(), env)
-    except AuthError as e:
-        raise SetupError(str(e)) from None
-    launch["secret_env"] = [e for e in launch.get("secret_env", []) if e != env]
-    save_launch(hub, name, launch)
+    with launch_lock(hub, name):
+        launch = _launch(hub, name)
+        try:
+            removed = delete_secret(AgentRuntime(launch).secret_scope(), env)
+        except AuthError as e:
+            raise SetupError(str(e)) from None
+        launch["secret_env"] = [e for e in launch.get("secret_env", []) if e != env]
+        save_launch(hub, name, launch)
     return removed
 
 

@@ -26,7 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from .acp_agents import LaunchMissing, migrate_legacy_launches, read_launch
+from .acp_agents import LaunchMissing, launch_path, migrate_legacy_launches, read_launch
 from .adapters import Adapter, adapter_for
 from .compat import IS_WINDOWS, kill_tree, new_group_kwargs, pid_alive, request_stop, safe_python_env
 from .board import HUMAN, Board, BoardConfig, BoardError
@@ -112,6 +112,9 @@ class Slot:
     task_at_start: int | None = None  # 这一轮只涉及一个任务时记下（用量按任务汇总）
     quota_notified: bool = False
     run: dict[str, Any] | None = None  # reviewer 当前绑定的验收运行（领取结果）
+    identity: tuple[str, str] = ("", "")  # 黑板登记时间和角色：同名实例被删掉重建时会变（#41 评审）
+    blocked: bool = False  # 接入时检查出无法启动（命令不存在、缺沙箱依赖等）而暂停
+    files_stamp: tuple[tuple[int, bytes], ...] = ()  # MCP 配置和启动配置：被暂停的实例改过配置就重新检查
 
 
 def read_agent_config(hub_dir: Path, name: str) -> tuple[Role, list[str], str, dict[str, Any]]:
@@ -209,54 +212,102 @@ class Supervisor:
         self._stop = threading.Event()
 
     def _make_slot(self, name: str) -> Slot:
+        stamp = self._files_stamp(name)
         role, types, desc, cfg = read_agent_config(self.hub_dir, name)
         self.board.register_agent(name, role, types, desc)  # 还没启动过的 agent 也能被查询待办
         try:
             launch = read_launch(self.hub_dir, name)
         except LaunchMissing as e:
             raise BoardError(str(e)) from None
-        return Slot(name, role, cfg, launch=launch)
+        return Slot(name, role, cfg, launch=launch, identity=self._identity(name), files_stamp=stamp)
+
+    def _identity(self, name: str) -> tuple[str, str]:
+        agent = self.board.get_agent(name)
+        return agent["created_at"], agent["role"]
+
+    def _files_stamp(self, name: str) -> tuple[tuple[int, bytes], ...]:
+        """MCP 配置和启动配置的修改时间和内容。只看修改时间不够：有的文件系统时间精度很粗，连续两次写入可能相同。"""
+        def stamp(path: Path) -> tuple[int, bytes]:
+            try:
+                return path.stat().st_mtime_ns, path.read_bytes()
+            except OSError:
+                return 0, b""
+
+        return stamp(self.hub_dir / "mcp" / f"{name}.json"), stamp(launch_path(self.hub_dir, name))
 
     def sync_slots(self) -> tuple[list[str], list[str]]:
-        """跟随配置增减托管的实例。返回（新托管的，停止托管的）。"""
+        """跟随配置增减托管的实例。返回（新托管的，停止托管的）；同名实例被替换时两边都有它。
+
+        已托管的实例也会检查（#41 评审）：
+        - 在两次检查之间被删掉、又以同名重建（黑板登记时间或角色变了），结束旧实例的这一轮，按新配置重新托管；
+        - 因为无法启动而暂停的实例，配置文件改过（例如用正确的命令重新接入）就重新检查，没问题时恢复。
+        启动命令等其他改动不需要这里处理：每轮启动前都会重读启动配置。
+        """
         if not self.follow_config:
             return [], []
         current = set(configured_names(self.hub_dir))
         added, removed = [], []
-        for name in sorted(current - set(self.slots)):
+        for name in sorted(current):
+            old = self.slots.get(name)
             try:
                 # 接入时先在黑板上登记、再写配置文件；黑板上没有的是正在移除的实例，不要重新登记
-                self.board.get_agent(name)
+                if old is not None and self._identity(name) == old.identity:
+                    self._refresh_slot(old)
+                    continue
+                if old is None:
+                    self.board.get_agent(name)
                 slot = self._make_slot(name)
-            except (OSError, ValueError, KeyError, BoardError):
-                continue  # 配置还没写完：下一次再试
+            except (OSError, ValueError, KeyError, BoardError, LaunchMissing):
+                continue  # 配置还没写完，或正在移除：下一次再试
+            if old is not None:
+                self._drop_slot(old, "实例已被替换")
+                removed.append(name)
             self.slots[name] = slot
             added.append(name)
-            problems = self.runtime(slot).problems(self.hub_dir)
-            if self.runtime(slot).needs_platform_sandbox(self.hub_dir):
-                from .compat import platform_problems
-
-                problem, _ = platform_problems(self.root)
-                problems += [problem] if problem else []
-            if problems:
-                slot.paused = True
-                self.board.set_runtime(name, state="failed", pid=None, run_count=0, failures=0,
-                                       detail=f"无法启动：{'；'.join(problems)}")
-                self._notify_human(f"新接入的 {name} 无法启动：{'；'.join(problems)}。处理后重新接入，或重启守护进程。")
-            else:
-                self.board.set_runtime(name, state="idle", pid=None, run_count=0, failures=0, detail="已托管，等待工作")
+            self._admit(slot, "新接入的")
         for name in sorted(set(self.slots) - current):
             self._drop_slot(self.slots[name])
             removed.append(name)
         return added, removed
 
-    def _drop_slot(self, slot: Slot) -> None:
-        """实例被移除：停止它正在运行的一轮，不再托管。"""
+    def _refresh_slot(self, slot: Slot) -> None:
+        """同一个实例的配置文件改过：更新 MCP 配置（描述等）；因为无法启动而暂停的，重新检查。"""
+        stamp = self._files_stamp(slot.name)
+        if stamp == slot.files_stamp:
+            return
+        role, _, _, cfg = read_agent_config(self.hub_dir, slot.name)
+        launch = read_launch(self.hub_dir, slot.name)
+        slot.files_stamp, slot.mcp_config = stamp, cfg
+        if slot.blocked and slot.proc is None:
+            slot.launch = launch
+            slot.paused = slot.blocked = False
+            slot.failures, slot.next_allowed = 0, 0.0
+            self._admit(slot, "重新接入的")
+
+    def _admit(self, slot: Slot, what: str) -> None:
+        """开始托管前检查能否启动；不能启动就暂停并通知人，等配置改好后（_refresh_slot）再检查。"""
+        runtime = self.runtime(slot)
+        problems = runtime.problems(self.hub_dir)
+        if runtime.needs_platform_sandbox(self.hub_dir):
+            from .compat import platform_problems
+
+            problem, _ = platform_problems(self.root)
+            problems += [problem] if problem else []
+        if problems:
+            slot.paused = slot.blocked = True
+            self.board.set_runtime(slot.name, state="failed", pid=None, run_count=0, failures=0,
+                                   detail=f"无法启动：{'；'.join(problems)}")
+            self._notify_human(f"{what} {slot.name} 无法启动：{'；'.join(problems)}。处理后重新接入，或重启守护进程。")
+        else:
+            self.board.set_runtime(slot.name, state="idle", pid=None, run_count=0, failures=0, detail="已托管，等待工作")
+
+    def _drop_slot(self, slot: Slot, why: str = "实例已被移除") -> None:
+        """实例被移除或替换：停止它正在运行的一轮，不再托管。"""
         self._terminate(slot)
         slot.proc = None
         if slot.run is not None:
             try:
-                self._close_run(slot, -1, False, "实例已被移除")
+                self._close_run(slot, -1, False, why)
             except BoardError:
                 pass
         self.slots.pop(slot.name, None)

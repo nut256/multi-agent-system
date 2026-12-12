@@ -51,6 +51,19 @@ def safe_python_env(env: dict[str, str] | None = None, cwd: str | os.PathLike[st
         out.pop("PYTHONPATH")
     return out
 
+def agent_process_env(env: dict[str, str], explicit: dict[str, str] | None = None) -> dict[str, str]:
+    """交给 agent 进程的环境：去掉 agent-hub 给自己的 Python 进程设的 PYTHONSAFEPATH。
+
+    PYTHONSAFEPATH 只是为了沙箱外的 agent-hub 进程（#35 F01）；它们都用 -P 启动，不依赖这个变量。
+    传给 agent 时，agent 在项目里跑的 python -m pytest 等命令会找不到当前目录下的模块（v0.3.0 真机验证发现）。
+    启动配置里明确设置了的（explicit）保留。
+    """
+    out = dict(env)
+    if "PYTHONSAFEPATH" not in (explicit or {}):
+        out.pop("PYTHONSAFEPATH", None)
+    return out
+
+
 WSL_GUIDE = "README 的“在 Windows 上使用（WSL2）”一节"
 
 

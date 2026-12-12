@@ -37,7 +37,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from .compat import IS_WINDOWS, SAFE_PYTHON, resolve_command, safe_python_env
+from .compat import IS_WINDOWS, SAFE_PYTHON, agent_process_env, resolve_command, safe_python_env
 
 EXIT_OK, EXIT_FAILED, EXIT_AUTH, EXIT_STOPPED, EXIT_CANCELLED = 0, 1, 2, 3, 130
 STOP_EXIT = {"end_turn": EXIT_OK, "cancelled": EXIT_CANCELLED,
@@ -298,7 +298,7 @@ async def run(spec: dict[str, Any], state: dict[str, Any] | None = None) -> int:
     if state is not None:
         state["client"] = client
     agent = spec["agent"]
-    env = {**os.environ, **agent.get("env", {})}
+    env = agent_process_env({**os.environ, **agent.get("env", {})}, agent.get("env"))
     if spec.get("secret_env"):
         # API key 从系统钥匙串读出来交给 agent（运行器在沙箱外）；不经过命令行参数、日志或配置文件
         from .auth import load_secrets
@@ -321,7 +321,9 @@ async def run(spec: dict[str, Any], state: dict[str, Any] | None = None) -> int:
         await relay.start()
         mcp = relay.bridge()
         command = sandboxed_command(sandbox, command, relay)
-        env = safe_python_env(env, spec["cwd"])  # 沙箱启动器也是沙箱外的 Python 进程，工作目录是 agent 可写的目录
+        # 沙箱启动器也是沙箱外的 Python 进程，工作目录是 agent 可写的目录：清理 PYTHONPATH（它以 -P 启动，不需要
+        # PYTHONSAFEPATH）。它把环境原样交给 srt 和 agent，所以 PYTHONSAFEPATH 不能留在这里（v0.3.0 真机验证发现）
+        env = agent_process_env(safe_python_env(env, spec["cwd"]), agent.get("env"))
     try:
         return await _run_session(spec, client, command, env, mcp, cancelled)
     finally:
@@ -416,7 +418,7 @@ async def _probe(command: list[str], env: dict[str, str], session_meta: dict[str
     logging.getLogger("acp").addFilter(_QuietUnknownNotifications())
     logging.getLogger("acp.connection").addFilter(_QuietUnknownNotifications())
     command = resolve_command(command)
-    async with acp.spawn_agent_process(RunnerClient(), command[0], *command[1:], env={**os.environ, **env}, cwd=cwd,
+    async with acp.spawn_agent_process(RunnerClient(), command[0], *command[1:], env=agent_process_env({**os.environ, **env}, env), cwd=cwd,
                                        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL}) as (conn, _proc):
         await conn.initialize(protocol_version=acp.PROTOCOL_VERSION, client_capabilities=ClientCapabilities(),
                               client_info=Implementation(name="agent-hub", version=__version__))

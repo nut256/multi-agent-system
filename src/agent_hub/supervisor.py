@@ -394,23 +394,39 @@ class Supervisor:
             last_started_at=self.board._now(), last_log=str(slot.log_path), detail=reason,
         )
 
-    def _terminate(self, slot: Slot, grace: float = 10.0) -> None:
-        if slot.proc is None or slot.proc.poll() is not None:
-            return
+    def _terminate(self, slot: Slot, grace: float = 10.0) -> str | None:
+        """结束这一轮的进程。确认结束干净时返回 None；否则返回说明（已记进本轮日志并通知人）。
+
+        不抛异常，等待都有上限（#44 评审）：一个实例清理失败，不影响守护进程继续清理其他实例。
+        """
+        proc = slot.proc
+        if proc is None or proc.poll() is not None:
+            return None
         try:
             # 先只通知运行器，让它发送 session/cancel；此时 agent 必须仍然存活。
-            request_stop(slot.proc)
-            slot.proc.wait(timeout=grace)
-        except (ProcessLookupError, subprocess.TimeoutExpired):
+            request_stop(proc)
+            proc.wait(timeout=grace)
+        except (OSError, subprocess.TimeoutExpired):
             pass
         # ACP 运行器已结束或宽限期已到，再清理本轮进程组，避免遗留 agent 或工具子进程。
-        problem = kill_tree(slot.proc)
-        slot.proc.wait()
-        if problem:  # Windows 上 taskkill 没能结束进程树（#42）：记进本轮日志并通知人，可能有遗留进程
-            if slot.log_path is not None:
-                with slot.log_path.open("ab") as log:
-                    log.write(f"# agent-hub: 结束进程树失败：{problem}\n".encode())
-            self._notify_human(f"结束 {slot.name} 的进程树时出了问题：{problem}。请检查是否有遗留的 agent 进程。")
+        try:
+            problem = kill_tree(proc)
+        except Exception as e:  # noqa: BLE001 — 清理失败也要继续
+            problem = f"结束进程树时出错：{e}"
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            if not problem or "仍在运行" not in problem:
+                problem = f"{problem + '；' if problem else ''}进程 {proc.pid} 仍在运行"
+        if problem:  # 例如 Windows 上 taskkill 失败（#42）：可能有遗留进程
+            try:
+                if slot.log_path is not None:
+                    with slot.log_path.open("ab") as log:
+                        log.write(f"# agent-hub: 结束进程树失败：{problem}\n".encode())
+                self._notify_human(f"结束 {slot.name} 的进程时出了问题：{problem}。请检查是否有遗留的 agent 进程。")
+            except (OSError, BoardError):
+                pass
+        return problem
 
     @staticmethod
     def _log_tail(slot: Slot, size: int = 4096) -> str:
@@ -550,7 +566,8 @@ class Supervisor:
                 if code is None:
                     if now - slot.started_at > self.config.run_timeout:
                         self._terminate(slot)
-                        self._finish(slot, slot.proc.returncode if slot.proc else -1, now, timed_out=True)
+                        code = slot.proc.returncode if slot.proc else None
+                        self._finish(slot, -1 if code is None else code, now, timed_out=True)
                     else:
                         self.board.set_runtime(slot.name)  # 只刷新心跳
                     continue
@@ -676,12 +693,24 @@ class Supervisor:
         self._stop.set()
 
     def shutdown(self) -> None:
+        """停止所有实例。一个实例清理失败时继续清理其他实例（#44 评审）；没能结束的进程在黑板上留下 pid 和失败状态。"""
         for slot in self.slots.values():
-            self._terminate(slot)
+            proc = slot.proc
+            try:
+                problem = self._terminate(slot)
+            except Exception as e:  # noqa: BLE001
+                problem = f"清理时出错：{e}"
             slot.proc = None
-            if slot.run is not None:
-                self._close_run(slot, -1, False, "守护进程停止")
-            self.board.set_runtime(slot.name, state="stopped", pid=None, detail="守护进程已停止")
+            try:
+                if slot.run is not None:
+                    self._close_run(slot, -1, False, "守护进程停止")
+                if proc is not None and proc.poll() is None:
+                    self.board.set_runtime(slot.name, state="failed", pid=proc.pid,
+                                           detail=f"守护进程停止时没能结束进程（pid {proc.pid}）：{problem}")
+                else:
+                    self.board.set_runtime(slot.name, state="stopped", pid=None, detail="守护进程已停止")
+            except (OSError, BoardError):
+                continue
         self._prune_logs()
 
     def _prune_logs(self) -> None:
@@ -691,8 +720,9 @@ class Supervisor:
                 old.unlink(missing_ok=True)
 
 
-def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
-    """请求正在运行的守护进程停止，等它退出。返回 pid；没有在运行则返回 None。
+def stop_running(hub_dir: Path, timeout: float = 30.0) -> tuple[int, bool] | None:
+    """请求正在运行的守护进程停止，等它退出。没有在运行时返回 None；否则返回 (pid, 是否已确认退出)。
+    等待超时时返回 (pid, False)：停止请求已经发出，但还不能说已经停止（#44 评审）。
 
     写入停止请求文件（各平台通用，守护进程每一轮检查）；POSIX 上再发 SIGTERM 让它立刻醒来。
     """
@@ -709,4 +739,4 @@ def stop_running(hub_dir: Path, timeout: float = 30.0) -> int | None:
     deadline = time.monotonic() + timeout
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.3)
-    return pid
+    return pid, not _pid_alive(pid)

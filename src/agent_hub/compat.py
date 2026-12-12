@@ -115,11 +115,13 @@ def terminate_group(proc: subprocess.Popen[Any]) -> None:
 
 
 def kill_tree(proc: subprocess.Popen[Any]) -> str | None:
-    """立即结束子进程及其启动的所有进程。正常时返回 None。
+    """立即结束子进程及其启动的所有进程。确认结束干净时返回 None，否则返回说明（由调用方记录、通知人）。
 
-    Windows 上用 taskkill 结束整棵进程树。taskkill 没能结束直接子进程时（#42：受限账户上出现过，原因待查），
-    退回 TerminateProcess 只结束它本身，保证调用方之后的 wait() 不会一直等下去；返回 taskkill 的退出码和输出，
-    由调用方记录，用来排查原因。
+    Windows 上用 taskkill 结束整棵进程树。#42 在受限环境（低完整性 AppContainer）里复现过：taskkill 立即失败
+    （“The user name or password is incorrect.”），旧代码忽略失败、无限等待仍在运行的子进程。现在：
+    - 调用时子进程仍在运行、taskkill 却失败了：即使它随后自己退出，也报告“整棵树是否结束无法确认”（#44 评审）；
+    - 等不到它退出时，退回用已有的进程句柄只结束它本身；这一步也失败时不抛异常，带上两次的错误信息；
+    - 最多等待有限的时间，不会卡住调用方。返回前不保证进程已退出，调用方用 proc.poll() 判断。
     """
     if IS_WINDOWS:
         return _kill_tree_windows(proc)
@@ -130,20 +132,35 @@ def kill_tree(proc: subprocess.Popen[Any]) -> str | None:
     return None
 
 
+TASKKILL_NOT_FOUND = 128  # taskkill：找不到这个进程
+
+
 def _kill_tree_windows(proc: subprocess.Popen[Any], wait: float = 5.0) -> str | None:
+    was_running = proc.poll() is None
     try:
         r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, text=True,
                            errors="replace", timeout=30)
+        ok = r.returncode == 0 or (r.returncode == TASKKILL_NOT_FOUND and proc.poll() is not None)
         detail = f"taskkill 退出码 {r.returncode}：{(r.stdout + r.stderr).strip() or '（没有输出）'}"
     except (OSError, subprocess.TimeoutExpired) as e:
-        detail = f"taskkill 没有完成：{e}"
+        ok, detail = False, f"taskkill 没有完成：{e}"
+    if not was_running:
+        return None  # 调用前就已退出：没有可以结束的进程树（它启动的进程无法再按父子关系找到）
     try:
         proc.wait(timeout=wait)
-        return None  # 直接子进程已经结束（包括本来就已退出的情况）
     except subprocess.TimeoutExpired:
         pass
-    proc.kill()
-    return f"{detail}；进程 {proc.pid} 仍在运行，已改为只结束它本身，它启动的进程可能还在"
+    else:
+        return None if ok else (f"{detail}；进程 {proc.pid} 已经退出，但它启动的进程是否都已结束无法确认")
+    try:
+        proc.kill()  # TerminateProcess：用 Popen 自己的句柄，不依赖 taskkill
+    except OSError as e:
+        detail += f"；改为只结束进程 {proc.pid} 也失败了：{e}"
+    try:
+        proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        return f"{detail}；进程 {proc.pid} 仍在运行"
+    return f"{detail}；已改为只结束进程 {proc.pid} 本身，它启动的进程可能还在"
 
 
 def resolve_command(cmd: list[str]) -> list[str]:

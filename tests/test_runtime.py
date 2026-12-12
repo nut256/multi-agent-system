@@ -306,3 +306,30 @@ def test_foreground_review_returns_claim_when_terminated(generic_project, monkey
             proc.kill()
     assert board.running_review_runs("reviewer") == [] and board.list_queue()[0]["status"] == "queued"
     board.close()
+
+
+def test_foreground_cancel_does_not_hang_when_the_process_cannot_be_ended(generic_project, monkeypatch, capsys):
+    """前台运行按 Ctrl-C 后进程结束不了（例如 Windows 上 taskkill 失败）：等待有上限，报告 pid，不卡住（#44 评审）。"""
+    import agent_hub.compat as compat
+
+    class StuckProc:
+        pid, returncode = 4242, None
+
+        def __init__(self, *a, **kw):
+            self.waits = 0
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.waits == 1:
+                raise KeyboardInterrupt
+            raise subprocess.TimeoutExpired("agent", timeout)
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(subprocess, "Popen", StuckProc)
+    monkeypatch.setattr(compat, "request_stop", lambda proc: None)
+    monkeypatch.setattr(compat, "kill_tree", lambda proc: "taskkill 退出码 1：拒绝访问")
+    cli.main(["start", "worker"])  # main 处理 Ctrl-C；不会一直等下去
+    err = capsys.readouterr().err
+    assert "拒绝访问" in err and "进程 4242 仍在运行" in err

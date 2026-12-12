@@ -573,8 +573,15 @@ def cmd_up(args: argparse.Namespace) -> None:
 def cmd_down(args: argparse.Namespace) -> None:
     from .supervisor import stop_running
 
-    pid = stop_running(find_db(args.db).parent)
-    print("没有正在运行的守护进程。" if pid is None else f"已停止守护进程（pid {pid}）。")
+    result = stop_running(find_db(args.db).parent)
+    if result is None:
+        print("没有正在运行的守护进程。")
+        return
+    pid, stopped = result
+    if not stopped:  # 只是发出了停止请求：不能报“已停止”（#44 评审）
+        raise SystemExit(f"已请求守护进程（pid {pid}）停止，但它在等待时间内没有退出，可能还在清理 agent 进程。"
+                         "稍后再运行 agent-hub down 确认，或用 agent-hub ps 查看。")
+    print(f"已停止守护进程（pid {pid}）。")
 
 
 def cmd_ps(board: Board, args: argparse.Namespace) -> None:
@@ -774,9 +781,13 @@ def cmd_start(args: argparse.Namespace) -> None:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 problem = kill_tree(proc)
-                proc.wait()
-                if problem:  # Windows 上 taskkill 没能结束进程树（#42）
-                    print(f"结束进程树时出了问题：{problem}。请检查是否有遗留的 agent 进程。", file=sys.stderr)
+                try:
+                    proc.wait(timeout=10)  # 等待有上限：进程结束不了时不卡住（#44 评审）
+                except subprocess.TimeoutExpired:
+                    problem = problem if problem and "仍在运行" in problem else (
+                        f"{problem + '；' if problem else ''}进程 {proc.pid} 仍在运行")
+                if problem:  # 例如 Windows 上 taskkill 失败（#42）
+                    print(f"结束进程时出了问题：{problem}。请检查是否有遗留的 agent 进程。", file=sys.stderr)
             raise
         finally:
             # 正常结束和取消收尾都完成之后统一记一次：运行器在取消时也会写出用量（#39 评审）。

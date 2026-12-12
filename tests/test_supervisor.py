@@ -336,3 +336,56 @@ def test_waiting_for_a_human_is_not_resumed(hub):
         if sup.slots["orchestrator"].proc is not None:
             wait_done(sup, "orchestrator", 10 + i)
     assert calls_for(calls, "orchestrator") <= 1  # 最多因为留言或事件看一次，不会反复拉起
+
+
+def test_restart_does_not_relaunch_an_instance_whose_old_process_survives(hub, monkeypatch):
+    """上一次的进程结束不了，守护进程关闭后重启：保留 pid，这个实例在旧进程退出前不启动新一轮（#44 评审）。"""
+    import subprocess
+    import sys
+    import threading
+
+    import agent_hub.supervisor as supervisor
+
+    hub_dir, _, _ = hub
+    board = Board(hub_dir / "board.db")
+    board.create_goal("x")  # 主 agent 有待办
+    first = make(hub, ["orchestrator"], run_timeout=5)
+    slot = first.slots["orchestrator"]
+    old = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    slot.proc, slot.started_at = old, 0.0
+    launches = []
+    monkeypatch.setattr(supervisor.Supervisor, "_launch", lambda self, s, *a, **kw: launches.append(s.name))
+    monkeypatch.setattr(supervisor, "request_stop", lambda proc: None)
+    monkeypatch.setattr(supervisor, "kill_tree", lambda proc: (_ for _ in ()).throw(PermissionError(5, "拒绝访问")))
+    real_terminate = supervisor.Supervisor._terminate
+    monkeypatch.setattr(supervisor.Supervisor, "_terminate", lambda self, s, grace=0.2: real_terminate(self, s, grace))
+    second = None
+    th = None
+    try:
+        first.tick(10)  # 超时，结束不了
+        first.shutdown()
+        assert board.list_runtime()["orchestrator"]["pid"] == old.pid
+        first.board.close()
+
+        second = make(hub, ["orchestrator"], poll_interval=0.05)
+        th = threading.Thread(target=second.run_forever, daemon=True)
+        th.start()
+        time.sleep(0.5)
+        rt = board.list_runtime()["orchestrator"]
+        assert launches == [] and rt["state"] == "failed" and rt["pid"] == old.pid  # 旧进程还活着：不启动
+
+        old.kill()
+        old.wait(10)
+        end = time.monotonic() + 10
+        while not launches and time.monotonic() < end:
+            time.sleep(0.05)
+        assert launches == ["orchestrator"]  # 旧进程退出后恢复调度
+    finally:
+        if second is not None:
+            second.stop()
+        if th is not None:
+            th.join(10)
+        if old.poll() is None:
+            old.kill()
+            old.wait(10)
+        board.close()

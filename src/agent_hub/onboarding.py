@@ -346,7 +346,10 @@ def scan_candidates(hub: Path | None = None, *, include_all: bool = False, check
             except LaunchMissing:
                 pass
     out = []
+    from .adapter_install import use_cached
+
     for c in scan(registry, include_all=include_all):
+        use_cached(c)  # 和接入后保存的命令一致：已有本地适配器时不再走 npx
         if check and c.runnable and c.found:  # 没装的 npx 包会被下载并运行，所以只探测本机发现的
             runtime = AgentRuntime({"agent": c.id, "command": c.command, "env": c.env})
             cwd = Path.cwd()

@@ -77,6 +77,32 @@ def _install(package: str, folder: Path, report: Callable[[str], None]) -> None:
             raise AdapterError(f"安装 {package} 失败（{reason}），请检查 npm 网络与目录权限后重试")
 
 
+def _root() -> Path:
+    return Path.home() / ".local" / "share" / "agent-hub" / "adapters"
+
+
+def _key(package: str) -> str:
+    return hashlib.sha256(package.encode()).hexdigest()[:24]
+
+
+def use_cached(candidate: Candidate) -> bool:
+    """扫描和“检查能否启动”用：清单给出 npx 命令且本机已有同版本适配器时，改用本地入口（和接入后保存的一致）。
+
+    不下载、不握手；没有缓存、自定义命令、原生 agent 都保持原样。返回是否改用了本地入口。"""
+    cmd = candidate.command
+    if KNOWN.get(candidate.id, {}).get("native") or cmd[:2] != ["npx", "-y"] or len(cmd) < 3:
+        return False
+    match = PACKAGE.fullmatch(cmd[2])
+    if not match:
+        return False
+    entry = _entry(_root() / _key(cmd[2]), *match.groups())
+    if not entry:
+        return False
+    candidate.command = [str(entry), *cmd[3:]]
+    candidate.via = f"本机 ACP 适配器 {cmd[2]}"
+    return True
+
+
 def prepare(candidate: Candidate, report: Callable[[str], None] = print) -> None:
     cmd = candidate.command
     if KNOWN.get(candidate.id, {}).get("native"):
@@ -95,8 +121,8 @@ def prepare(candidate: Candidate, report: Callable[[str], None] = print) -> None
     if not match:
         raise AdapterError("ACP 清单缺少明确的 npm 包版本，请刷新清单或指定已有的 ACP 命令")
     name, version = match.groups()
-    root = Path.home() / ".local" / "share" / "agent-hub" / "adapters"
-    key = hashlib.sha256(package.encode()).hexdigest()[:24]
+    root = _root()
+    key = _key(package)
     target = root / key
     report(f"正在检查 {package}")
     try:

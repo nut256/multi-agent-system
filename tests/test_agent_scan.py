@@ -86,6 +86,30 @@ def test_scan_lists_local_agents_with_launch_commands(machine):
     assert fake.status() == "已安装"
 
 
+def test_scan_check_uses_cached_adapter_offline(machine, capsys):
+    """#48 评审 P2：本机已有同版本适配器时，看板和命令行的“检查能否启动”都用本地入口，不再调用 npx。"""
+    from agent_hub import adapter_install
+    from agent_hub.onboarding import scan_candidates
+
+    tmp_path, bin_dir = machine
+    called = tmp_path / "npx-called"
+    make_exe(bin_dir, "npx", f'touch {called}; exit 1')  # 离线：npx 一调用就失败并留下记号
+    name, version = CLAUDE_ACP_PACKAGE.rsplit("@", 1)
+    modules = adapter_install._root() / adapter_install._key(CLAUDE_ACP_PACKAGE) / "node_modules"
+    (modules / name).mkdir(parents=True)
+    (modules / name / "package.json").write_text(json.dumps(
+        {"name": name, "version": version, "bin": {"claude-agent-acp": "dist/index.js"}}))
+    (modules / ".bin").mkdir()
+    entry = make_exe(modules / ".bin", "claude-agent-acp", f'exec {sys.executable} {FAKE_ACP} "$@"')
+
+    claude = next(a for a in scan_candidates(check=True)["agents"] if a["id"] == "claude-acp")
+    assert claude["via"] == f"本机 ACP 适配器 {CLAUDE_ACP_PACKAGE}" and claude["check"] == "可以使用"
+    capsys.readouterr()
+    cli_main(["agents", "scan", "--check"])
+    assert f"本机 ACP 适配器 {CLAUDE_ACP_PACKAGE}" in capsys.readouterr().out
+    assert not called.exists() and entry.exists()
+
+
 def test_scan_all_explains_what_cannot_start(machine):
     found = {c.id: c for c in scan(load_registry(), include_all=True)}
     assert "opencode-v2" not in found  # 清单里重复的旧 ID 不显示

@@ -438,7 +438,10 @@ def cmd_scan(args: argparse.Namespace) -> None:
         print("\n本机没有发现可接入的 agent。用 --all 查看清单里的全部 agent。")
         return
     print("\n本机可接入的 agent：" if not args.all else "\n清单里的全部 agent：")
+    from .adapter_install import use_cached
+
     for c in found:
+        use_cached(c)  # 和看板扫描、接入后保存的命令一致
         if args.check and c.runnable and c.found:  # 只探测本机发现的：没装的 npx 包会被下载并运行
             runtime = AgentRuntime({"agent": c.id, "command": c.command, "env": c.env})
             ctx = runtime.context(Path.cwd(), c.id, None, Path.cwd(), probe=True)

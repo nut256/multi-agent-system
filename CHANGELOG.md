@@ -1,5 +1,11 @@
 # 更新日志
 
+## 未发布
+
+### 修复
+
+- Windows 安装包里的 `README.txt` 改为现在的说法：agent 运行在 agent-hub 的沙箱（srt）里，原生 Windows 上没有，所以在 WSL2 里运行（以前写的是 Claude Code 自带的沙箱）。
+
 ## v0.3.0（2026-12-12）
 
 这一版让 agent-hub 不再绑定任何 agent（#30）：所有 agent 都经 ACP 运行，差异只放在适配器里；所有 agent 都运行在 agent-hub 提供的统一沙箱（srt）里，网络默认禁止、按实例放行域名；新增用量和额度、登录（含系统钥匙串保存 API key），以及看板里的引导界面和 agent 管理。

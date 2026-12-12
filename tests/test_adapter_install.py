@@ -54,6 +54,35 @@ def test_version_reuse_and_repair(prepared):
     assert newer.command != a.command and Path(a.command[0]).exists()
 
 
+def test_broken_cache_is_reinstalled_only_after_verification(prepared, monkeypatch):
+    """入口还在但握手失败：重新安装并验证后才替换缓存；重装失败时保留原缓存。"""
+    a = candidate()
+    install.prepare(a)
+    cached = Path(a.command[0])
+    cached.write_text("broken")  # 模拟内部依赖损坏，入口文件仍在
+    prepared.clear()
+
+    def handshake(command, env):
+        prepared.append("initialize")
+        if Path(command[0]).read_text() == "broken":
+            raise ConnectionError("broken")
+
+    monkeypatch.setattr(install, "check_handshake", handshake)
+    # 重装失败：新版本也握手失败，原缓存不动，下次重试仍会重装
+    with monkeypatch.context() as m:
+        m.setattr(install, "check_handshake", lambda command, env: (_ for _ in ()).throw(ConnectionError()))
+        for _ in range(2):
+            with pytest.raises(install.AdapterError, match="握手失败"):
+                install.prepare(candidate())
+    assert prepared.count(PACKAGE) == 2 and cached.read_text() == "broken"
+    # 重装成功：替换缓存，命令仍指向同一路径
+    prepared.clear()
+    b = candidate()
+    install.prepare(b)
+    assert prepared == ["initialize", PACKAGE, "initialize"]
+    assert b.command == a.command and cached.read_text() == "test"
+
+
 def test_failed_handshake_preserves_old_instance(tmp_path, prepared, monkeypatch):
     hub = tmp_path / ".agent-hub"
     onboarding.add_agent(hub, "lead", "orchestrator", command=["custom"])

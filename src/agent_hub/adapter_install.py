@@ -101,7 +101,6 @@ def prepare(candidate: Candidate, report: Callable[[str], None] = print) -> None
     report(f"正在检查 {package}")
     try:
         with launch_lock(root, key):
-            entry = _entry(target, name, version)
             def verify(binary: Path) -> None:
                 report(f"正在验证 {package} 的 ACP 握手")
                 try:
@@ -109,9 +108,16 @@ def prepare(candidate: Candidate, report: Callable[[str], None] = print) -> None
                 except Exception as e:
                     raise AdapterError(f"{package} ACP 握手失败（{type(e).__name__}），请检查运行依赖后重试") from None
 
+            entry = _entry(target, name, version)
             if entry:
-                verify(entry)
-            else:
+                try:
+                    verify(entry)
+                except AdapterError:
+                    # 入口还在但内部依赖可能已损坏：重新安装到临时目录，验证通过才替换缓存，
+                    # 否则保留原缓存（其他实例也在用），重试时不会一直卡在同一份坏缓存上。
+                    report(f"已缓存的 {package} 无法完成握手，正在重新安装")
+                    entry = None
+            if not entry:
                 report(f"正在下载 {package}")
                 with tempfile.TemporaryDirectory(dir=root) as tmp:
                     stage = Path(tmp) / "install"

@@ -105,6 +105,7 @@ class FakeAgent:
             "mcp": [s.model_dump(mode="json", by_alias=True) for s in mcp_servers or []],
             "meta": kwargs.get("field_meta") or {k: v for k, v in kwargs.items() if v is not None},
             "env_claude": os.environ.get("CLAUDE_CODE_EXECUTABLE"),
+            "env_safepath": os.environ.get("PYTHONSAFEPATH"),
         })
         modes = [SessionMode(id=m, name=m) for m in ("default", "acceptEdits", "plan", "auto")]
         if os.environ.get("FAKE_ACP_MODE") == "none":

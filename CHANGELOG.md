@@ -1,6 +1,26 @@
 # 更新日志
 
-## 未发布
+## v0.3.0（2026-12-12）
+
+这一版让 agent-hub 不再绑定任何 agent（#30）：所有 agent 都经 ACP 运行，差异只放在适配器里；所有 agent 都运行在 agent-hub 提供的统一沙箱（srt）里，网络默认禁止、按实例放行域名；新增用量和额度、登录（含系统钥匙串保存 API key），以及看板里的引导界面和 agent 管理。
+
+### 升级说明
+
+- 升级前先 `agent-hub down` 停止守护进程，并备份项目和 `.agent-hub/` 目录。
+- 黑板会自动迁移（新增用量、额度、合并操作等表，实例增加 `instance_id`），旧数据保留。没有启动配置的旧实例会补写一份 Claude Code 配置；以前在 Claude Code 自带沙箱里运行的实例自动放行 `api.anthropic.com`。
+- 在沙箱里运行需要 srt（`npm install -g @anthropic-ai/sandbox-runtime@0.0.83`）以及 bubblewrap、socat、ripgrep；`agent-hub doctor` 会检查。WSL 安装脚本会装好这些依赖。原生 Windows 上没有沙箱，请在 WSL2 里运行。
+- `--allow-unsandboxed` 改名为 `--no-sandbox`；`policy.json` 里旧的 `roles` 不再使用。
+- 新依赖：Python 包 `keyring`（保存 API key）。
+
+### 修复（上线审查 #42）
+
+- 原生 Windows 上创建任务工作区失败：核对 worktree 的 `.git` 指针时按路径比较，Git for Windows 写的正斜杠、盘符大小写、相对路径（`worktree.useRelativePaths`，两个方向）都不再被当成被改；确需恢复时在原文件上改写（Windows 上 `.git` 是隐藏文件）（#43）。
+- `agent-hub start` 先检查平台和启动条件再生成命令；`--print` 只预览，不建临时目录、不写沙箱配置。原生 Windows 上实例临时目录放在系统临时目录，沙箱启动器直接说明没有沙箱（#43）。
+- 结束进程树（#44）：Windows 上检查 `taskkill` 的结果（受限环境里它会立即失败）；结束不了时退回只结束直接子进程，等待都有上限，不再卡住；整棵树是否结束无法确认时如实报告。
+  - 守护进程逐个实例清理，一个实例失败不影响其他实例；结束不了的进程在黑板上保留 pid 和失败状态，并通知人。
+  - 运行超时后旧进程仍存活时，不收尾、不启动新一轮；关闭时不撤销验收领取；重启（包括连续多次）时上一次留下的进程还活着，这个实例在它退出前不调度。
+  - `agent-hub down` 等待超时时报告 pid 并以非零状态退出，不再提示“已停止”。
+- Windows CI 加跑工作区、提交队列、合并和 `.git` 指针的测试。
 
 ### 变化
 

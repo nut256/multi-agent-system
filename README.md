@@ -10,19 +10,19 @@ Windows 的安装包和桌面快捷方式使用 WSL2。只使用支持原生 Win
 
 安装 agent-hub 只需要 Python 3.11+。agent-hub 不预装、不预设任何 agent：你在本机装好并登录要用的 agent，再接入项目（见“快速开始”）。每种 agent 自己需要的东西（例如某个 ACP 适配器需要 Node.js 22+）由 `agent-hub doctor` 按项目里实际接入的 agent 检查；用到沙箱时，Linux 还需要 `bubblewrap` 和 `socat`。
 
-安装发布版本（当前为 v0.2.0）。可以从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 wheel 安装：
+安装发布版本（当前为 v0.3.0）。可以从[发布页](https://github.com/nut256/multi-agent-system/releases/latest)下载 wheel 安装：
 
 ```bash
-pip install agent_hub-0.2.0-py3-none-any.whl
+pip install agent_hub-0.3.0-py3-none-any.whl
 ```
 
 或直接从 GitHub 安装：
 
 ```bash
-pip install "git+https://github.com/nut256/multi-agent-system@v0.2.0"
+pip install "git+https://github.com/nut256/multi-agent-system@v0.3.0"
 ```
 
-在 Debian / Ubuntu 上也可以用 `windows/setup-wsl.sh` 一次装好依赖、Node.js 和 agent-hub：`bash windows/setup-wsl.sh v0.2.0`（它主要给 WSL2 用，普通 Linux 上同样可以运行）。
+在 Debian / Ubuntu 上也可以用 `windows/setup-wsl.sh` 一次装好依赖、Node.js 和 agent-hub：`bash windows/setup-wsl.sh v0.3.0`（它主要给 WSL2 用，普通 Linux 上同样可以运行）。
 
 从源码安装（开发用）：
 

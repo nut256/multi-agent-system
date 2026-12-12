@@ -339,7 +339,7 @@ def test_waiting_for_a_human_is_not_resumed(hub):
 
 
 def test_restart_does_not_relaunch_an_instance_whose_old_process_survives(hub, monkeypatch):
-    """上一次的进程结束不了，守护进程关闭后重启：保留 pid，这个实例在旧进程退出前不启动新一轮（#44 评审）。"""
+    """上一次的进程结束不了，守护进程关闭后重启（连续多次）：保留 pid，这个实例在旧进程退出前不启动新一轮（#44 评审）。"""
     import subprocess
     import sys
     import threading
@@ -367,13 +367,22 @@ def test_restart_does_not_relaunch_an_instance_whose_old_process_survives(hub, m
         assert board.list_runtime()["orchestrator"]["pid"] == old.pid
         first.board.close()
 
+        for _ in range(2):  # 旧进程一直活着，连续重启两次（#44 评审：第二次关闭曾清掉 pid）
+            second = make(hub, ["orchestrator"], poll_interval=0.05)
+            th = threading.Thread(target=second.run_forever, daemon=True)
+            th.start()
+            time.sleep(0.5)
+            rt = board.list_runtime()["orchestrator"]
+            assert launches == [] and rt["state"] == "failed" and rt["pid"] == old.pid  # 旧进程还活着：不启动
+            second.stop()
+            th.join(10)
+            rt = board.list_runtime()["orchestrator"]
+            assert rt["state"] == "failed" and rt["pid"] == old.pid  # 关闭时保留 pid
+            second.board.close()
+
         second = make(hub, ["orchestrator"], poll_interval=0.05)
         th = threading.Thread(target=second.run_forever, daemon=True)
         th.start()
-        time.sleep(0.5)
-        rt = board.list_runtime()["orchestrator"]
-        assert launches == [] and rt["state"] == "failed" and rt["pid"] == old.pid  # 旧进程还活着：不启动
-
         old.kill()
         old.wait(10)
         end = time.monotonic() + 10

@@ -745,6 +745,11 @@ class Supervisor:
                     self.board.set_runtime(slot.name, state="failed", pid=proc.pid,
                                            detail=f"守护进程停止时没能结束进程（pid {proc.pid}）：{problem}")
                     continue
+                if slot.stuck_pid is not None and _pid_alive(slot.stuck_pid):
+                    # 启动时发现的上一次遗留进程还在（没有句柄）：保留 pid，下次启动继续挡住（#44 评审）
+                    self.board.set_runtime(slot.name, state="failed", pid=slot.stuck_pid,
+                                           detail=f"上一次留下的进程（pid {slot.stuck_pid}）还在运行：{slot.stuck}")
+                    continue
                 if slot.run is not None:
                     self._close_run(slot, -1, False, "守护进程停止")
                 self.board.set_runtime(slot.name, state="stopped", pid=None, detail="守护进程已停止")

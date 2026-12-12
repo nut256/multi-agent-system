@@ -15,8 +15,54 @@ def test_reuse_requires_matching_project(tmp_path, monkeypatch, other):
     db = tmp_path / ("other.db" if other else "board.db")
     response.read.return_value = d.json.dumps({"db_path": str(db)}).encode()
     monkeypatch.setattr(d.http.client, "HTTPConnection", lambda *args, **kwargs: conn)
-    assert d.existing_port(tmp_path, 8780) == (None if other else 45321)
+    assert d.probe(tmp_path, 8780) == ((d.ABSENT, None) if other else (d.RUNNING, 45321))
     conn.close.assert_called_once()
+
+
+def fake_conn(monkeypatch, *, error=None, status=200):
+    conn = Mock()
+    if error:
+        conn.getresponse.side_effect = error
+    conn.getresponse.return_value.status = status
+    monkeypatch.setattr(d.http.client, "HTTPConnection", lambda *args, **kwargs: conn)
+    return conn
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_probe_tells_busy_from_absent(tmp_path, monkeypatch, recorded):
+    """#47 评审：超时不算没有看板；没有端口记录时，默认端口上的异常响应可能来自别的服务。"""
+    monkeypatch.setattr(d, "daemon_pid", lambda hub: 33)
+    if recorded:
+        (tmp_path / "dashboard-33.port").write_text("45321")
+    port = 45321 if recorded else 8780
+    fake_conn(monkeypatch, error=TimeoutError())
+    assert d.probe(tmp_path, 8780) == (d.UNKNOWN, port)
+    fake_conn(monkeypatch, status=500)
+    assert d.probe(tmp_path, 8780) == ((d.UNKNOWN, port) if recorded else (d.ABSENT, port))
+    fake_conn(monkeypatch, error=ConnectionRefusedError())
+    assert d.probe(tmp_path, 8780) == (d.ABSENT, None)
+    monkeypatch.setattr(d, "daemon_pid", lambda hub: None)
+    assert d.probe(tmp_path, 8780) == (d.NO_DAEMON, None)
+
+
+def test_up_web_keeps_busy_dashboard(tmp_path, monkeypatch):
+    """看板响应超时：提示稍后重试，不打开新页面、不建议 down、不启动新的守护进程。"""
+    import agent_hub.cli as cli
+    import agent_hub.supervisor as supervisor
+
+    monkeypatch.chdir(tmp_path)
+    cli.main(["init"])
+    hub = tmp_path / ".agent-hub"
+    monkeypatch.setattr(d, "daemon_pid", lambda hub: 33)
+    (hub / "dashboard-33.port").write_text("45321")
+    fake_conn(monkeypatch, error=TimeoutError())
+    browser = Mock()
+    monkeypatch.setattr(d.webbrowser, "open", browser)
+    monkeypatch.setattr(supervisor, "Supervisor", Mock(side_effect=AssertionError("不应启动新的守护进程")))
+    with pytest.raises(SystemExit, match="暂时无法确认看板状态") as exit_info:
+        cli.main(["up", "--web"])
+    assert "down" not in str(exit_info.value.code)
+    browser.assert_not_called()
 
 
 def test_up_web_refuses_running_daemon_without_dashboard(tmp_path, monkeypatch):

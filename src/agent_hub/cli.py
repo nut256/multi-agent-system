@@ -534,13 +534,16 @@ def cmd_up(args: argparse.Namespace) -> None:
     hub = find_db(args.db).parent
     config = SupervisorConfig(poll_interval=args.poll, run_timeout=args.run_timeout)
     if args.web:
-        from .dashboard import existing_port, show_dashboard
+        from . import dashboard
 
-        port = existing_port(hub, args.port)
-        if port:
+        state, port = dashboard.probe(hub, args.port)
+        if state == dashboard.RUNNING:
             print("本项目已有看板运行，沿用原有托管配置。")
-            show_dashboard(port, args.no_browser, wait=True)
+            dashboard.show_dashboard(port, args.no_browser, wait=True)
             return
+        if state == dashboard.UNKNOWN:
+            # 看板可能只是繁忙：不打开新页面，也不建议 down，免得中断正在执行的任务
+            raise SystemExit(f"守护进程正在运行，暂时无法确认看板状态（http://127.0.0.1:{port}/），请稍后重试。")
     # 守护进程已在运行（例如之前没带 --web）时，新进程会在 run_forever 里退出，
     # 不能先启动看板、打开浏览器，再让页面随进程消失。
     from .onboarding import daemon_pid

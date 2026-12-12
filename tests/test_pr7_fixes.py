@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import subprocess
 import threading
@@ -23,7 +24,9 @@ from test_server import data
 
 
 def git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+    # 显式按 UTF-8 解码：Windows 默认用 CP1252，中文提交标题会解码错（#43 评审）
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
+                          encoding="utf-8").stdout.strip()
 
 
 @pytest.fixture
@@ -416,24 +419,112 @@ def test_no_globs_reach_the_sandbox_write_paths(tmp_path):
 def test_tampered_gitfile_is_restored_before_git_runs(repo):
     ws = Workspace(repo)
     wt = Path(ws.prepare(1, owner="w")["path"])
-    original = (wt / ".git").read_text(encoding="utf-8")
+    gitfile = wt / ".git"
+    original = gitfile.read_text(encoding="utf-8")
+    admin = _pointer(gitfile)
     assert "repaired_gitfiles" not in ws.info(1)  # 正常情况下不会误报
 
     # worker 把指针改成指向另一个仓库
     other = repo.parent / "other"
     other.mkdir()
     git(other, "init", "-q", "-b", "main")
-    (wt / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
+    _put(gitfile, f"gitdir: {other / '.git'}\n")  # Windows 上 .git 是隐藏文件，不能按 "w" 重建（#43 评审）
     (wt / "f.txt").write_text("x\n", encoding="utf-8")
     res = ws.commit(1, "w", "提交")
-    assert res["committed"] and res["repaired_gitfiles"] == [str(wt / ".git")]
-    assert (wt / ".git").read_text(encoding="utf-8") == original
+    assert res["committed"] and res["repaired_gitfiles"] == [str(gitfile)]
+    assert _same(_pointer(gitfile), admin)  # 只有一行、指回原来的管理目录（分隔符可能和 Git 原文不同）
     assert git(repo, "log", "-1", "--format=%s", "task-1") == "提交"  # 提交落在本仓库的任务分支上
     assert subprocess.run(["git", "log"], cwd=other, capture_output=True).returncode != 0  # 另一个仓库没有任何提交
 
     # 追加垃圾内容（实测中 worker 能做到的改动）
-    (wt / ".git").write_text(original + "hack\n", encoding="utf-8")
-    assert ws.info(1)["repaired_gitfiles"] and (wt / ".git").read_text(encoding="utf-8") == original
+    _put(gitfile, original + "hack\n")
+    assert ws.info(1)["repaired_gitfiles"] and _same(_pointer(gitfile), admin)
+
+
+
+def _put(path: Path, content: str) -> None:
+    """在原文件上改写并截断：Windows 上 Git 建的 .git 是隐藏文件，按 "w" 打开会被拒绝（#43 评审）。"""
+    with open(path, "r+", encoding="utf-8", newline="") as f:
+        f.write(content)
+        f.truncate()
+
+
+def _pointer(gitfile: Path) -> Path:
+    lines = gitfile.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and lines[0].startswith("gitdir: "), lines  # 只有一行，没有残留内容
+    target = Path(lines[0][len("gitdir: "):])
+    return target if target.is_absolute() else gitfile.parent / target
+
+
+def _same(a: Path, b: Path) -> bool:
+    import os
+
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def test_gitfile_with_another_spelling_of_the_same_path_is_left_alone(repo, monkeypatch):
+    """Git for Windows 写正斜杠、Python 用反斜杠：同一个目录的不同写法不算被改，不去改写（#42）。"""
+    import os
+
+    ws = Workspace(repo)
+    wt = Path(ws.prepare(1, owner="w")["path"])
+    gitfile = wt / ".git"
+    admin = _pointer(gitfile)
+    writes = []
+    monkeypatch.setattr(Path, "write_text", lambda self, *a, **kw: writes.append(self))
+    for content in (f"gitdir: {admin}{os.sep}.{os.sep}\n",          # 多余的 ./ 和结尾分隔符
+                    f"gitdir: {admin.as_posix()}\n",                 # 正斜杠（Git for Windows 的写法）
+                    f"gitdir: {admin}\r\n",                          # Windows 换行
+                    f"gitdir: {os.path.relpath(admin, wt)}\n"):       # 相对路径（worktree.useRelativePaths）
+        _put(gitfile, content)
+        assert "repaired_gitfiles" not in ws.info(1), content
+        assert gitfile.read_bytes() == content.encode("utf-8")  # 原样保留
+    assert writes == []
+
+
+def test_gitfile_pointing_elsewhere_is_rewritten_in_place(repo):
+    """改写时不重新创建文件（Windows 上 .git 是隐藏文件，按 "w" 打开会被拒绝）。"""
+    ws = Workspace(repo)
+    wt = Path(ws.prepare(1, owner="w")["path"])
+    gitfile = wt / ".git"
+    admin = _pointer(gitfile)
+    _put(gitfile, "gitdir: " + "/elsewhere/" * 20 + "\n")  # 比原来长：改写后要截断
+    file_id = gitfile.stat().st_ino
+    assert ws.info(1)["repaired_gitfiles"] == [str(gitfile)]
+    # Git 原文和恢复后的分隔符可能不同（Windows 上正斜杠 / 反斜杠），只比较指向的目录
+    assert _same(_pointer(gitfile), admin) and gitfile.stat().st_ino == file_id
+
+
+def test_relative_paths_in_both_pointer_files_are_accepted(repo):
+    """worktree.useRelativePaths 下 Git 把两个方向的指针都写成相对路径（#43 评审）。这里直接写成相对路径，只核对指针检查。"""
+    import os
+
+    ws = Workspace(repo)
+    wt = Path(ws.prepare(1, owner="w")["path"])
+    gitfile = wt / ".git"
+    admin = _pointer(gitfile).resolve()
+    _put(gitfile, f"gitdir: {Path(os.path.relpath(admin, wt)).as_posix()}\n")
+    _put(admin / "gitdir", f"{Path(os.path.relpath(gitfile, admin)).as_posix()}\n")
+    # 直接调用指针核对：git worktree list 要 Git 2.48 以上才认相对路径，完整流程见下一个测试
+    ws._guard_worktree(wt)  # 认出是本仓库登记的工作区，不报“不是本仓库登记的 worktree”
+    assert ws._repaired == []  # 也不改写
+
+
+def _git_version() -> tuple[int, ...]:
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout
+    return tuple(int(x) for x in re.findall(r"\d+", out)[:2])
+
+
+@pytest.mark.skipif(_git_version() < (2, 48), reason="worktree.useRelativePaths 需要 Git 2.48 以上")
+def test_worktree_created_with_git_relative_paths_works(repo):
+    """真实的 Git 配置：开启 worktree.useRelativePaths 后创建工作区、查看、提交（#43 评审）。"""
+    git(repo, "config", "worktree.useRelativePaths", "true")
+    ws = Workspace(repo)
+    wt = Path(ws.prepare(1, owner="w")["path"])
+    assert not Path((wt / ".git").read_text(encoding="utf-8").split(": ", 1)[1].strip()).is_absolute()
+    assert "repaired_gitfiles" not in ws.info(1)
+    (wt / "f.txt").write_text("x\n", encoding="utf-8")
+    assert ws.commit(1, "w", "相对路径")["committed"]
 
 
 def test_gitfile_replaced_by_dir_or_symlink_is_refused(repo):

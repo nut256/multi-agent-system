@@ -336,7 +336,7 @@ class Supervisor:
         return worker_root(self.root, slot.name) if slot.role == Role.WORKER else self.root
 
     def command(self, slot: Slot, run: dict[str, Any] | None = None, prompt: str | None = None,
-                result_path: Path | None = None) -> list[str]:
+                result_path: Path | None = None, preview: bool = False) -> list[str]:
         cfg = json.loads(json.dumps(slot.mcp_config))
         args = cfg["mcpServers"]["agent-hub"]["args"]
         types = self.board.get_agent(slot.name)["types"]
@@ -351,12 +351,12 @@ class Supervisor:
             args += ["--mode", "cycle"]
             prompt = prompt or CYCLE_PROMPT
         runtime = self.runtime(slot)
-        return runtime.command(self.context(slot, run), cfg["mcpServers"]["agent-hub"], prompt,
+        return runtime.command(self.context(slot, run, preview=preview), cfg["mcpServers"]["agent-hub"], prompt,
                                str(result_path) if result_path else None)
 
-    def context(self, slot: Slot, run: dict[str, Any] | None = None):
+    def context(self, slot: Slot, run: dict[str, Any] | None = None, preview: bool = False):
         return self.runtime(slot).context(self.hub_dir, slot.name, slot.role, self.agent_cwd(slot, run),
-                                          run_id=run["run_id"] if run is not None else None)
+                                          run_id=run["run_id"] if run is not None else None, preview=preview)
 
     def _launch(self, slot: Slot, keys: set[str], reason: str, now: float, run: dict[str, Any] | None = None) -> None:
         if run is None:

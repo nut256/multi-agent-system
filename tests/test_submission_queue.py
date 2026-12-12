@@ -463,6 +463,17 @@ def wait_procs(sup):
             s.proc.wait(30)
 
 
+def _no_call_diagnosis(sup, slot) -> str:
+    """假 agent 没有留下记录时：这一轮的退出码、运行状态和日志末尾（#43 评审）。"""
+    proc = slot.proc
+    rt = sup.board.list_runtime().get(slot.name, {})
+    tail = sup._log_tail(slot, 2000) if slot.log_path else "（没有日志）"
+    return (f"假 ACP agent 没有留下记录：退出码 {proc.returncode if proc else None}，"
+            f"状态 {rt.get('state')}（{rt.get('detail')}），日志末尾：\n{tail}")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="原生 Windows 上不在沙箱里运行 agent（平台检查拒绝），"
+                    "沙箱启动器只用于 Linux、macOS、WSL2")
 def test_supervisor_claims_before_launch_with_exact_paths(sup_env, monkeypatch):
     (root, board, ws, store, clock), wrapper, calls = sup_env
     monkeypatch.setenv("FAKE_ACP_MCP_CALL", "get_review_assignment")
@@ -475,11 +486,13 @@ def test_supervisor_claims_before_launch_with_exact_paths(sup_env, monkeypatch):
     assert run is not None and board.get_submission(sid)["status"] == "reviewing"
     run_dir = Path(run["run_dir"])
     settings_file = root / ".agent-hub" / "sandbox" / f"r-R{run['run_id']}.json"
-    fs = json.loads(settings_file.read_text())["filesystem"]
+    fs = json.loads(settings_file.read_text(encoding="utf-8"))["filesystem"]
     assert fs["allowWrite"][0] == str(run_dir) and not any(p.startswith(str(root / ".worktrees" / "agents")) for p in fs["allowWrite"])
     assert not any("*" in p for p in fs["allowWrite"] + fs["denyWrite"])
     wait_procs(sup)
-    call = acp_calls(calls)[-1]
+    records = acp_calls(calls)
+    assert records, _no_call_diagnosis(sup, slot)
+    call = records[-1]
     assert call["cwd"] == str(run_dir) and call["process_cwd"] == str(run_dir)
     assert f'"run_id": {run["run_id"]}' in call["mcp_call"]  # 经转发口拿到的就是绑定的这次运行
     sup.tick(1)  # 假 agent 没提交结果就结束：撤销领取，退回队列
@@ -590,9 +603,9 @@ def test_worker_submit_over_mcp_creates_fixed_version(env):
     sub = board.get_submission(t["latest_submission_id"])
     assert sub["status"] == "queued" and len(sub["sha"]) == 40 and sub["base_sha"]
     assert (Path(sub["snapshot_path"]) / "app.py").read_text() == "mcp\n"
-    manifest = json.loads((store.submission_dir(tid, sub["id"]) / "manifest.json").read_text())
+    manifest = json.loads((store.submission_dir(tid, sub["id"]) / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["sha"] == sub["sha"] and manifest["requirements"]["acceptance_criteria"] == ["ok"]
-    index = json.loads((store.hub / "history" / "workers" / "w" / f"S{sub['id']}.json").read_text())
+    index = json.loads((store.hub / "history" / "workers" / "w" / f"S{sub['id']}.json").read_text(encoding="utf-8"))
     assert index["sha"] == sub["sha"]
     commit_art = [a for a in board.get_task(tid)["artifacts"] if a["kind"] == "commit"]
     assert commit_art[-1]["value"] == sub["sha"]  # 产出里记的是完整 SHA

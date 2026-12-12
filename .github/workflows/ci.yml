@@ -47,7 +47,18 @@ jobs:
       - name: 安装
         run: pip install -e ".[dev]"
       - name: 跨平台模块的测试
-        run: python -m pytest -q tests/test_compat.py tests/test_runtime.py
+        run: python -m pytest -q -rs tests/test_compat.py tests/test_runtime.py
+      - name: 工作区、提交队列和合并（原生 Windows 上 Git 写正斜杠路径，#42）
+        run: python -m pytest -q -rs tests/test_merging.py tests/test_submission_queue.py
+      - name: worktree 的 .git 指针（同文件里的符号链接用例需要额外权限，按名字单独运行）
+        run: >-
+          python -m pytest -q -rs
+          tests/test_pr7_fixes.py::test_gitfile_with_another_spelling_of_the_same_path_is_left_alone
+          tests/test_pr7_fixes.py::test_gitfile_pointing_elsewhere_is_rewritten_in_place
+          tests/test_pr7_fixes.py::test_relative_paths_in_both_pointer_files_are_accepted
+          tests/test_pr7_fixes.py::test_worktree_created_with_git_relative_paths_works
+          tests/test_pr7_fixes.py::test_tampered_gitfile_is_restored_before_git_runs
+          tests/test_sandbox.py::test_native_windows_uses_the_system_temp_dir_and_the_launcher_explains_itself
       - name: 检查 PowerShell 脚本语法（Windows PowerShell 5.1）
         shell: powershell
         run: |

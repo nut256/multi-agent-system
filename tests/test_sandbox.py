@@ -484,3 +484,19 @@ def test_launcher_does_not_miss_a_change_with_an_unchanged_mtime(project, tmp_pa
         time.sleep(0.1)
     assert updates and updates[-1]["network"]["allowedDomains"] == ["late.example.com", "127.0.0.1:9"]
     assert proc.wait(timeout=30) == 0
+
+
+def test_native_windows_uses_the_system_temp_dir_and_the_launcher_explains_itself(tmp_path, monkeypatch, capsys):
+    """原生 Windows：临时目录不放在盘符根目录（普通账户可能没有写权限）；沙箱启动器给出明确原因（#43 评审）。"""
+    import agent_hub.sandbox as sandbox
+
+    monkeypatch.setattr(sandbox.tempfile, "gettempdir", lambda: str(tmp_path / "Temp"))
+    monkeypatch.setattr(sandbox, "IS_WINDOWS", True)
+    hub = tmp_path / "proj" / ".agent-hub"
+    hub.mkdir(parents=True)
+    path = sandbox.instance_tmp(hub, "r")
+    assert path.is_dir() and (tmp_path / "Temp") in path.parents
+    settings = hub / "s.json"
+    settings.write_text("{}", encoding="utf-8")
+    assert sandbox.launch(["--settings", str(settings), "--srt", "[\"srt\"]", "--tmp", str(path), "--", "agent"]) == 1
+    assert "原生 Windows 上没有 agent-hub 的沙箱" in capsys.readouterr().err

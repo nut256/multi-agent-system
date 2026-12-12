@@ -24,10 +24,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
+from .compat import IS_WINDOWS
 from .models import Role
 from .workspace import worker_root
 
@@ -68,11 +70,17 @@ def suggested_domains(launch: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def instance_tmp(hub: Path, name: str) -> Path:
-    """本实例的临时目录。路径要短：srt 在临时目录里建 Unix 套接字，路径长度有上限。"""
+def instance_tmp(hub: Path, name: str, create: bool = True) -> Path:
+    """本实例的临时目录。路径要短：srt 在临时目录里建 Unix 套接字，路径长度有上限。create=False 只算路径（#42）。
+
+    原生 Windows 上没有 srt，不需要短路径；/tmp 会落到盘符根目录，普通账户可能没有写权限，改用系统临时目录（#43 评审）。
+    """
     uid = os.getuid() if hasattr(os, "getuid") else 0
     key = hashlib.sha256(str(hub.resolve()).encode()).hexdigest()[:10]
-    path = Path("/tmp") / f"agent-hub-{uid}" / key / name
+    base = Path(tempfile.gettempdir()) if IS_WINDOWS else Path("/tmp")
+    path = base / f"agent-hub-{uid}" / key / name
+    if not create:
+        return path
     path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent.parent, 0o700)
@@ -122,15 +130,15 @@ def _other_agents_secrets(launch: dict[str, Any], own: list[Path]) -> list[Path]
 
 
 def build_settings(hub: Path, name: str, role: Role | None, cwd: Path, launch: dict[str, Any],
-                   policy: dict[str, Any]) -> dict[str, Any]:
-    """生成 srt 的配置。所有路径都是绝对路径。"""
+                   policy: dict[str, Any], create: bool = True) -> dict[str, Any]:
+    """生成 srt 的配置。所有路径都是绝对路径。create=False 时只生成内容，不创建目录（#42）。"""
     hub = hub.resolve()
     project = hub.parent
     own = [_expand(p) for p in home_paths(launch)]
-    for p in own:  # 目录要先存在，bubblewrap 才能放开它；文件（如 ~/.claude.json）不存在时由 agent 自己创建
+    for p in own if create else []:  # 目录要先存在，bubblewrap 才能放开它；文件（如 ~/.claude.json）不存在时由 agent 自己创建
         if not p.suffix and not p.exists():
             p.mkdir(parents=True, exist_ok=True)
-    writable = role_writable(role, project, name, cwd) + [instance_tmp(hub, name)] + own
+    writable = role_writable(role, project, name, cwd) + [instance_tmp(hub, name, create)] + own
     deny_read = [_expand(p) for p in SECRET_READ + list(policy.get("read_deny", []))]
     deny_read += [project / f for f in PROJECT_SECRETS]
     deny_read += _other_agents_secrets(launch, own)
@@ -217,6 +225,11 @@ def launch(argv: list[str] | None = None) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         p.error("缺少 agent 命令")
+    if IS_WINDOWS:
+        # 控制通道靠传递文件描述符（pass_fds），原生 Windows 不支持；srt 本身也不支持原生 Windows。
+        # 平台检查会先拒绝这种情况，这里给出明确原因，不让它在启动时报出看不懂的错误（#43 评审）。
+        print("# agent-hub: 原生 Windows 上没有 agent-hub 的沙箱，请在 WSL2 里运行 agent-hub", file=sys.stderr)
+        return 1
     live = args.settings.with_name(f".{args.settings.stem}.live-{os.getpid()}.json")
     current = effective(args.settings, args.extra_domain)
     live.write_text(json.dumps(current, ensure_ascii=False), encoding="utf-8")

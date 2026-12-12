@@ -748,15 +748,17 @@ def cmd_start(args: argparse.Namespace) -> None:
     try:
         slot = sup.slots[args.name]
         runtime = sup.runtime(slot)
-        _foreground_result(sup, slot, None)
-        cmd = sup.command(slot, prompt=args.prompt, result_path=slot.result_path)
-        if args.print:
+        if args.print:  # 只预览命令：不创建临时目录、不写沙箱配置（#42）
+            cmd = sup.command(slot, prompt=args.prompt, preview=True)
             print(subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
             return
+        # 先检查平台和启动条件，再生成命令：生成命令会建临时目录，不支持的平台上应该看到平台提示，而不是权限错误（#42）
         check_platform(hub.parent, require_sandbox=runtime.needs_platform_sandbox(hub))
         problems = runtime.problems(hub)
         if problems:
             raise SystemExit(f"{args.name} 无法启动：{'；'.join(problems)}")
+        _foreground_result(sup, slot, None)
+        cmd = sup.command(slot, prompt=args.prompt, result_path=slot.result_path)
         cwd = sup.agent_cwd(slot)
         cwd.mkdir(parents=True, exist_ok=True)
         runtime.prepare(sup.context(slot))

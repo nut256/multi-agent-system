@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class RunContext:
-    """一轮运行的上下文。probe=True 表示只握手探测（不发任务），此时没有角色和运行目录。"""
+    """一轮运行的上下文。probe=True 表示只握手探测（不发任务），此时没有角色和运行目录。
+    preview=True 表示只生成命令给人看（agent-hub start --print），不创建任何目录或文件（#42）。"""
 
     hub: Path
     name: str
@@ -29,6 +30,7 @@ class RunContext:
     cwd: Path
     run_id: int | None = None
     probe: bool = False
+    preview: bool = False
 
 
 @dataclass(frozen=True)

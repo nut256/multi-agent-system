@@ -39,7 +39,7 @@ printf '%s' "$TAG" > "$WIN/VERSION"
 printf '%s\r\n' \
     "agent-hub $TAG for Windows" \
     "" \
-    "agent-hub and its agents run inside WSL2 (Claude Code's sandbox is only available there)." \
+    "agent-hub and its agents run inside WSL2: agents run in agent-hub's sandbox (srt), which is not available on native Windows." \
     "" \
     "Install: right-click install.ps1 and choose 'Run with PowerShell', or run in PowerShell:" \
     "  powershell -ExecutionPolicy Bypass -File install.ps1" \

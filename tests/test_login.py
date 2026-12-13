@@ -1,4 +1,4 @@
-"""登录（#30 第 4 步）：登录状态、agent 自己的登录方式（agent / terminal）、API key 存进系统钥匙串。
+"""登录（#30 第 4 步）：登录状态、自行登录、API key 存进系统钥匙串。
 
 都用假的 ACP agent 模拟；钥匙串用内存里的后端。
 """
@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -69,26 +68,14 @@ def test_status_without_auth_status_falls_back_to_a_new_session(hub, capsys):
     assert "dev：已登录" in capsys.readouterr().out
 
 
-def test_agent_type_login_calls_authenticate(hub, monkeypatch, capsys):
-    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", "agent")
-    capsys.readouterr()
-    cli_main(["login", "dev"])  # 只有一种方式：直接用
-    out = capsys.readouterr().out
-    assert "交给 dev 处理 浏览器登录" in out and out.strip().endswith("dev：已登录")
-    assert Path(os.environ["FAKE_ACP_AUTH_FILE"]).read_text() == "agent-login"
-
-
-def test_terminal_login_runs_the_agent_with_the_methods_args_and_env(hub, monkeypatch, capsys):
-    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", "terminal,agent")
-    capsys.readouterr()
-    cli_main(["login", "dev", "--method", "term-login"])
-    out = capsys.readouterr().out
-    assert "终端登录 的登录命令" in out and "FAKE_LOGIN_VIA=…" in out  # 显示命令时不显示环境变量的值
-    assert Path(os.environ["FAKE_ACP_AUTH_FILE"]).read_text() == "terminal"  # 带上了方法的参数和环境变量
-    assert "dev：已登录" in out
-    with pytest.raises(SystemExit, match="没有登录方式 nope"):
-        Path(os.environ["FAKE_ACP_AUTH_FILE"]).unlink()
-        cli_main(["login", "dev", "--method", "nope"])
+@pytest.mark.parametrize("methods", ["agent", "terminal,agent"])
+def test_login_is_self_service(hub, monkeypatch, capsys, methods):
+    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", methods)
+    cli_main(["login", "dev"])
+    assert "请自行登录" in capsys.readouterr().out
+    assert not Path(os.environ["FAKE_ACP_AUTH_FILE"]).exists()
+    with pytest.raises(SystemExit):
+        cli_main(["login", "dev", "--method", "term-login"])
 
 
 def test_api_key_goes_to_the_keyring_and_reaches_the_agent(hub, keyring_backend, monkeypatch, capsys):
@@ -168,70 +155,18 @@ def test_doctor_check_reports_login_state(hub, monkeypatch, capsys):
     assert "✗ dev 登录：未登录，运行 agent-hub login dev" in capsys.readouterr().out
 
 
-def test_dashboard_login_opens_a_terminal_or_returns_the_command(hub, monkeypatch):
+def test_dashboard_only_probes_login(hub, monkeypatch):
     from agent_hub.web import Dashboard, build_routes
 
-    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", "terminal")
+    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", "terminal,agent")
     board = Board(hub / "board.db")
     routes = build_routes(Dashboard(board))
+    assert not any(m == "POST" and "login" in p.pattern for m, p, _ in routes)
     get = next(fn for m, p, fn in routes if m == "GET" and "login" in p.pattern)
-    post = next(fn for m, p, fn in routes if m == "POST" and "login" in p.pattern)
     status = get({}, "dev")
-    assert status["state"] == "unauthenticated" and status["methods"][0]["id"] == "term-login"
-    opened = []
-    monkeypatch.setattr(auth, "open_terminal", lambda cmd, cwd=None: opened.append((cmd, cwd)) or None)
-    result = post({"method_id": "term-login"}, "dev")
-    assert result["type"] == "terminal" and result["opened"] is None
-    assert result["command"] == "agent-hub login dev --method term-login"
-    cmd, cwd = opened[0]
-    assert cmd[-4:] == ["login", "dev", "--method", "term-login"] and cwd == str(hub.parent)
+    assert status["state"] == "unauthenticated" and not status["methods"]
+    assert not Path(os.environ["FAKE_ACP_AUTH_FILE"]).exists()
     board.close()
-
-
-def test_new_terminal_window_runs_the_cli_and_never_puts_the_key_in_argv(hub, keyring_backend, monkeypatch):
-    """#40 评审：看板打开的登录窗口运行 agent-hub login，由它自己读钥匙串；各平台的 argv 里都没有 key。"""
-    from agent_hub.web import Dashboard, build_routes
-
-    auth.store_secret("custom", "FAKE_API_KEY", "sk-secret-456")
-    launch_path = hub / "launch" / "dev.json"
-    launch = json.loads(launch_path.read_text(encoding="utf-8"))
-    launch["secret_env"] = ["FAKE_API_KEY"]
-    launch_path.write_text(json.dumps(launch), encoding="utf-8")
-    monkeypatch.setenv("FAKE_ACP_AUTH_METHODS", "terminal")
-    calls = []
-
-    class FakePopen:
-        def __init__(self, args, **kw):
-            calls.append((args, kw.get("env")))
-
-    real_open, real_popen = auth.open_terminal, auth.subprocess.Popen
-
-    def open_with_fake_popen(command, cwd=None):  # 只在打开窗口时替换 Popen，探测登录状态仍用真的子进程
-        auth.subprocess.Popen = FakePopen
-        try:
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(auth.shutil, "which", lambda name: f"/usr/bin/{name}")
-                return real_open(command, cwd)
-        finally:
-            auth.subprocess.Popen = real_popen
-
-    monkeypatch.setattr(auth, "open_terminal", open_with_fake_popen)
-    board = Board(hub / "board.db")
-    post = next(fn for m, p, fn in build_routes(Dashboard(board)) if m == "POST" and "login" in p.pattern)
-    for platform, wsl, display in (("linux", None, ":0"), ("linux", 2, None), ("darwin", None, None)):
-        monkeypatch.setattr(sys, "platform", platform)
-        monkeypatch.setattr("agent_hub.compat.wsl_version", lambda *a, _v=wsl, **k: _v)
-        if display:
-            monkeypatch.setenv("DISPLAY", display)
-        else:
-            monkeypatch.delenv("DISPLAY", raising=False)
-        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-        assert post({"method_id": "term-login"}, "dev")["opened"]
-    board.close()
-    assert len(calls) == 3
-    for args, env in calls:
-        assert not any("sk-secret" in a for a in args) and not any("sk-secret" in v for v in (env or {}).values())
-        assert any("agent_hub.cli" in a and "--method term-login" in a for a in args)
 
 
 def test_authenticated_agent_with_a_missing_key_is_not_reported_as_logged_in(hub, keyring_backend, monkeypatch, capsys):
@@ -280,11 +215,3 @@ def test_key_saved_while_the_daemon_runs_is_used_on_the_next_round(hub, keyring_
     sup.tick(10_000)
     assert sup.board.list_runtime()["dev"]["state"] in ("idle", "running")
     sup.board.close()
-
-
-def test_open_terminal_returns_none_without_a_desktop(monkeypatch):
-    monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-    monkeypatch.setattr("agent_hub.compat.wsl_version", lambda *a, **k: None)
-    monkeypatch.setattr(sys, "platform", "linux")
-    assert auth.open_terminal(["true"]) is None

@@ -180,24 +180,6 @@ def build_routes(d: Dashboard) -> list[Route]:
         runtime, ctx, _ = login_runtime(name)
         return status(runtime, ctx)
 
-    def login(name: str, body: dict[str, Any]) -> dict[str, Any]:
-        """按 agent 给出的方式登录：terminal 类型在新的终端窗口里运行登录命令；agent 类型交给 agent 自己处理（后台进行）。"""
-        import threading
-
-        from .auth import authenticate, login_cli_command, login_status as status, open_terminal
-
-        method_id = text(body, "method_id")
-        runtime, ctx, hub = login_runtime(name)
-        method = next((m for m in status(runtime, ctx)["methods"] if m["id"] == method_id), None)
-        if method is None:
-            raise ApiError(HTTPStatus.BAD_REQUEST, f"{name} 没有登录方式 {method_id}")
-        if method["type"] == "terminal":
-            # 新窗口里运行 agent-hub 自己的 login 命令：它在窗口里读钥匙串，key 不经过任何命令行参数
-            opened = open_terminal(login_cli_command(str(hub / "board.db"), name, method_id), cwd=str(hub.parent))
-            return {"type": "terminal", "opened": opened, "command": f"agent-hub login {name} --method {method_id}"}
-        threading.Thread(target=lambda: authenticate(runtime, ctx, method_id), daemon=True).start()
-        return {"type": "agent", "started": True}
-
     def set_types(name: str, body: dict[str, Any]) -> dict[str, Any]:
         types = body.get("types")
         if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
@@ -257,6 +239,13 @@ def build_routes(d: Dashboard) -> list[Route]:
 
         return scan_candidates(d.hub, include_all=flag(q, "all"), check=flag(q, "check"), refresh=flag(q, "refresh"))
 
+    installing: dict[str, str] = {}
+    install_lock = threading.Lock()
+
+    def progress(q):
+        with install_lock:
+            return {"status": installing.get(q.get("id", [""])[0], "")}
+
     @unlocked
     def add_agent(body: dict[str, Any]) -> dict[str, Any]:
         from .onboarding import add_agent as add, default_name, mark_setup_started
@@ -278,9 +267,20 @@ def build_routes(d: Dashboard) -> list[Route]:
             name = name or default_name(d.hub, role)
         except (KeyError, ValueError):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"没有这个角色：{role}") from None
-        launch = add(d.hub, name, role, agent_id=agent_id, command=command or None, types=types,
-                     description=text(body, "description", False), no_sandbox=body.get("no_sandbox") is True,
-                     domains=str_list(body, "domains"))
+        request_id = text(body, "request_id", False)
+
+        def report(message: str) -> None:
+            if request_id:
+                with install_lock:
+                    installing[request_id] = message
+
+        try:
+            launch = add(d.hub, name, role, agent_id=agent_id, command=command or None, types=types,
+                         description=text(body, "description", False), no_sandbox=body.get("no_sandbox") is True,
+                         domains=str_list(body, "domains"), report=report)
+        finally:
+            with install_lock:
+                installing.pop(request_id, None)
         return {"name": name, "launch": {k: launch.get(k) for k in ("agent", "name", "via", "sandbox", "allowed_domains")}}
 
     @unlocked
@@ -341,11 +341,11 @@ def build_routes(d: Dashboard) -> list[Route]:
         r("POST", "/api/messages", post_message),
         r("POST", r"/api/agents/([\w.\-]+)/types", lambda body, name: set_types(name, body)),
         r("GET", r"/api/agents/([\w.\-]+)/login", unlocked(lambda q, name: login_status(name))),
-        r("POST", r"/api/agents/([\w.\-]+)/login", unlocked(lambda body, name: login(name, body))),
         r("GET", "/api/setup", setup_info),
         r("GET", "/api/setup/environment", environment),
         r("GET", "/api/setup/candidates", candidates),
         r("POST", "/api/setup/finish", finish),
+        r("GET", "/api/setup/adapter-progress", unlocked(progress)),
         r("POST", "/api/agents", add_agent),
         r("POST", r"/api/agents/([\w.\-]+)/remove", remove_agent),
         r("POST", r"/api/agents/([\w.\-]+)/network", network),

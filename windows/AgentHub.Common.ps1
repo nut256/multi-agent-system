@@ -165,7 +165,7 @@ function New-AgentHubLaunchCommand {
 $launch = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__AGENT_HUB_LAUNCH_DATA__')) | ConvertFrom-Json
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 [Console]::Title = 'agent-hub - ' + [string]$launch.project
-$inner = 'agent-hub up --web --port ' + [string][int]$launch.port
+$inner = 'agent-hub up --web --no-browser --port ' + [string][int]$launch.port
 & wsl.exe -d ([string]$launch.distro) --cd ([string]$launch.project) -- bash -lc $inner
 Write-Host ''
 Read-Host 'agent-hub 已停止，按回车键关闭窗口' | Out-Null

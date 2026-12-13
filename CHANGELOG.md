@@ -1,10 +1,47 @@
 # 更新日志
 
-## 未发布
+## v0.4.0（2026-12-13）
+
+这一版解决 Ubuntu 首次安装测试（#42）里遇到的问题：接入 agent 时自动安装并验证 ACP 适配器，不再依赖运行时的 `npx` 下载；第三方账号改为用户自己登录；`agent-hub up --web` 启动后自动打开看板，重复启动复用同一项目正在运行的看板。
+
+### 升级说明
+
+- 升级前先 `agent-hub down` 停止守护进程。
+- **`agent-hub login --method` 已移除，看板不再代为登录**。在运行 agent-hub 的机器上自己登录第三方账号（Claude Code 运行 `claude auth login`，Codex 运行 `codex login`），再用 `agent-hub login <名字>` 或看板的“重新检查”确认。API key 仍可用 `agent-hub login <名字> --api-key <变量名>` 存进系统钥匙串。
+- 以前用 `npx` 接入的实例照旧按 `npx` 启动。想改用本地适配器，用同名、同角色重新接入一次即可（`agent-hub add-agent <名字> --role <角色> --agent <ID>`，或在看板的 Agent 管理里接入）。
+- 本地适配器安装在 `~/.local/share/agent-hub/adapters`，相同版本跨项目、跨实例共用。首次接入需要访问 npm，Claude Code 的适配器解包后约 380 MiB。
+- `agent-hub up --web` 现在会打开浏览器；服务器或 SSH 会话里加 `--no-browser`。Windows 快捷方式仍由宿主机打开浏览器。
+
+### 变化
+
+- **接入时自动安装并验证 ACP 适配器**（#48）：
+  - 看板、`setup` 和 `add-agent` 接入清单里需要 npm 适配器的 agent 时，按锁定的精确版本安装到用户目录，显示下载和解包进度；先装在临时目录，ACP 握手（`initialize`）通过才保存实例，未登录也能完成握手。失败可以重试，原有实例配置不变。
+  - 已缓存的版本握手失败时（例如内部依赖损坏）自动重新安装，新版本验证通过才替换缓存。
+  - `uvx` 分发的 agent 用 uv 自己的缓存，接入时同样验证握手；原生 agent 和自定义命令保持原来的启动方式。
+  - `agents scan` 和看板的“检查能否启动”在本机已有同版本适配器时用本地入口，和接入后保存的命令一致，离线时不会误报启动失败。
+- **第三方账号由用户自行登录**（#48）：`agent-hub login` 和看板显示登录状态和登录命令（看板可复制），完成后重新检查。移除代登录的接口和终端窗口，保留 API key 存进系统钥匙串和登录状态探测。
+- **启动看板时打开浏览器**（#47）：`agent-hub up --web` 打印实际地址并打开默认浏览器，支持 `--port 0` 和 `--no-browser`；没有图形桌面或打不开时给出地址。
+  - 同一项目的看板已在运行时，重复执行直接打开它，沿用原有托管配置；守护进程单独运行（没开看板）时提示先 `agent-hub down`，不会打开随即失效的页面。
+  - 看板暂时没有响应时提示稍后重试，不建议停止守护进程。
+  - 端口被占用时提示可用 `--port 0`。
 
 ### 修复
 
-- Windows 安装包里的 `README.txt` 改为现在的说法：agent 运行在 agent-hub 的沙箱（srt）里，原生 Windows 上没有，所以在 WSL2 里运行（以前写的是 Claude Code 自带的沙箱）。
+- 新启动 `agent-hub up --web` 时崩溃（`NameError: show_dashboard`），由 #47 评审修复引入，合并前的安装回归测试发现（#49）。
+- Windows 安装包里的 `README.txt` 改为现在的说法：agent 运行在 agent-hub 的沙箱（srt）里，原生 Windows 上没有，所以在 WSL2 里运行（以前写的是 Claude Code 自带的沙箱）（#46）。
+
+### 发布前验证
+
+在 Linux 上从 `main` 构建 wheel，装进全新的虚拟环境，家目录独立、环境变量清空，用真实的 npm 和 srt 0.0.83 验证：
+
+- 安装包包含新模块和看板页面；`init`、`doctor`、`agents scan` 正常。
+- 接入 Claude Code：从 npm 真实下载 `@agentclientprotocol/claude-agent-acp`（约 34 秒），握手通过，保存的启动命令指向本地适配器；第二个实例约 1 秒接入，不重复下载。
+- 删掉适配器的一个内部依赖后再接入：自动重新安装并恢复，没有留下临时目录。
+- 已有本地适配器时，`agents scan` 和 `--check` 都用本地入口。
+- 未登录时 `login` 和 `doctor --check` 显示“未登录”和 `claude auth login`；看板的登录步骤显示登录命令和复制按钮，浏览器控制台没有错误。
+- `up --web --port 0` 打印地址、打开一次浏览器、看板返回 200；运行中重复 `up --web`、加 `--no-browser`、没有图形桌面、不带 `--web` 四种情况都正确；守护进程单独运行时 `up --web` 给出提示且不打开浏览器；端口被占用时提示 `--port 0`；`down` 后端口记录删除。
+
+没有验证：在看板里实际登录、在沙箱里运行完整的协作流程（沿用 v0.3.0 的验证）、Codex 的适配器下载、Windows 和 WSL 上的安装和快捷方式。已知：未登录的 Claude Code 实例，`agents scan --check` 仍显示“可以使用”（它按能否新建会话判断），和 `login` 的结果不一致。
 
 ## v0.3.0（2026-12-12）
 

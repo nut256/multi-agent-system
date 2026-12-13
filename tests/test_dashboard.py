@@ -1,3 +1,5 @@
+import os
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -80,6 +82,36 @@ def test_up_web_refuses_running_daemon_without_dashboard(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="pid 33.*没有开看板"):
         cli.main(["up", "--web", "--port", "0"])
     browser.assert_not_called()
+
+
+def test_up_web_starts_dashboard_and_opens_browser(tmp_path, monkeypatch, capsys):
+    """新启动看板（没有已在运行的守护进程）：打印地址、打开浏览器、记录端口，退出时删除记录（安装回归测试发现）。"""
+    import agent_hub.cli as cli
+    from agent_hub.supervisor import Supervisor
+
+    monkeypatch.chdir(tmp_path)
+    cli.main(["init"])
+    hub = tmp_path / ".agent-hub"
+    seen = {}
+
+    def run_forever(self):  # 守护进程运行期间：端口已记录，重复启动能按记录找到这个看板
+        seen["port"] = int((hub / f"dashboard-{os.getpid()}.port").read_text())
+        with monkeypatch.context() as m:
+            m.setattr(d, "daemon_pid", lambda hub: os.getpid())
+            assert d.probe(hub, 0) == (d.RUNNING, seen["port"])
+        deadline = time.monotonic() + 3  # 浏览器在后台线程里打开
+        while not browser.called and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    monkeypatch.setattr(Supervisor, "run_forever", run_forever)
+    monkeypatch.setenv("DISPLAY", ":1")
+    browser = Mock(return_value=True)
+    monkeypatch.setattr(d.webbrowser, "open", browser)
+    cli.main(["up", "--web", "--port", "0"])
+    url = f"http://127.0.0.1:{seen['port']}/"
+    assert f"看板：{url}" in capsys.readouterr().out
+    browser.assert_called_once_with(url)
+    assert not (hub / f"dashboard-{os.getpid()}.port").exists()
 
 
 def test_browser_can_be_disabled_and_failure_keeps_url(monkeypatch, capsys):

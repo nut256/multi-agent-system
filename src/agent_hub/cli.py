@@ -543,7 +543,7 @@ def cmd_up(args: argparse.Namespace) -> None:
             marker.write_text(str(port), encoding="ascii")
         except OSError:
             print("无法记录看板端口，重复启动时请指定相同端口。")
-        show_dashboard(port, args.no_browser)
+        dashboard.show_dashboard(port, args.no_browser)
     if sup.slots:
         print(f"已托管 {len(sup.slots)} 个 agent：{', '.join(sup.slots)}")
         print("有待办时自动拉起对应的 agent，处理完自动退出；日志在 .agent-hub/logs/。按 Ctrl-C 或运行 agent-hub down 停止。")
